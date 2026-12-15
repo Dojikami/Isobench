@@ -1,0 +1,156 @@
+use super::*;
+use crate::installation::Pins;
+use crate::record::Stage;
+use wire::{Assessment, Submission};
+
+fn setup() -> (tempfile::TempDir, Store, Record) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = Store::open(tmp.path(), true).unwrap();
+    let method = String::from("synthetic.1");
+    let pins = Pins {
+        method: method.clone(),
+        roles: ROLES.into_iter().map(|r| (r, "e".repeat(64))).collect(),
+        checker_key: false,
+    };
+    let definition = Definition {
+        plan: Plan {
+            schema: "workload/2".into(),
+            method,
+            objective: "test".into(),
+            config: json!({}),
+            tasks: vec![],
+        },
+        key: json!({"sentinel":"restricted-answer"}),
+        pins,
+        controller: "d".repeat(64),
+    };
+    let r = Record {
+        schema: "record/2".into(),
+        run: id(),
+        command: id(),
+        fingerprint: digest(&definition).unwrap(),
+        definition,
+        log: vec![],
+    };
+    db.create(&r).unwrap();
+    (tmp, db, r)
+}
+fn start(db: &mut Store, r: &mut Record) -> String {
+    let role = r.verify().unwrap().next().unwrap();
+    let op = id();
+    let req = r.request(role, &op).unwrap();
+    db.advance(
+        r,
+        Event::Start {
+            role,
+            operation: op.clone(),
+            request_sha: digest(&req).unwrap(),
+        },
+    )
+    .unwrap();
+    op
+}
+fn sealed(r: &Record, op: &str) -> Event {
+    let s = Submission {
+        items: vec![],
+        events: vec![],
+    };
+    Event::Seal {
+        seal: r.seal(op, &s).unwrap(),
+        submission: s,
+    }
+}
+#[test]
+fn private_projection_is_independent_of_installation() {
+    let (_tmp, mut db, mut r) = setup();
+    let op = start(&mut db, &mut r);
+    let event = sealed(&r, &op);
+    db.advance(&mut r, event).unwrap();
+    let (_, seal) = r.submission().unwrap();
+    r.log.push(Event::Assessed {
+        assessment: Assessment {
+            target: seal.into(),
+            findings: vec![],
+        },
+    });
+    for role in ROLES {
+        let req = r.request(role, "test").unwrap();
+        assert_eq!(
+            req.body.to_string().contains("restricted-answer"),
+            role == Role::Assessor
+        );
+        if role == Role::Reader {
+            assert_eq!(req.body, json!({"states":[],"verdicts":[]}));
+        }
+    }
+    r.definition.pins.checker_key = true;
+    assert!(
+        r.request(Role::Checker, "check")
+            .unwrap()
+            .body
+            .to_string()
+            .contains("restricted-answer")
+    );
+}
+#[test]
+fn restart_before_seal_does_not_dispatch_twice() {
+    let (tmp, mut db, mut r) = setup();
+    assert!(Store::open(tmp.path(), true).is_err());
+    let op = start(&mut db, &mut r);
+    drop(db);
+    let mut db = Store::open(tmp.path(), true).unwrap();
+    let mut loaded = db.load(&r.run).unwrap();
+    db.recover(&mut loaded).unwrap();
+    db.recover(&mut loaded).unwrap();
+    assert_eq!(loaded.verify().unwrap(), Stage::Failed);
+    assert!(matches!(&loaded.log[0],Event::Start{operation,..} if *operation==op));
+    assert!(matches!(
+        loaded.log[1],
+        Event::Failure {
+            reason: Failure::Interrupted
+        }
+    ));
+}
+#[test]
+fn recover_published_handoff_once_then_interrupt_assessment() {
+    let (tmp, mut db, mut r) = setup();
+    let op = start(&mut db, &mut r);
+    let mut saved = r.clone();
+    saved.log.push(sealed(&r, &op));
+    evidence::save(
+        &tmp.path().join("records").join(&r.run).join("2.json"),
+        &saved,
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Store::open(tmp.path(), true).unwrap();
+    let mut r = db.load(&r.run).unwrap();
+    db.recover(&mut r).unwrap();
+    assert_eq!(r.verify().unwrap(), Stage::Sealed);
+    let sealed = r.submission().unwrap().1.to_string();
+    start(&mut db, &mut r);
+    drop(db);
+    let mut db = Store::open(tmp.path(), true).unwrap();
+    let mut r = db.load(&r.run).unwrap();
+    db.recover(&mut r).unwrap();
+    assert_eq!(r.verify().unwrap(), Stage::Failed);
+    assert_eq!(r.submission().unwrap().1, sealed);
+    assert!(r.assessment().is_none());
+}
+#[test]
+fn old_state_and_tampered_history_are_refused() {
+    let (tmp, mut db, mut r) = setup();
+    db.advance(&mut r, Event::Cancelled).unwrap();
+    assert_eq!(db.lookup(&r.command).unwrap(), Some(r.run.clone()));
+    fs::write(
+        tmp.path().join("records").join(&r.run).join("0.json"),
+        b"bad",
+    )
+    .unwrap();
+    assert!(db.load(&r.run).is_err());
+    drop(db);
+    let conn = rusqlite::Connection::open(tmp.path().join("controller.sqlite")).unwrap();
+    conn.pragma_update(None, "user_version", 3).unwrap();
+    drop(conn);
+    assert!(Store::open(tmp.path(), true).is_err());
+}

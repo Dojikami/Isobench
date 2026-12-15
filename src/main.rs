@@ -1,277 +1,319 @@
-mod analysis;
-mod bundle;
-mod controller;
 mod evidence;
+mod installation;
+mod record;
 mod storage;
-mod study;
-mod supervisor;
-mod worker;
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+mod tests;
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use contracts::{Plan, digest, read, valid_id};
+use installation::Installation;
+use record::{Definition, Event, Failure, Record, valid_id};
 use serde_json::{Value, json};
-use std::{env, fs::File, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use storage::{Store, id};
+use wire::{Output, Plan, ROLES, Request, Role, digest, hash};
 
 #[derive(Parser)]
-#[command(version, about = "Run reproducible AI experiments")]
+#[command(
+    version,
+    about = "Run isolated workload methods and verify sealed handoffs"
+)]
 struct Cli {
-    /// Private controller directory (defaults to ~/.isobench).
+    /// Private controller directory. Use a fresh directory for this release.
     #[arg(long, global = true, env = "ISOBENCH_HOME")]
     home: Option<PathBuf>,
-    /// Explicitly trusted executable profile. Never loaded from the experiment.
+    /// Operator-controlled method bindings, never sourced from a plan or record.
     #[arg(long, global = true)]
-    adapter: Option<PathBuf>,
+    profile: Option<PathBuf>,
     #[command(subcommand)]
-    action: Action,
+    action: Command,
+}
+#[derive(clap::Args)]
+struct Inputs {
+    file: PathBuf,
+    /// Separate file of protected assessment inputs. Never sent to work.
+    #[arg(long)]
+    key: Option<PathBuf>,
 }
 #[derive(Subcommand)]
-enum Action {
-    /// Run a prospective optimization study on fresh cases.
-    #[command(subcommand)]
-    Study(study::Command),
-    /// Validate the plan and display its digest and maximum requested budget.
-    Plan { file: PathBuf },
-    /// Admit the matrix, then execute sequentially.
+enum Command {
+    /// Print an installation for a reviewed module. Edit individual role bindings as needed.
+    Bind {
+        method: String,
+        module: PathBuf,
+        #[arg(long)]
+        checker_key: bool,
+    },
+    /// Validate a definition and display the execution fingerprint.
+    Plan(Inputs),
+    /// Commit a run. A repeated command returns the current record without advancing it.
     Run {
-        file: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
         #[arg(long)]
         command_id: Option<String>,
         #[arg(long)]
         expect: Option<String>,
         #[arg(long)]
-        expect_backend: Option<String>,
-        #[arg(long)]
-        steps: Option<u32>,
+        steps: Option<u8>,
     },
-    /// Reconcile a pending operation and continue its original experiment.
     Resume {
-        id: String,
+        run: String,
         #[arg(long)]
-        steps: Option<u32>,
+        steps: Option<u8>,
     },
-    /// Cancel pending activities between assignments.
-    Cancel { id: String },
-    /// Start a fresh linked experiment with the original sealed plan.
-    Reproduce {
-        id: String,
+    Cancel {
+        run: String,
+    },
+    Show {
+        run: String,
+    },
+    /// Render a non-authoritative view from states and verdicts only.
+    Report {
+        run: String,
+    },
+    /// Create a private data-only record, including all protected inputs.
+    Export {
+        run: String,
+        dir: PathBuf,
         #[arg(long)]
-        command_id: Option<String>,
+        include_protected: bool,
     },
-    /// List experiments and recover command IDs.
-    List,
-    /// Inspect the plan, activity states, digests and verified receipts.
-    Show { id: String },
-    /// Check all settled artifacts and independently recompute verdicts.
-    Verify { id: String },
-    /// Compare complete, compatible experiments.
-    Compare { left: String, right: String },
-    /// Write a new private, self-contained record for offline assessment.
-    Export { id: String, destination: PathBuf },
-    /// Recompute assessments from a portable record without a controller database.
+    /// Verify a trusted external digest. Optionally supply an installation for replay.
     Check {
-        directory: PathBuf,
-        #[arg(long)]
-        expect: Option<String>,
-    },
-    /// Reconstruct one program trajectory and optionally apply the submission to new rows.
-    Trace {
-        directory: PathBuf,
+        dir: PathBuf,
         #[arg(long)]
         expect: String,
-        #[arg(long)]
-        variant: String,
-        #[arg(long)]
-        repetition: u32,
-        #[arg(long)]
-        task: String,
-        /// JSON array of integer rows. Never included in the sealed grade.
-        #[arg(long)]
-        rows: Option<PathBuf>,
     },
-    /// Select on search cases and check for held-out improvement.
-    Select { id: String },
-    /// Test the predeclared quality, latency and call limits on validation cases.
-    Qualify { id: String },
-    #[command(hide = true)]
-    Supervise {
-        folder: PathBuf,
-        backend: String,
-        request_sha: String,
-        #[arg(long)]
-        reconcile: bool,
-    },
-    #[command(hide = true)]
-    Worker,
+    #[command(hide = true, name = "__role")]
+    Role,
 }
-fn load(file: PathBuf) -> Result<Plan> {
-    read::<Plan>(File::open(file)?)?.expand()
+
+fn build() -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    std::io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+fn prepare(i: Inputs, install: &Installation) -> Result<Definition> {
+    let plan: Plan = serde_json::from_slice(&evidence::bytes(&i.file)?)?;
+    let key = match i.key {
+        Some(file) => serde_json::from_slice(&evidence::bytes(&file)?)?,
+        None => Value::Null,
+    };
+    let d = Definition {
+        plan,
+        key,
+        pins: install.pins.clone(),
+        controller: build()?,
+    };
+    d.validate()?;
+    install.preflight()?;
+    let request = Request::new(
+        Role::Validator,
+        &d.plan.method,
+        "preview",
+        "validate",
+        &d.plan,
+    )?;
+    ensure!(
+        install.invoke(&request)? == Output::Valid,
+        "method rejected definition"
+    );
+    Ok(d)
+}
+fn finish(r: &Record, op: &str, output: Output) -> Result<Event> {
+    Ok(match output {
+        Output::Submission(submission) => {
+            submission.validate(&r.definition.plan)?;
+            Event::Seal {
+                seal: r.seal(op, &submission)?,
+                submission,
+            }
+        }
+        Output::Assessment(assessment) => {
+            let (s, seal) = r.submission().context("missing handoff")?;
+            assessment.validate(s, seal)?;
+            Event::Assessed { assessment }
+        }
+        Output::Checked(agrees) => Event::Checked { agrees },
+        Output::Rejected => Event::Failure {
+            reason: Failure::Rejected,
+        },
+        _ => bail!("invalid response"),
+    })
+}
+fn drive(
+    db: &mut Store,
+    mut r: Record,
+    installation: &Installation,
+    steps: Option<u8>,
+) -> Result<Value> {
+    ensure!(
+        r.definition.pins == installation.pins && r.definition.controller == build()?,
+        "installation changed"
+    );
+    db.recover(&mut r)?;
+    for _ in 0..steps.unwrap_or(3) {
+        let Some(role) = r.verify()?.next() else {
+            break;
+        };
+        let operation = id();
+        let req = r.request(role, &operation)?;
+        db.advance(
+            &mut r,
+            Event::Start {
+                role,
+                operation: operation.clone(),
+                request_sha: digest(&req)?,
+            },
+        )?;
+        let event = match installation.invoke(&req) {
+            Ok(output) => finish(&r, &operation, output).unwrap_or(Event::Failure {
+                reason: Failure::InvalidReply,
+            }),
+            Err(_) => Event::Failure {
+                reason: Failure::Unavailable,
+            },
+        };
+        db.advance(&mut r, event)?;
+    }
+    db.load(&r.run)?.summary(r.verify()?)
+}
+
+fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
+    ensure!(fs::symlink_metadata(dir)?.is_dir(), "invalid export");
+    let record: Record = evidence::checked(&dir.join("record.json"), expect)?;
+    ensure!(digest(&record)? == expect, "noncanonical record");
+    let stage = record.verify()?;
+    ensure!(!stage.running(), "unsettled operation");
+    let mut result = record.summary(stage)?;
+    result["integrity"] = json!("verified");
+    result["semantic_recheck"] = json!("unverified");
+    if let Some(p) = profile {
+        let install = Installation::load(p)?;
+        ensure!(record.recheck(&install)?, "method verification disagreed");
+        result["semantic_recheck"] = json!("checked");
+    }
+    Ok(result)
+}
+fn run(cli: Cli) -> Result<Value> {
+    let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
+    let store = |write| Store::open(cli.home.as_deref().context("supply --home")?, write);
+    match cli.action {
+        Command::Bind {
+            method,
+            module,
+            checker_key,
+        } => {
+            ensure!(wire::id(&method), "bad method revision");
+            let path = module.canonicalize()?;
+            let sha = hash(&evidence::bytes(&path)?);
+            let roles: std::collections::BTreeMap<_, _> = ROLES
+                .into_iter()
+                .map(|r| (r, json!({"file":path,"sha256":sha})))
+                .collect();
+            Ok(
+                json!({"schema":"installation/1","method":method,"roles":roles,"checker_key":checker_key}),
+            )
+        }
+        Command::Plan(inputs) => {
+            let d = prepare(inputs, &install()?)?;
+            Ok(
+                json!({"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":digest(&d)?,"deployment":"unqualified"}),
+            )
+        }
+        Command::Run {
+            inputs,
+            command_id,
+            expect,
+            steps,
+        } => {
+            let install = install()?;
+            let command = command_id.unwrap_or_else(id);
+            ensure!(valid_id(&command), "invalid command id");
+            let definition = prepare(inputs, &install)?;
+            let fingerprint = digest(&definition)?;
+            ensure!(
+                expect.is_none_or(|s| s == fingerprint),
+                "changed fingerprint"
+            );
+            let mut db = store(true)?;
+            if let Some(run) = db.lookup(&command)? {
+                let old = db.load(&run)?;
+                ensure!(old.fingerprint == fingerprint, "command conflict");
+                return old.summary(old.verify()?);
+            }
+            let r = Record {
+                schema: "record/2".into(),
+                run: id(),
+                command,
+                definition,
+                fingerprint,
+                log: vec![],
+            };
+            db.create(&r)?;
+            drive(&mut db, r, &install, steps)
+        }
+        Command::Resume { run, steps } => {
+            let mut db = store(true)?;
+            let r = db.load(&run)?;
+            drive(&mut db, r, &install()?, steps)
+        }
+        Command::Cancel { run } => {
+            let mut db = store(true)?;
+            let mut r = db.load(&run)?;
+            db.recover(&mut r)?;
+            ensure!(r.verify()?.next().is_some(), "no pending action");
+            db.advance(&mut r, Event::Cancelled)?;
+            r.summary(r.verify()?)
+        }
+        Command::Show { run } => {
+            let r = store(false)?.load(&run)?;
+            r.summary(r.verify()?)
+        }
+        Command::Report { run } => {
+            let r = store(false)?.load(&run)?;
+            let i = install()?;
+            ensure!(i.pins == r.definition.pins, "report reader changed");
+            let mut result = r.summary(r.verify()?)?;
+            result["view"] = match i.invoke(&r.request(Role::Reader, "view")?) {
+                Ok(Output::View(view)) => json!({"available":true,"data":view}),
+                _ => json!({"available":false}),
+            };
+            Ok(result)
+        }
+        Command::Export {
+            run,
+            dir,
+            include_protected,
+        } => {
+            ensure!(include_protected, "export requires --include-protected");
+            let r = store(false)?.load(&run)?;
+            ensure!(!r.verify()?.running(), "operation unresolved");
+            let mut b = fs::DirBuilder::new();
+            b.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(&dir)?;
+            let sha = evidence::save(&dir.join("record.json"), &r)?;
+            check(&dir, &sha, None)
+        }
+        Command::Check { dir, expect } => check(&dir, &expect, cli.profile.as_deref()),
+        Command::Role => unreachable!(),
+    }
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let profile = cli.adapter.as_deref();
-    let external = profile.is_some();
-    let write = matches!(
-        cli.action,
-        Action::Run { .. }
-            | Action::Reproduce { .. }
-            | Action::Resume { .. }
-            | Action::Cancel { .. }
-    );
-    let action = match cli.action {
-        Action::Trace {
-            directory,
-            expect,
-            variant,
-            repetition,
-            task,
-            rows,
-        } => {
-            let (r, _) = bundle::read_record(&directory, Some(&expect))?;
-            let extra = rows.map(|p| read(File::open(p)?)).transpose()?;
-            return print_json(analysis::trace(&r, &variant, repetition, &task, extra)?);
-        }
-        Action::Check { directory, expect } => {
-            return print_json(bundle::check(&directory, expect.as_deref())?);
-        }
-        Action::Worker => return worker::run(),
-        Action::Supervise {
-            folder,
-            backend,
-            request_sha,
-            reconcile,
-        } => return supervisor::supervise(&folder, profile, &backend, &request_sha, reconcile),
-        Action::Plan { file } => {
-            let p = load(file)?;
-            ensure!(
-                p.schema != "confirmation/1",
-                "confirmation plans require a frozen study"
-            );
-            let budget = p.validate(external)?;
-            let backend = supervisor::identity(profile)?;
-            let mut preview =
-                json!({"plan_sha":digest(&p)?,"backend":backend,"budget":budget,"plan":p});
-            if p.is_ablation() || p.is_program() {
-                preview["order"] = json!(
-                    (1..=p.repetitions)
-                        .map(|rep| {
-                            (0..p.variants.len())
-                                .map(|slot| &p.variants[p.scheduled(rep, slot)].name)
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>()
-                );
-            }
-            return print_json(preview);
-        }
-        a => a,
-    };
-    let home = match cli.home {
-        Some(p) => p,
-        None => env::home_dir().context("set --home")?.join(".isobench"),
-    };
-    if let Action::Study(cmd) = action {
-        return print_json(cmd.execute(&home, profile)?);
+    if matches!(cli.action, Command::Role) {
+        return supervision::child();
     }
-    let mut db = Store::open(&home, write)?;
-    match &action {
-        Action::Export { id, .. }
-        | Action::Show { id }
-        | Action::Select { id }
-        | Action::Qualify { id }
-        | Action::Verify { id }
-        | Action::Cancel { id }
-        | Action::Resume { id, .. }
-        | Action::Reproduce { id, .. } => {
-            ensure!(
-                !db.managed(id)?,
-                "active study owns experiment; use study commands"
-            );
-        }
-        Action::Compare { left, right } => ensure!(
-            !db.managed(left)? && !db.managed(right)?,
-            "active study owns experiment"
-        ),
-        _ => {}
-    }
-    let result = match action {
-        Action::Export { id, destination } => bundle::export(&db, &id, &destination)?,
-        Action::List => json!(db.list()?),
-        Action::Show { id } => {
-            let r = controller::verify(&db, &id)?;
-            json!({"experiment":r.experiment,"plan":r.plan,"receipts":r.receipts,"summary":analysis::summary(&r)})
-        }
-        Action::Verify { id } => {
-            let r = controller::verify(&db, &id)?;
-            ensure!(
-                db.outstanding()?.as_deref() != Some(&id),
-                "unsettled operation"
-            );
-            json!({"integrity":"verified","summary":analysis::summary(&r)})
-        }
-        Action::Compare { left, right } => analysis::compare(
-            &controller::verify(&db, &left)?,
-            &controller::verify(&db, &right)?,
-        )?,
-        Action::Select { id } => analysis::select(&controller::verify(&db, &id)?)?,
-        Action::Qualify { id } => analysis::qualify(&controller::verify(&db, &id)?)?,
-        Action::Cancel { id } => {
-            controller::verify(&db, &id)?;
-            db.close(&id, true)?;
-            analysis::summary(&controller::verify(&db, &id)?)
-        }
-        Action::Resume { id, steps } => {
-            analysis::summary(&controller::drive(&mut db, &id, profile, steps)?)
-        }
-        Action::Run { .. } | Action::Reproduce { .. } => {
-            let backend = supervisor::identity(profile)?;
-            let (p, parent, cmd, steps) = match action {
-                Action::Run {
-                    file,
-                    command_id,
-                    expect,
-                    expect_backend,
-                    steps,
-                } => {
-                    let p = load(file)?;
-                    if let Some(sha) = expect {
-                        ensure!(digest(&p)? == sha, "plan_changed");
-                    }
-                    if let Some(sha) = expect_backend {
-                        ensure!(sha == backend, "backend_changed");
-                    }
-                    (p, None, command_id, steps)
-                }
-                Action::Reproduce { id, command_id } => {
-                    let record = controller::verify(&db, &id)?;
-                    ensure!(record.experiment.backend == backend, "backend drift");
-                    ensure!(
-                        record.experiment.state != "active",
-                        "source is still active"
-                    );
-                    (record.plan, Some(id), command_id, None)
-                }
-                _ => unreachable!(),
-            };
-            let command = cmd.unwrap_or_else(id);
-            ensure!(
-                valid_id(&command),
-                "command ID must be 32 lowercase hex digits"
-            );
-            eprintln!("command {command}");
-            let (key, created) = db.start(&p, &backend, external, &command, parent.as_deref())?;
-            eprintln!("experiment {key}");
-            if created {
-                analysis::summary(&controller::drive(&mut db, &key, profile, steps)?)
-            } else {
-                analysis::summary(&controller::verify(&db, &key)?)
-            }
-        }
-        _ => unreachable!(),
-    };
-    print_json(result)
-}
-fn print_json(value: Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(&value)?);
+    println!("{}", serde_json::to_string(&run(cli)?)?);
     Ok(())
 }

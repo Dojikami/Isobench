@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, ensure};
-use contracts::{LIMIT, hash};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
 };
+use wire::{LIMIT, hash};
 
 // Stage on the destination volume. Existing evidence is never replaced.
 pub fn publish(path: &Path, data: &[u8]) -> Result<String> {

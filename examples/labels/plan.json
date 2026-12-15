@@ -1,0 +1,43 @@
+{
+  "schema": "workload/2",
+  "method": "classification.1",
+  "objective": "Verify the routing interface with deterministic predictions",
+  "config": {
+    "policy": "nearest",
+    "examples": [
+      {
+        "text": "reset a password",
+        "label": "access"
+      },
+      {
+        "text": "check an invoice",
+        "label": "billing"
+      }
+    ],
+    "instructions": []
+  },
+  "tasks": [
+    {
+      "id": "first",
+      "needs": [],
+      "input": {
+        "text": "forgot my password",
+        "replies": []
+      },
+      "outputs": [
+        "label"
+      ]
+    },
+    {
+      "id": "second",
+      "needs": [],
+      "input": {
+        "text": "invoice copy",
+        "replies": []
+      },
+      "outputs": [
+        "label"
+      ]
+    }
+  ]
+}
