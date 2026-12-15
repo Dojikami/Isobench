@@ -2,6 +2,37 @@
 //! Commitments check the context declared by the adapter. They are not attestation.
 use super::*;
 
+impl Variant {
+    pub(super) fn controls(&self) -> Result<[Self; 2]> {
+        ensure!(self.method == Method::Panel, "ablation requires a panel");
+        let policy = self
+            .panel
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing panel policy"))?;
+        let reader = |name: &str, instruction: &str| Self {
+            name: name.into(),
+            model: self.model.clone(),
+            method: Method::Reader,
+            instruction: instruction.into(),
+            max_tokens: self.max_tokens,
+            panel: None,
+        };
+        Ok([
+            reader("first_only", &self.instruction),
+            reader("peer_only", &policy.peer_instruction),
+        ])
+    }
+}
+
+pub(super) fn check_reader(w: &Work, input: &Input, call: &Call) -> Result<()> {
+    ensure!(
+        call.messages_sha.as_ref()
+            == Some(&context(&w.variant.instruction, &w.examples, &input.text)?),
+        "standalone reader context mismatch"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Arbitration {

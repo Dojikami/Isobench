@@ -108,6 +108,11 @@ def panel_turns(v, examples, text, calls):
 
 
 def turns(v, examples, text, calls):
+    if v["method"] == "reader":
+        samples = compact([dict(text=e["text"], label=e["label"]) for e in examples])
+        yield "predict", [{"role": "system", "content": v["instruction"] + "\nExamples\n" + samples},
+                          {"role": "user", "content": text}]
+        return
     if v["method"] == "panel":
         yield from panel_turns(v, examples, text, calls)
         return
@@ -125,7 +130,7 @@ def turns(v, examples, text, calls):
 
 def classify(job, instance, port, model, runtime, hardware, journal):
     v = job["variant"]
-    if v["method"] not in ("chat", "review", "panel") or model != v["model"]:
+    if v["method"] not in ("chat", "review", "panel", "reader") or model != v["model"]:
         return {"kind": "failed", "reason": "infrastructure"}
     calls = []
     for item in job["inputs"]:
@@ -133,7 +138,7 @@ def classify(job, instance, port, model, runtime, hardware, journal):
             call = complete(port, model, v, messages, item["id"], role, journal / str(len(calls)))
             if call is None:
                 return {"kind": "failed", "reason": "infrastructure"}
-            if v["method"] == "panel":
+            if v["method"] in ("panel", "reader"):
                 call["messages_sha"] = hashlib.sha256(compact(messages).encode()).hexdigest()
             persist(journal / f"{len(calls)}.call", call)
             calls.append(call)

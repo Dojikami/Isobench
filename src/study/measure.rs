@@ -139,28 +139,16 @@ fn improves(a: &Arm, b: &Arm, goal: Goal) -> bool {
 }
 
 fn paired(challenger: &Arm, baseline: &Arm) -> Value {
-    let mut wins = 0u32;
-    let mut losses = 0u32;
-    for (x, y) in challenger.hits.iter().zip(&baseline.hits) {
-        wins += u32::from(x > y);
-        losses += u32::from(x < y);
-    }
-    // Exact two-sided sign test under exchangeable win/loss signs, ties omitted.
-    // Keep a rational probability in the durable record (at most 32 distinct tasks).
-    let n = wins + losses;
-    let mut coefficient = 1u64;
-    let mut cumulative = 1u64;
-    for k in 1..=wins.min(losses) {
-        coefficient = coefficient * u64::from(n + 1 - k) / u64::from(k);
-        cumulative += coefficient;
-    }
-    let denominator = 1u64 << n;
-    json!({"task_wins":wins,"task_losses":losses,"task_ties":baseline.hits.len()-n as usize,
-        "accuracy_delta":{"numerator":challenger.correct as i64-baseline.correct as i64,"denominator":baseline.planned},
-        "exact_sign_test":{"numerator":(2*cumulative).min(denominator),"denominator":denominator},
-        "call_delta":challenger.calls as i64-baseline.calls as i64,
-        "generated_token_delta":challenger.reported_generated_tokens.zip(baseline.reported_generated_tokens)
-            .map(|(x,y)|x as i64-y as i64)})
+    let mut paired = crate::analysis::paired_hits(&challenger.hits, &baseline.hits);
+    paired["accuracy_delta"] = json!({"numerator":challenger.correct as i64-baseline.correct as i64,"denominator":baseline.planned});
+    paired["call_delta"] = json!(challenger.calls as i64 - baseline.calls as i64);
+    paired["generated_token_delta"] = json!(
+        challenger
+            .reported_generated_tokens
+            .zip(baseline.reported_generated_tokens)
+            .map(|(x, y)| x as i64 - y as i64)
+    );
+    paired
 }
 
 fn provenance(record: &Record) -> Value {

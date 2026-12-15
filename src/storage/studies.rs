@@ -12,16 +12,6 @@ pub struct StudyRow {
     pub decision: Option<Value>,
 }
 
-pub fn material_key(text: &str) -> String {
-    hash(
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-            .as_bytes(),
-    )
-}
-
 fn inputs(plan: &Plan) -> impl Iterator<Item = String> + '_ {
     plan.examples
         .iter()
@@ -33,11 +23,13 @@ pub(super) fn register_inputs(tx: &Transaction<'_>, plan: &Plan) -> Result<()> {
     for key in inputs(plan) {
         let reserved: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM material m JOIN studies s ON m.reserved_by=s.id
-             WHERE m.digest=? AND s.decision IS NULL)",
+             WHERE m.digest=?1 AND s.decision IS NULL)
+             OR EXISTS(SELECT 1 FROM ablation_cases a JOIN experiments e ON a.experiment=e.id
+             WHERE a.digest=?1 AND e.state='active')",
             [&key],
             |r| r.get(0),
         )?;
-        ensure!(!reserved, "material reserved for a study");
+        ensure!(!reserved, "material reserved for a study or ablation");
         tx.execute("INSERT OR IGNORE INTO material(digest) VALUES(?)", [key])?;
     }
     Ok(())

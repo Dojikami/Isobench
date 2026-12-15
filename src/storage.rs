@@ -84,7 +84,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            (1..=2).contains(&version) || (write && version == 0),
+            (1..=3).contains(&version) || (write && version == 0),
             "unsupported database schema {version}"
         );
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -120,6 +120,19 @@ impl Store {
         if write && version < 2 {
             db.migrate_studies()?;
         }
+        if write && version < 3 {
+            db.conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE ablation_cases(
+                   digest TEXT NOT NULL REFERENCES material(digest),
+                   experiment TEXT NOT NULL REFERENCES experiments(id),
+                   PRIMARY KEY(digest,experiment)
+                 ) STRICT;
+                 CREATE INDEX ablation_owner ON ablation_cases(experiment);
+                 PRAGMA user_version=3;
+                 COMMIT;",
+            )?;
+        }
         Ok(db)
     }
     pub fn folder(&self, op: &str) -> PathBuf {
@@ -131,6 +144,17 @@ impl Store {
     pub fn plan(&self, e: &Experiment) -> Result<Plan> {
         let plan: Plan = evidence::checked(&self.plan_path(&e.id), &e.plan_sha)?;
         plan.validate(e.external)?;
+        if plan.is_ablation() {
+            let mut q = self.conn.prepare("SELECT a.digest FROM ablation_cases a
+                JOIN material m ON a.digest=m.digest WHERE a.experiment=? AND m.reserved_by IS NULL")?;
+            let actual = q
+                .query_map([&e.id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+            ensure!(
+                actual == plan.tasks.iter().map(|t| material_key(&t.text)).collect(),
+                "ablation reservation drift"
+            );
+        }
         Ok(plan)
     }
     pub fn start(
@@ -166,15 +190,34 @@ impl Store {
         }
         plan.validate(external)?;
         ensure!(
-            plan.schema == "experiment/1",
+            plan.schema == "experiment/1" || plan.is_ablation(),
             "confirmation plans require a frozen study"
         );
+        // The writer lock covers this pre-flight and the transaction below.
+        if plan.is_ablation() && parent.is_none() {
+            for task in &plan.tasks {
+                let prior: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM material WHERE digest=?)",
+                    [material_key(&task.text)],
+                    |r| r.get(0),
+                )?;
+                ensure!(!prior, "ablation task already used or reserved");
+            }
+        }
         let prepared = self.prepare(plan, backend, external, command, parent, &fingerprint)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         studies::register_inputs(&tx, plan)?;
         prepared.insert(&tx)?;
+        if plan.is_ablation() {
+            for task in &plan.tasks {
+                tx.execute(
+                    "INSERT INTO ablation_cases(digest,experiment) VALUES(?,?)",
+                    params![material_key(&task.text), prepared.key],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok((prepared.key, true))
     }
@@ -226,7 +269,7 @@ impl Store {
             .context("experiment not found")?;
         let mut q = self.conn.prepare(
             "SELECT id,variant,repetition,workload,evaluation,accepted
-             FROM runs WHERE experiment=? ORDER BY repetition,variant",
+             FROM runs WHERE experiment=? ORDER BY repetition,rowid",
         )?;
         let mut ops = self.conn.prepare(
             "SELECT id,stage,request_sha,receipt_sha,started,finished
@@ -411,7 +454,8 @@ impl Prepared<'_> {
             ],
         )?;
         for rep in 1..=self.plan.repetitions {
-            for i in 0..self.plan.variants.len() {
+            for slot in 0..self.plan.variants.len() {
+                let i = self.plan.scheduled(rep, slot);
                 tx.execute(
                     "INSERT INTO runs(id,experiment,variant,repetition) VALUES(?,?,?,?)",
                     params![id(), self.key, i as u32, rep],

@@ -413,7 +413,7 @@ fn schema_one_migration_registers_previously_seen_text() {
     let lab = Lab::new();
     let a = lab.ok(&["run", "plan"]);
     lab.db()
-        .execute_batch("DROP TABLE material; DROP TABLE studies; PRAGMA user_version=1;")
+        .execute_batch("DROP TABLE ablation_cases; DROP TABLE material; DROP TABLE studies; PRAGMA user_version=1;")
         .unwrap();
     assert_eq!(lab.ok(&["verify", key(&a)])["integrity"], "verified");
     assert_eq!(lab.ok(&["study", "list"]), json!([]));
@@ -431,7 +431,7 @@ fn schema_one_migration_registers_previously_seen_text() {
         lab.db()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     assert_eq!(lab.ok(&["verify", key(&a)])["integrity"], "verified");
     lab.plan(&study_design());

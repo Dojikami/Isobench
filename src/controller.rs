@@ -85,7 +85,7 @@ pub fn validate_record(
     let mut receipts = Vec::new();
     for (n, run) in experiment.runs.iter().enumerate() {
         ensure!(
-            run.variant == n % width
+            run.variant == plan.scheduled((n / width) as u32 + 1, n % width)
                 && run.repetition as usize == 1 + n / width
                 && valid_id(&run.id),
             "wrong planned run"

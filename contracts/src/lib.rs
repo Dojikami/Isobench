@@ -16,6 +16,15 @@ pub fn read<T: DeserializeOwned>(r: impl Read) -> Result<T> {
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+pub fn material_key(text: &str) -> String {
+    hash(
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .as_bytes(),
+    )
+}
 pub fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hash(&serde_json::to_vec(value)?))
 }
@@ -64,6 +73,7 @@ pub enum Method {
     Chat,
     Review,
     Panel,
+    Reader,
 }
 impl Method {
     pub fn max_calls(self) -> u32 {
@@ -108,9 +118,33 @@ record!(Budget {
     requested_tokens: u32
 });
 impl Plan {
+    pub fn is_ablation(&self) -> bool {
+        self.schema == "ablation/1"
+    }
+
+    /// Only expand user input. A sealed plan must already contain both controls.
+    pub fn expand(mut self) -> Result<Self> {
+        if self.is_ablation() && self.variants.len() == 1 {
+            self.variants.extend(self.variants[0].controls()?);
+        }
+        Ok(self)
+    }
+
+    /// Zero-based variant at a slot in a one-based repetition.
+    pub fn scheduled(&self, repetition: u32, slot: usize) -> usize {
+        if self.is_ablation() {
+            (slot + (repetition - 1) as usize) % 3
+        } else {
+            slot
+        }
+    }
+
     pub fn validate(&self, external: bool) -> Result<Budget> {
         ensure!(
-            matches!(self.schema.as_str(), "experiment/1" | "confirmation/1"),
+            matches!(
+                self.schema.as_str(),
+                "experiment/1" | "confirmation/1" | "ablation/1"
+            ),
             "unsupported experiment schema"
         );
         ensure!(
@@ -149,7 +183,28 @@ impl Plan {
             );
         }
         let search = self.tasks.iter().any(|t| t.split == Split::Search);
-        if self.schema == "confirmation/1" {
+        if self.is_ablation() {
+            ensure!(
+                !search && self.criteria.is_some() && self.variants.len() == 3,
+                "ablation requires validation tasks, criteria and one panel with two controls"
+            );
+            ensure!(
+                self.variants[1..] == self.variants[0].controls()?,
+                "unmatched ablation controls"
+            );
+            let mut texts = HashSet::new();
+            for value in self
+                .examples
+                .iter()
+                .map(|e| &e.text)
+                .chain(self.tasks.iter().map(|t| &t.text))
+            {
+                ensure!(
+                    texts.insert(material_key(value)),
+                    "overlapping ablation material"
+                );
+            }
+        } else if self.schema == "confirmation/1" {
             ensure!(
                 !search && self.variants.len() == 2 && self.criteria.is_some(),
                 "invalid confirmation plan"
@@ -188,6 +243,10 @@ impl Plan {
                 panel.validate()?;
             }
             match v.method {
+                Method::Reader => ensure!(
+                    self.is_ablation() && external,
+                    "reader requires a panel ablation"
+                ),
                 Method::Chat | Method::Review | Method::Panel => ensure!(
                     external && nonempty(&v.instruction) && (1..=2048).contains(&v.max_tokens),
                     "chat requires an approved adapter, instruction and token cap"
@@ -323,6 +382,12 @@ impl Request {
                     ensure!(group[0].task == input.id, "wrong call order");
                     if w.variant.method == Method::Panel {
                         panel::check(w, input, group)?;
+                    } else if w.variant.method == Method::Reader {
+                        ensure!(
+                            group.len() == 1 && group[0].role == "predict",
+                            "invalid standalone reader"
+                        );
+                        panel::check_reader(w, input, &group[0])?;
                     } else {
                         let roles: &[_] = if w.variant.method == Method::Review {
                             &["predict", "review"]

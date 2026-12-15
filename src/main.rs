@@ -90,7 +90,7 @@ enum Action {
     Worker,
 }
 fn load(file: PathBuf) -> Result<Plan> {
-    read(File::open(file)?)
+    read::<Plan>(File::open(file)?)?.expand()
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -122,9 +122,20 @@ fn main() -> Result<()> {
             );
             let budget = p.validate(external)?;
             let backend = supervisor::identity(profile)?;
-            return print_json(
-                json!({"plan_sha":digest(&p)?,"backend":backend,"budget":budget,"plan":p}),
-            );
+            let mut preview =
+                json!({"plan_sha":digest(&p)?,"backend":backend,"budget":budget,"plan":p});
+            if p.is_ablation() {
+                preview["order"] = json!(
+                    (1..=p.repetitions)
+                        .map(|rep| {
+                            (0..3)
+                                .map(|slot| &p.variants[p.scheduled(rep, slot)].name)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+            return print_json(preview);
         }
         a => a,
     };

@@ -3,6 +3,8 @@ use anyhow::{Result, ensure};
 use contracts::*;
 use serde::Serialize;
 use serde_json::{Value, json};
+mod ablation;
+pub use ablation::ablation;
 
 #[derive(Serialize, Default)]
 struct Counts {
@@ -151,7 +153,7 @@ fn uniform(r: &Record) -> bool {
     !envs.is_empty() && envs.windows(2).all(|w| w[0] == w[1])
 }
 pub fn summary(r: &Record) -> Value {
-    json!({
+    let mut summary = json!({
         "experiment_id":r.experiment.id,"command_id":r.experiment.command_id,
         "state":r.experiment.state,"plan_sha":r.experiment.plan_sha,
         "complete_coverage":complete(r),"uniform_runtime":uniform(r),
@@ -160,7 +162,11 @@ pub fn summary(r: &Record) -> Value {
             "variant":r.plan.variants[run.variant].name,"repetition":run.repetition
         })).collect::<Vec<_>>(),
         "variants":totals(r)
-    })
+    });
+    if let Some(report) = ablation(r) {
+        summary["ablation"] = report;
+    }
+    summary
 }
 
 #[derive(Serialize)]
@@ -272,6 +278,10 @@ pub fn compare(a: &Record, b: &Record) -> Result<Value> {
 }
 pub fn select(r: &Record) -> Result<Value> {
     ensure!(
+        !r.plan.is_ablation(),
+        "ablation has fixed controls; inspect the verified contrasts"
+    );
+    ensure!(
         r.plan.schema == "experiment/1",
         "confirmation has no search cases; use the study decision"
     );
@@ -307,4 +317,25 @@ pub fn select(r: &Record) -> Result<Value> {
         "winner":stats[best].variant,"validated_gain":validated,"recommended":recommended,"qualification":assessments,
         "inputs":stats,"receipt_digests":r.experiment.runs.iter().flat_map(|run|run.operations.iter().map(|o|&o.receipt_sha)).collect::<Vec<_>>() }),
     )
+}
+
+/// Exact two-sided sign test on distinct tasks. Repetitions affect the
+/// direction of each task's difference, never the number of signs.
+pub(crate) fn paired_hits(left: &[u32], right: &[u32]) -> Value {
+    let mut wins = 0u32;
+    let mut losses = 0u32;
+    for (x, y) in left.iter().zip(right) {
+        wins += u32::from(x > y);
+        losses += u32::from(x < y);
+    }
+    let n = wins + losses;
+    let mut coefficient = 1u64;
+    let mut cumulative = 1u64;
+    for k in 1..=wins.min(losses) {
+        coefficient = coefficient * u64::from(n + 1 - k) / u64::from(k);
+        cumulative += coefficient;
+    }
+    let denominator = 1u64 << n;
+    json!({"task_wins":wins,"task_losses":losses,"task_ties":right.len()-n as usize,
+        "exact_sign_test":{"numerator":(2*cumulative).min(denominator),"denominator":denominator}})
 }

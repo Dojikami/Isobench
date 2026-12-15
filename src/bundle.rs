@@ -18,6 +18,8 @@ struct Manifest {
     schema: String,
     record_sha: String,
     plan_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ablation: Option<Value>,
 }
 
 fn object(root: &Path, sha: &str) -> Result<PathBuf> {
@@ -50,6 +52,7 @@ pub fn export(db: &Store, id: &str, dir: &Path) -> Result<Value> {
         schema: "export/1".into(),
         record_sha,
         plan_sha,
+        ablation: analysis::ablation(&r),
     };
     let seal = evidence::save(&dir.join("export.json"), &manifest)?;
     check(dir, Some(&seal))
@@ -86,5 +89,9 @@ pub fn read_record(dir: &Path, expected: Option<&str>) -> Result<(controller::Re
         ensure!(hash(&bytes) == sha, "object digest mismatch");
         Ok(bytes)
     })?;
+    ensure!(
+        manifest.ablation == analysis::ablation(&record),
+        "ablation report drift"
+    );
     Ok((record, seal))
 }

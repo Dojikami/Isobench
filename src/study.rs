@@ -72,12 +72,10 @@ impl Design {
             .map(|t| &t.text)
             .chain(self.plan.examples.iter().map(|e| &e.text))
         {
-            let normalized = text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-            ensure!(texts.insert(normalized), "overlapping study material");
+            ensure!(
+                texts.insert(material_key(text)),
+                "overlapping study material"
+            );
         }
         Ok(b)
     }
