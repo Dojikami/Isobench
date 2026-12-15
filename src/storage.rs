@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+mod studies;
+pub use studies::StudyRow;
 
 pub fn id() -> String {
     let mut bytes = [0u8; 16];
@@ -82,7 +84,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version == 1 || (write && version == 0),
+            (1..=2).contains(&version) || (write && version == 0),
             "unsupported database schema {version}"
         );
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -110,11 +112,15 @@ impl Store {
             // Use one snapshot for all queries in a read-only CLI invocation.
             conn.execute_batch("BEGIN DEFERRED")?;
         }
-        Ok(Self {
+        let mut db = Self {
             conn,
             dir: dir.canonicalize()?,
             _writer: lock,
-        })
+        };
+        if write && version < 2 {
+            db.migrate_studies()?;
+        }
+        Ok(db)
     }
     pub fn folder(&self, op: &str) -> PathBuf {
         self.dir.join("operations").join(op)
@@ -159,30 +165,41 @@ impl Store {
             return Ok((key, false));
         }
         plan.validate(external)?;
-        let key = id();
-        let sha = evidence::save(&self.plan_path(&key), plan)?;
+        ensure!(
+            plan.schema == "experiment/1",
+            "confirmation plans require a frozen study"
+        );
+        let prepared = self.prepare(plan, backend, external, command, parent, &fingerprint)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO experiments(id,command_id,fingerprint,parent,plan_sha,backend,external)
-             VALUES(?,?,?,?,?,?,?)",
-            params![key, command, fingerprint, parent, sha, backend, external],
-        )?;
-        for rep in 1..=plan.repetitions {
-            for i in 0..plan.variants.len() {
-                tx.execute(
-                    "INSERT INTO runs(id,experiment,variant,repetition) VALUES(?,?,?,?)",
-                    params![id(), key, i as u32, rep],
-                )?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO audit(subject,event) VALUES(?,'plan_admitted')",
-            [&key],
-        )?;
+        studies::register_inputs(&tx, plan)?;
+        prepared.insert(&tx)?;
         tx.commit()?;
-        Ok((key, true))
+        Ok((prepared.key, true))
+    }
+    fn prepare<'a>(
+        &self,
+        plan: &'a Plan,
+        backend: &'a str,
+        external: bool,
+        command: &'a str,
+        parent: Option<&'a str>,
+        fingerprint: &'a str,
+    ) -> Result<Prepared<'a>> {
+        plan.validate(external)?;
+        let key = id();
+        let sha = evidence::save(&self.plan_path(&key), plan)?;
+        Ok(Prepared {
+            plan,
+            backend,
+            external,
+            command,
+            parent,
+            fingerprint,
+            key,
+            sha,
+        })
     }
     pub fn get(&self, key: &str) -> Result<Experiment> {
         ensure!(valid_id(key), "invalid experiment ID");
@@ -364,6 +381,47 @@ impl Store {
             params![key, state],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+}
+
+struct Prepared<'a> {
+    key: String,
+    sha: String,
+    plan: &'a Plan,
+    backend: &'a str,
+    external: bool,
+    command: &'a str,
+    parent: Option<&'a str>,
+    fingerprint: &'a str,
+}
+impl Prepared<'_> {
+    fn insert(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        tx.execute(
+            "INSERT INTO experiments(id,command_id,fingerprint,parent,plan_sha,backend,external)
+             VALUES(?,?,?,?,?,?,?)",
+            params![
+                self.key,
+                self.command,
+                self.fingerprint,
+                self.parent,
+                self.sha,
+                self.backend,
+                self.external
+            ],
+        )?;
+        for rep in 1..=self.plan.repetitions {
+            for i in 0..self.plan.variants.len() {
+                tx.execute(
+                    "INSERT INTO runs(id,experiment,variant,repetition) VALUES(?,?,?,?)",
+                    params![id(), self.key, i as u32, rep],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO audit(subject,event) VALUES(?,'plan_admitted')",
+            [&self.key],
+        )?;
         Ok(())
     }
 }

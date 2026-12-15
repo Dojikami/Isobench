@@ -96,7 +96,7 @@ record!(Budget {
 impl Plan {
     pub fn validate(&self, external: bool) -> Result<Budget> {
         ensure!(
-            self.schema == "experiment/1",
+            matches!(self.schema.as_str(), "experiment/1" | "confirmation/1"),
             "unsupported experiment schema"
         );
         ensure!(
@@ -134,10 +134,15 @@ impl Plan {
                 "invalid, overlapping or duplicate task"
             );
         }
-        ensure!(
-            self.tasks.iter().any(|t| t.split == Split::Search),
-            "missing search tasks"
-        );
+        let search = self.tasks.iter().any(|t| t.split == Split::Search);
+        if self.schema == "confirmation/1" {
+            ensure!(
+                !search && self.variants.len() == 2 && self.criteria.is_some(),
+                "invalid confirmation plan"
+            );
+        } else {
+            ensure!(search, "missing search tasks");
+        }
         if let Some(c) = &self.criteria {
             ensure!(
                 c.min_accuracy_bps <= 10000

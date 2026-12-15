@@ -8,6 +8,11 @@ use std::{
 use tempfile::{TempDir, tempdir};
 
 const SAMPLE: &str = include_str!("../examples/routing.json");
+fn study_design() -> Value {
+    let mut data: Value = serde_json::from_str(include_str!("../examples/study.json")).unwrap();
+    data["plan"]["repetitions"] = json!(1);
+    data
+}
 struct Lab(TempDir);
 impl Lab {
     fn new() -> Self {
@@ -264,4 +269,155 @@ fn portable_readback_does_not_require_sqlite_and_detects_tampering() {
         .join(a["plan_sha"].as_str().unwrap());
     fs::write(file, "tampered").unwrap();
     lab.err(&["check", "bundle"], "digest mismatch");
+}
+
+#[test]
+fn freezes_before_confirmation_and_rejects_reuse() {
+    let lab = Lab::new();
+    let mut design = study_design();
+    let third = design["plan"]["variants"][0].clone();
+    design["plan"]["variants"]
+        .as_array_mut()
+        .unwrap()
+        .push(third);
+    design["plan"]["variants"][2]["name"] = json!("other");
+    lab.plan(&design);
+    let cmd = "a".repeat(32);
+    let preview = lab.ok(&["study", "plan", "plan"]);
+    assert_eq!(preview["budget_ceiling"]["runs"], 5);
+    assert!(!lab.dir().exists());
+    let args = [
+        "study",
+        "run",
+        "plan",
+        "--search-only",
+        "--command-id",
+        &cmd,
+    ];
+    let frozen = lab.ok(&args);
+    let id = frozen["study_id"].as_str().unwrap();
+    let confirm = frozen["confirmation_id"].as_str().unwrap();
+    assert_eq!(frozen["choice"]["candidate"], "candidate");
+    assert_eq!(frozen["settled_operations"], 0);
+    assert_eq!(lab.ok(&args), frozen);
+    lab.err(
+        &["study", "run", "plan", "--command-id", &cmd],
+        "command_conflict",
+    );
+    lab.err(&["resume", confirm], "active study owns");
+    lab.err(&["show", confirm], "active study owns");
+    lab.err(&["study", "verify", id], "incomplete");
+    let search_path = lab
+        .dir()
+        .join("experiments")
+        .join(frozen["search_id"].as_str().unwrap())
+        .join("plan.json");
+    let search = fs::read_to_string(search_path).unwrap();
+    assert!(!search.contains("validation") && !search.contains("password recovery request"));
+    assert_eq!(
+        lab.db()
+            .query_row("SELECT COUNT(*) FROM operations", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    design["plan"]["tasks"][4]["text"] = json!("  PASSWORD   recovery Request ");
+    design["plan"]["tasks"][4]["id"] = json!("renamed");
+    design["plan"]["benchmark"] = json!("changed");
+    lab.plan(&design);
+    lab.err(&["study", "run", "plan"], "already used");
+    lab.plan(&design["plan"]);
+    lab.err(&["run", "plan"], "reserved");
+    let done = lab.ok(&["study", "resume", id]);
+    assert_eq!(done["decision"]["outcome"], "confirmed");
+    assert_eq!(done["decision"]["paired"]["task_wins"], 2);
+    assert_eq!(done["decision"]["metrics"].as_array().unwrap().len(), 2);
+    assert_eq!(lab.ok(&["study", "resume", id]), done);
+    assert_eq!(lab.ok(&["study", "verify", id])["integrity"], "verified");
+    lab.plan(&design);
+    lab.err(&["study", "run", "plan"], "already used");
+    let export = lab.ok(&["study", "export", id, "study"]);
+    assert_eq!(
+        lab.ok(&[
+            "study",
+            "check",
+            "study",
+            "--expect",
+            export["study_sha"].as_str().unwrap()
+        ]),
+        export
+    );
+    let path = lab.0.path().join("study/study.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["decision"]["recommended"] = json!("other");
+    fs::write(path, manifest.to_string()).unwrap();
+    lab.err(&["study", "check", "study"], "decision drift");
+    lab.db()
+        .execute("UPDATE studies SET choice='{}'", [])
+        .unwrap();
+    lab.err(&["study", "verify", id], "selection drift");
+}
+
+#[test]
+fn validation_can_reverse_a_search_win() {
+    let lab = Lab::new();
+    let mut design = study_design();
+    for i in 3..6 {
+        design["plan"]["tasks"][i]["expected"] = json!("billing");
+    }
+    lab.plan(&design);
+    let s = lab.ok(&["study", "run", "plan"]);
+    assert_eq!(s["choice"]["candidate"], "candidate");
+    assert_eq!(s["decision"]["recommended"], "baseline");
+    assert_eq!(s["decision"]["outcome"], "retained");
+    assert_eq!(s["decision"]["paired"]["task_losses"], 2);
+}
+
+#[test]
+fn no_winner_never_exposes_confirmation() {
+    let lab = Lab::new();
+    let mut d = study_design();
+    d["plan"]["variants"].as_array_mut().unwrap().reverse();
+    lab.plan(&d);
+    let s = lab.ok(&["study", "run", "plan"]);
+    assert_eq!(s["decision"]["outcome"], "stopped_after_search");
+    assert!(s["confirmation_id"].is_null());
+    assert_eq!(lab.ok(&["list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cancelled_confirmation_remains_inconclusive_and_reserved() {
+    let lab = Lab::new();
+    lab.plan(&study_design());
+    let s = lab.ok(&["study", "run", "plan", "--search-only"]);
+    let id = s["study_id"].as_str().unwrap();
+    let cancelled = lab.ok(&["study", "cancel", id]);
+    assert_eq!(cancelled["decision"]["outcome"], "inconclusive");
+    assert_eq!(cancelled["settled_operations"], 0);
+    lab.err(&["study", "run", "plan"], "already used");
+    assert_eq!(lab.ok(&["study", "verify", id])["integrity"], "verified");
+}
+
+#[test]
+fn schema_one_migration_registers_previously_seen_text() {
+    let lab = Lab::new();
+    let a = lab.ok(&["run", "plan"]);
+    lab.db()
+        .execute_batch("DROP TABLE material; DROP TABLE studies; PRAGMA user_version=1;")
+        .unwrap();
+    assert_eq!(lab.ok(&["verify", key(&a)])["integrity"], "verified");
+    let mut design = study_design();
+    design["plan"]["tasks"][4]["text"] = json!("  LOST   Password ");
+    lab.plan(&design);
+    lab.err(&["study", "run", "plan"], "already used");
+    assert_eq!(
+        lab.db()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(lab.ok(&["verify", key(&a)])["integrity"], "verified");
+    lab.plan(&study_design());
+    let fresh = lab.ok(&["study", "run", "plan"]);
+    assert_eq!(fresh["decision"]["outcome"], "confirmed");
 }

@@ -3,6 +3,7 @@ mod bundle;
 mod controller;
 mod evidence;
 mod storage;
+mod study;
 mod supervisor;
 mod worker;
 use anyhow::{Context, Result, ensure};
@@ -26,6 +27,9 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Run a prospective optimization study on fresh cases.
+    #[command(subcommand)]
+    Study(study::Command),
     /// Validate the plan and display its digest and maximum requested budget.
     Plan { file: PathBuf },
     /// Admit the matrix, then execute sequentially.
@@ -124,7 +128,30 @@ fn main() -> Result<()> {
         Some(p) => p,
         None => env::home_dir().context("set --home")?.join(".isobench"),
     };
+    if let Action::Study(cmd) = action {
+        return print_json(cmd.execute(&home, profile)?);
+    }
     let mut db = Store::open(&home, write)?;
+    match &action {
+        Action::Export { id, .. }
+        | Action::Show { id }
+        | Action::Select { id }
+        | Action::Qualify { id }
+        | Action::Verify { id }
+        | Action::Cancel { id }
+        | Action::Resume { id, .. }
+        | Action::Reproduce { id, .. } => {
+            ensure!(
+                !db.managed(id)?,
+                "active study owns experiment; use study commands"
+            );
+        }
+        Action::Compare { left, right } => ensure!(
+            !db.managed(left)? && !db.managed(right)?,
+            "active study owns experiment"
+        ),
+        _ => {}
+    }
     let result = match action {
         Action::Export { id, destination } => bundle::export(&db, &id, &destination)?,
         Action::List => json!(db.list()?),

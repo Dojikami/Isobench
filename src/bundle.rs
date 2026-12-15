@@ -55,6 +55,10 @@ pub fn export(db: &Store, id: &str, dir: &Path) -> Result<Value> {
     check(dir, Some(&seal))
 }
 pub fn check(dir: &Path, expected: Option<&str>) -> Result<Value> {
+    let (record, seal) = read_record(dir, expected)?;
+    Ok(json!({"summary":analysis::summary(&record),"integrity":"verified","export_sha":seal}))
+}
+pub fn read_record(dir: &Path, expected: Option<&str>) -> Result<(controller::Record, String)> {
     for folder in [dir.to_owned(), dir.join("objects"), dir.join("records")] {
         ensure!(
             fs::symlink_metadata(folder)?.is_dir(),
@@ -82,5 +86,5 @@ pub fn check(dir: &Path, expected: Option<&str>) -> Result<Value> {
         ensure!(hash(&bytes) == sha, "object digest mismatch");
         Ok(bytes)
     })?;
-    Ok(json!({"summary":analysis::summary(&record),"integrity":"verified","export_sha":seal}))
+    Ok((record, seal))
 }
