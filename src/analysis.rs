@@ -5,6 +5,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 mod ablation;
 pub use ablation::ablation;
+mod programs;
+pub use programs::{program_report, trace};
 
 #[derive(Serialize, Default)]
 struct Counts {
@@ -170,6 +172,9 @@ pub fn summary(r: &Record) -> Value {
     });
     if let Some(report) = ablation(r) {
         summary["ablation"] = report;
+    }
+    if let Some(report) = program_report(r) {
+        summary["programs"] = report;
     }
     summary
 }

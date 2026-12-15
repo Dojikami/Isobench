@@ -74,6 +74,21 @@ enum Action {
         #[arg(long)]
         expect: Option<String>,
     },
+    /// Reconstruct one program trajectory and optionally apply the submission to new rows.
+    Trace {
+        directory: PathBuf,
+        #[arg(long)]
+        expect: String,
+        #[arg(long)]
+        variant: String,
+        #[arg(long)]
+        repetition: u32,
+        #[arg(long)]
+        task: String,
+        /// JSON array of integer rows. Never included in the sealed grade.
+        #[arg(long)]
+        rows: Option<PathBuf>,
+    },
     /// Select on search cases and check for held-out improvement.
     Select { id: String },
     /// Test the predeclared quality, latency and call limits on validation cases.
@@ -104,6 +119,18 @@ fn main() -> Result<()> {
             | Action::Cancel { .. }
     );
     let action = match cli.action {
+        Action::Trace {
+            directory,
+            expect,
+            variant,
+            repetition,
+            task,
+            rows,
+        } => {
+            let (r, _) = bundle::read_record(&directory, Some(&expect))?;
+            let extra = rows.map(|p| read(File::open(p)?)).transpose()?;
+            return print_json(analysis::trace(&r, &variant, repetition, &task, extra)?);
+        }
         Action::Check { directory, expect } => {
             return print_json(bundle::check(&directory, expect.as_deref())?);
         }

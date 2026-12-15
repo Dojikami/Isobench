@@ -1,4 +1,4 @@
-"""Independent exact-match audit of a *complete* export, using Python stdlib only."""
+"""Independent audit of a complete experiment export, using Python stdlib only."""
 import argparse
 import hashlib
 from itertools import groupby
@@ -181,6 +181,12 @@ def audit(root, seal, details=None):
     require(exp["state"] == "concluded" and exp["plan_sha"] == manifest["plan_sha"],
             "missing conclusion or wrong plan")
     plan = obj(exp["plan_sha"])
+    if plan["schema"] == "program/1":
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import program_audit
+        return program_audit.audit(manifest, exp, plan, obj, details)
+    require("programs" not in manifest, "unexpected program report")
     tasks = plan["tasks"]
     width = len(plan["variants"])
     require(plan["schema"] in ("experiment/1", "confirmation/1", "ablation/1")

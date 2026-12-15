@@ -20,6 +20,8 @@ struct Manifest {
     plan_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ablation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    programs: Option<Value>,
 }
 
 fn object(root: &Path, sha: &str) -> Result<PathBuf> {
@@ -53,6 +55,7 @@ pub fn export(db: &Store, id: &str, dir: &Path) -> Result<Value> {
         record_sha,
         plan_sha,
         ablation: analysis::ablation(&r),
+        programs: analysis::program_report(&r),
     };
     let seal = evidence::save(&dir.join("export.json"), &manifest)?;
     check(dir, Some(&seal))
@@ -92,6 +95,10 @@ pub fn read_record(dir: &Path, expected: Option<&str>) -> Result<(controller::Re
     ensure!(
         manifest.ablation == analysis::ablation(&record),
         "ablation report drift"
+    );
+    ensure!(
+        manifest.programs == analysis::program_report(&record),
+        "program report drift"
     );
     Ok((record, seal))
 }

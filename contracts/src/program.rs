@@ -226,6 +226,19 @@ pub fn grade(plan: &Plan, index: usize, s: &Submission, target: String) -> Resul
 }
 
 impl Challenge {
+    /// Preview data only. This never issues an assessment or alters the receipt.
+    pub fn apply(&self, turn: usize, rows: &Table) -> Result<Value> {
+        ensure!(table(rows, self.width, 64), "invalid input table");
+        let raw = self.candidates.get(turn).context("missing attempt")?;
+        let output = Action::parse(raw)
+            .ok_or("invalid")
+            .and_then(|a| a.run(rows, self.width));
+        Ok(match output {
+            Ok(rows) => json!({"rows":rows}),
+            Err(e) => json!({"error":e}),
+        })
+    }
+
     pub fn score(&self) -> Result<Score> {
         let mut trials = vec![];
         let mut pass = false;
