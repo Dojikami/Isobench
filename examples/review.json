@@ -1,0 +1,79 @@
+{
+  "schema": "experiment/1",
+  "objective": "Does a second review turn improve ticket classification over one turn?",
+  "benchmark": "routing@1",
+  "repetitions": 1,
+  "timeout_s": 180,
+  "examples": [
+    {
+      "text": "reverse a card charge",
+      "label": "billing"
+    },
+    {
+      "text": "get an invoice copy",
+      "label": "billing"
+    },
+    {
+      "text": "reset my password",
+      "label": "access"
+    },
+    {
+      "text": "delivery tracking number",
+      "label": "shipping"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "s1",
+      "text": "password reset link expired",
+      "expected": "access",
+      "split": "search"
+    },
+    {
+      "id": "s2",
+      "text": "unexpected charge",
+      "expected": "billing",
+      "split": "search"
+    },
+    {
+      "id": "s3",
+      "text": "delivery tracking missing",
+      "expected": "shipping",
+      "split": "search"
+    },
+    {
+      "id": "v1",
+      "text": "wrong invoice",
+      "expected": "billing",
+      "split": "validation"
+    },
+    {
+      "id": "v2",
+      "text": "lost password",
+      "expected": "access",
+      "split": "validation"
+    },
+    {
+      "id": "v3",
+      "text": "delivery status",
+      "expected": "shipping",
+      "split": "validation"
+    }
+  ],
+  "variants": [
+    {
+      "name": "chat",
+      "method": "chat",
+      "model": "example-model",
+      "max_tokens": 128,
+      "instruction": "Classify a help desk ticket. Answer with exactly one lowercase label."
+    },
+    {
+      "name": "review",
+      "method": "review",
+      "model": "example-model",
+      "max_tokens": 128,
+      "instruction": "Classify a help desk ticket. Answer with exactly one lowercase label."
+    }
+  ]
+}

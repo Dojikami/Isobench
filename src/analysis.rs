@@ -1,0 +1,248 @@
+use crate::controller::Record;
+use anyhow::{Result, ensure};
+use contracts::*;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Serialize, Default)]
+struct Counts {
+    correct: usize,
+    assessed: usize,
+}
+#[derive(Serialize, Default)]
+struct Summary {
+    variant: String,
+    planned: u32,
+    evaluated: u32,
+    search: Counts,
+    validation: Counts,
+    calls: usize,
+    call_us: u64,
+    reported_generated_tokens: Option<u64>,
+}
+fn totals(r: &Record) -> Vec<Summary> {
+    let mut stats: Vec<_> = r
+        .plan
+        .variants
+        .iter()
+        .map(|v| Summary {
+            variant: v.name.clone(),
+            planned: r.plan.repetitions,
+            reported_generated_tokens: Some(0),
+            ..Default::default()
+        })
+        .collect();
+    for (run, receipts) in r.experiment.runs.iter().zip(&r.receipts) {
+        let summary = &mut stats[run.variant];
+        for receipt in receipts {
+            match &receipt.outcome {
+                Outcome::Submission(s) => {
+                    for c in &s.calls {
+                        summary.calls += 1;
+                        summary.call_us += c.elapsed_us;
+                        summary.reported_generated_tokens = summary
+                            .reported_generated_tokens
+                            .zip(c.generated_tokens)
+                            .map(|(n, k)| n + u64::from(k));
+                    }
+                }
+                Outcome::Report(v) => {
+                    summary.evaluated += 1;
+                    for (task, verdict) in r.plan.tasks.iter().zip(&v.verdicts) {
+                        let counts = match task.split {
+                            Split::Search => &mut summary.search,
+                            Split::Validation => &mut summary.validation,
+                        };
+                        counts.assessed += 1;
+                        counts.correct += usize::from(verdict.pass);
+                    }
+                }
+                Outcome::Failed { .. } => {}
+            }
+        }
+    }
+    for s in &mut stats {
+        if s.calls == 0 || s.evaluated < s.planned {
+            s.reported_generated_tokens = None;
+        }
+    }
+    stats
+}
+fn conditions(r: &Record) -> Vec<(&str, &str)> {
+    r.receipts
+        .iter()
+        .flatten()
+        .filter_map(|x| match &x.outcome {
+            Outcome::Submission(s) => Some((
+                s.environment.runtime.as_str(),
+                s.environment.hardware.as_str(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+fn complete(r: &Record) -> bool {
+    r.experiment.state == "concluded" && r.experiment.runs.iter().all(|run| run.accepted.is_some())
+}
+fn uniform(r: &Record) -> bool {
+    let envs = conditions(r);
+    !envs.is_empty() && envs.windows(2).all(|w| w[0] == w[1])
+}
+pub fn summary(r: &Record) -> Value {
+    json!({
+        "experiment_id":r.experiment.id,"command_id":r.experiment.command_id,
+        "state":r.experiment.state,"plan_sha":r.experiment.plan_sha,
+        "complete_coverage":complete(r),"uniform_runtime":uniform(r),
+        "activities":r.experiment.runs.iter().map(|run|json!({
+            "id":run.id,"workload":run.workload,"evaluation":run.evaluation,
+            "variant":r.plan.variants[run.variant].name,"repetition":run.repetition
+        })).collect::<Vec<_>>(),
+        "variants":totals(r)
+    })
+}
+
+#[derive(Serialize)]
+struct Assessment<'a> {
+    variant: &'a str,
+    status: &'static str,
+    runtime: Option<&'a str>,
+    hardware: Option<&'a str>,
+    validation_hits: usize,
+    validation_total: usize,
+    p95_task_us: Option<u64>,
+    calls_per_task: usize,
+    all_normal_stops: bool,
+}
+
+fn assess<'a>(r: &'a Record, c: &Criteria) -> Vec<Assessment<'a>> {
+    let mut results = vec![];
+    for (index, s) in totals(r).into_iter().enumerate() {
+        let variant = &r.plan.variants[index];
+        let width = if variant.method == Method::Review {
+            2
+        } else {
+            1
+        };
+        let mut durations = vec![];
+        let mut envs = std::collections::BTreeSet::new();
+        let mut normal = true;
+        for (run, receipts) in r.experiment.runs.iter().zip(&r.receipts) {
+            if run.variant != index {
+                continue;
+            }
+            if let Some(Outcome::Submission(sub)) = receipts.first().map(|r| &r.outcome) {
+                envs.insert((&sub.environment.runtime, &sub.environment.hardware));
+                for (t, calls) in r.plan.tasks.iter().zip(sub.calls.chunks_exact(width)) {
+                    if t.split == Split::Validation {
+                        normal &= calls.iter().all(|call| call.finish == "stop");
+                        durations.push(calls.iter().map(|call| call.elapsed_us).sum::<u64>());
+                    }
+                }
+            }
+        }
+        let consistent = envs.len() == 1;
+        let env = envs.first().filter(|_| consistent);
+        let covered = r.experiment.state == "concluded" && consistent && s.evaluated == s.planned;
+        durations.sort_unstable();
+        let p95 = covered.then(|| durations[(durations.len() * 95).div_ceil(100) - 1]);
+        let status = if !covered {
+            "inconclusive"
+        } else if normal
+            && s.validation.correct * 10000 >= s.validation.assessed * c.min_accuracy_bps as usize
+            && width <= c.max_calls_per_task as usize
+            && p95.is_some_and(|n| n <= u64::from(c.max_p95_us))
+        {
+            "pass"
+        } else {
+            "fail"
+        };
+        results.push(Assessment {
+            variant: &variant.name,
+            status,
+            runtime: env.map(|e| e.0.as_str()),
+            hardware: env.map(|e| e.1.as_str()),
+            validation_hits: s.validation.correct,
+            validation_total: s.validation.assessed,
+            p95_task_us: p95,
+            calls_per_task: width,
+            all_normal_stops: covered && normal,
+        });
+    }
+    results
+}
+pub fn qualify(r: &Record) -> Result<Value> {
+    let c = r
+        .plan
+        .criteria
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no frozen qualification criteria"))?;
+    Ok(
+        json!({"schema":"qualification/1","experiment":r.experiment.id,"plan_sha":r.experiment.plan_sha,
+        "criteria":c,"metric":"validation-task-sum-us/1","results":assess(r,c)}),
+    )
+}
+pub fn compare(a: &Record, b: &Record) -> Result<Value> {
+    let mut first = a.plan.clone();
+    first.variants = b.plan.variants.clone();
+    ensure!(
+        first == b.plan && a.experiment.backend == b.experiment.backend,
+        "incompatible plans or backend"
+    );
+    ensure!(
+        complete(a) && complete(b),
+        "comparison requires complete verified coverage"
+    );
+    ensure!(
+        uniform(a) && uniform(b) && conditions(a).first() == conditions(b).first(),
+        "observed runtime or hardware differs"
+    );
+    let outputs = |r: &Record| {
+        r.receipts
+            .iter()
+            .flatten()
+            .filter_map(|x| match &x.outcome {
+                Outcome::Submission(s) => {
+                    Some(s.calls.iter().map(|c| c.output.clone()).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(
+        json!({"left":summary(a),"right":summary(b),"same_plan":a.plan==b.plan,"same_outputs":if a.plan==b.plan{Some(outputs(a)==outputs(b))}else{None}}),
+    )
+}
+pub fn select(r: &Record) -> Result<Value> {
+    ensure!(
+        complete(r) && uniform(r),
+        "selection requires complete verified coverage on comparable runtimes"
+    );
+    let stats = totals(r);
+    ensure!(
+        stats.len() > 1 && stats[0].validation.assessed > 0,
+        "need a challenger and held-out validation"
+    );
+    let mut best = 0;
+    for i in 1..stats.len() {
+        if stats[i].search.correct > stats[best].search.correct {
+            best = i;
+        }
+    }
+    let assessments = r.plan.criteria.as_ref().map(|c| assess(r, c));
+    let eligible = |i: usize| assessments.as_ref().is_none_or(|a| a[i].status == "pass");
+    let validated =
+        best != 0 && stats[best].validation.correct > stats[0].validation.correct && eligible(best);
+    let recommended = if validated {
+        Some(&stats[best].variant)
+    } else if eligible(0) {
+        Some(&stats[0].variant)
+    } else {
+        None
+    };
+    Ok(
+        json!({"schema":"selection/1","experiment":r.experiment.id,"plan_sha":r.experiment.plan_sha,
+        "rule":"most search hits, first wins ties, require strict validation gain over first",
+        "winner":stats[best].variant,"validated_gain":validated,"recommended":recommended,"qualification":assessments,
+        "inputs":stats,"receipt_digests":r.experiment.runs.iter().flat_map(|run|run.operations.iter().map(|o|&o.receipt_sha)).collect::<Vec<_>>() }),
+    )
+}
