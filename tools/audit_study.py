@@ -22,24 +22,28 @@ def measure(records, rule, goal):
     for i, variant in enumerate(plan["variants"]):
         calls = []
         durations = []
+        peak = 0
         scores = [0] * len(plan["tasks"])
         for submission, verdicts in observations[i::width]:
             calls.extend(submission["calls"])
             for j, v in enumerate(verdicts):
                 scores[j] += v["pass"]
-                durations.append(sum(c["elapsed_us"] for c in submission["calls"]
-                                     if c["task"] == v["task"]))
+                group = [c for c in submission["calls"] if c["task"] == v["task"]]
+                peak = max(peak, len(group))
+                durations.append(sum(c["elapsed_us"] for c in group))
         p95 = sorted(durations)[math.ceil(len(durations) * .95) - 1]
         normal = all(c["finish"] == "stop" for c in calls)
         tokens = [c.get("generated_tokens") for c in calls]
         generated = None if None in tokens else sum(tokens)
         feasible = (normal and p95 <= rule["max_p95_us"]
                     and sum(scores) * 10000 >= rule["min_accuracy_bps"] * len(durations)
-                    and len(calls) <= rule["max_calls_per_task"] * len(durations)
+                    and peak <= rule["max_calls_per_task"]
                     and (goal != "minimize_tokens" or generated is not None))
         rows.append(dict(name=variant["name"], correct=sum(scores), assessed=len(durations),
                          planned=len(durations), calls=len(calls), reported_generated_tokens=generated,
                          call_us=sum(durations), p95_task_us=p95, normal_stops=normal, eligible=feasible))
+        if variant["method"] == "panel":
+            rows[-1]["panel"] = records["panels"][variant["name"]]
         hits.append(scores)
     return rows, hits, conditions
 

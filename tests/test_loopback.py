@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "target/debug" / ("isobench.exe" if os.name == "nt" else "isobench")
 ADAPTER = ROOT / "adapters/loopback.py"
 PLAN = ROOT / "examples/review.json"
+PANEL = ROOT / "examples/panel.json"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -34,6 +35,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         messages = data["messages"]
         result = "billing"
+        instruction = messages[0]["content"]
+        if instruction.startswith(("First reader", "Peer reader", "Resolve")):
+            text = messages[1]["content"]
+            if instruction.startswith("Resolve"):
+                text = json.loads(text)[0]
+            if "delivery" in text:
+                result = "shipping"
+            if "password" in text and not instruction.startswith("First reader"):
+                result = "access"
+            if getattr(self.server, "invalid_drafts", False) and not instruction.startswith("Resolve"):
+                result = 'unknown "label"'
+            if getattr(self.server, "bad_arbiter", False) and instruction.startswith("Resolve"):
+                result = "shipping"
         if len(messages) == 4 or getattr(self.server, "strong", False):
             text = messages[1]["content"]
             if "password" in text:
@@ -102,6 +116,122 @@ class Loopback(unittest.TestCase):
         path = self.root / "study.json"
         path.write_text(json.dumps(dict(schema="study/1", goal="minimize_tokens", plan=plan)))
         return path
+
+    def test_panel_study_context_cost_and_audit(self):
+        preview = self.command("study", "plan", PANEL)
+        self.assertEqual(preview["budget_ceiling"], dict(runs=4, calls=36, requested_tokens=4608))
+        frozen = self.command("study", "run", PANEL, "--search-only")
+        self.assertEqual(len(self.server.requests), 16)
+        self.assertEqual(frozen["choice"]["candidate"], "conditional")
+        result = self.command("study", "resume", frozen["study_id"])
+        self.assertEqual(len(self.server.requests), 32)
+        self.assertEqual(result["decision"]["outcome"], "confirmed")
+        self.assertEqual(result["decision"]["paired"]["call_delta"], -2)
+        short, full = result["decision"]["metrics"]
+        self.assertEqual([short["calls"], full["calls"]], [7, 9])
+        panel = short["panel"]
+        self.assertEqual((panel["agreements"], panel["arbitrations"]), (2, 1))
+        self.assertEqual((panel["corrected"], panel["regressed"]), (1, 0))
+        self.assertEqual(panel["roles"]["peer"]["correct"], 3)
+        self.assertEqual(panel["roles"]["arbitrate"]["reported_generated_tokens"], 2)
+        self.assertEqual(full["panel"]["arbitrations"], 3)
+        for request in self.server.requests:
+            system, user = request["messages"]
+            self.assertEqual(user["role"], "user")
+            if system["content"].startswith("Resolve"):
+                self.assertEqual(len(json.loads(user["content"])), 3)
+            else:
+                self.assertFalse(user["content"].startswith("["))
+            self.assertNotIn('"expected"', json.dumps(request))
+        directory = self.root / "panel"
+        seal = self.command("study", "export", result["study_id"], directory)["study_sha"]
+        auditor = [sys.executable, "-I", "-B", str(ROOT / "tools/audit_study.py")]
+        record = json.loads(subprocess.check_output([*auditor, directory, "--expect", seal]))
+        self.assertEqual(record["recommended"], "conditional")
+        self.assertEqual(self.command("study", "check", directory, "--expect", seal)["integrity"],
+                         "verified")
+        manifest = directory / "study.json"
+        changed = json.loads(manifest.read_bytes())
+        changed["decision"]["metrics"][0]["panel"]["corrected"] += 1
+        data = json.dumps(changed).encode()
+        manifest.write_bytes(data)
+        new_seal = hashlib.sha256(data).hexdigest()
+        for checker in [auditor, [*self.cli, "study", "check"]]:
+            result = subprocess.run([*checker, directory, "--expect", new_seal],
+                                    capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"drift", result.stderr)
+
+    def test_panel_regression_and_resealed_peer_context(self):
+        design = json.loads(PANEL.read_bytes())
+        plan = design["plan"]
+        plan["variants"] = plan["variants"][:1]
+        path = self.root / "forced.json"
+        path.write_bytes(json.dumps(plan).encode())
+        self.server.bad_arbiter = True
+        self.server.omit_usage = True
+        result = self.command("run", path)
+        panel = result["variants"][0]["panel"]
+        self.assertEqual(panel["regressed"], 2)
+        self.assertEqual(panel["corrected"], 0)
+        self.assertIsNone(panel["roles"]["peer"]["reported_generated_tokens"])
+        directory = self.root / "export"
+        seal = self.command("export", result["experiment_id"], directory)["export_sha"]
+        auditor = [sys.executable, "-I", "-B", str(ROOT / "tools/audit_export.py"),
+                   str(directory), "--expect"]
+        report = json.loads(subprocess.check_output([*auditor, seal]))
+        self.assertEqual(report["panels"]["full"], panel)
+
+        # Rebind all dependent digests, including the evaluation target. The
+        # proposal, final output, and verdict are unchanged.
+        def encode(obj):
+            data = json.dumps(obj).encode()
+            return data, hashlib.sha256(data).hexdigest()
+
+        def change_object(operation, field, change):
+            objects = directory / "objects"
+            value = json.loads((objects / operation[field]).read_bytes())
+            change(value)
+            data, sha = encode(value)
+            (objects / sha).write_bytes(data)
+            operation[field] = sha
+
+        record_path = directory / "records/experiment.json"
+        record = json.loads(record_path.read_bytes())
+        work, score = record["runs"][0]["operations"]
+        change_object(work, "receipt_sha", lambda d: d["outcome"]["calls"][1].update(
+            messages_sha=d["outcome"]["calls"][0]["messages_sha"]))
+        change_object(score, "request_sha", lambda d: d["job"].update(target=work["receipt_sha"]))
+        change_object(score, "receipt_sha", lambda d: d["outcome"].update(target=work["receipt_sha"]))
+        manifest_path = directory / "export.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        data, manifest["record_sha"] = encode(record)
+        record_path.write_bytes(data)
+        data, seal = encode(manifest)
+        manifest_path.write_bytes(data)
+        for checker in [auditor, [*self.cli, "check", directory, "--expect"]]:
+            failed = subprocess.run([*checker, seal], capture_output=True, timeout=10)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b"panel context mismatch", failed.stderr)
+
+    def test_invalid_agreement_requires_arbiter_and_checks_peak(self):
+        plan = json.loads(PANEL.read_bytes())["plan"]
+        plan["variants"] = plan["variants"][1:]
+        plan["criteria"]["max_calls_per_task"] = 2
+        plan["examples"][0]["text"] = 'débit "card" 多言語'
+        path = self.root / "panel.json"
+        path.write_bytes(json.dumps(plan).encode())
+        result = self.command("run", path)
+        self.assertEqual(result["variants"][0]["calls"], 14)
+        row = self.command("qualify", result["experiment_id"])["results"][0]
+        self.assertEqual(row["calls_per_task"], 3)
+        self.assertEqual(row["status"], "fail")
+        self.server.invalid_drafts = True
+        retry = self.command("reproduce", result["experiment_id"])
+        panel = retry["variants"][0]["panel"]
+        self.assertEqual(panel["agreements"], 0)
+        self.assertEqual(panel["arbitrations"], 6)
+        self.assertEqual(panel["corrected"], 6)
 
     def interrupt_study(self, receipts, *args):
         self.server.release.clear()
