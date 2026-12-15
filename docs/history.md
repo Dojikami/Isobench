@@ -1,0 +1,43 @@
+# Read historical records offline
+
+The five original release tags preserve their source, dependency locks, tests,
+commands and method semantics. Keep each original manifest, external seal,
+deployment record, provenance and the matching trusted executable and dependencies
+in private storage. Keep the earlier decision even if a later method disagrees.
+A missing input stays missing.
+
+| Tag | Record interpretation |
+| --- | --- |
+| milestone-1 | Classification matrix, ordering, exact matches and linked reproduction |
+| milestone-2 | Frozen search and confirmation with separately sealed children |
+| milestone-3 | Reader contexts, conditional arbitration and role costs |
+| milestone-4 | Rotated controls, matched cases and ablation reports |
+| milestone-5 | Table/1 actions, hidden trials, paired outcomes and draft reports |
+
+Use a known reader obtained independently of the submission. In an offline
+environment without service credentials, copy the record into a private
+directory and keep the original immutable. For example, with a trusted M5
+binary in an isolated directory, run the applicable pair below. Use an empty
+controller home. Never supply the old operating directory or an adapter.
+
+```sh
+./isobench --home scratch check COPY --expect SEAL
+python -I -B tools/audit_export.py COPY --expect SEAL
+
+./isobench --home scratch study check STUDY_COPY --expect STUDY_SEAL
+python -I -B tools/audit_study.py STUDY_COPY --expect STUDY_SEAL
+```
+
+The separately implemented Python readers cover complete records. For studies
+retain the design and both child exports where present. Test a wrong digest
+and compare decisions to the original reports. Use the original tag's reader
+for any interpretation the M5 reader cannot verify. Preserve the bytes and
+report the gap if that reader is unavailable. Opening a bundle, checking its
+method and reproducing the experiment are distinct operations.
+
+A backend fingerprint includes the original controller binary. Reconcile
+pending effects using the original owner before changing releases. Preserve
+reservations for unknown outcomes. Never rewrite a digest or repeat a launch
+to make a migration succeed. Snapshot all stores and rehearse recovery using
+copies before cutting over. New releases can retire execution commands without
+reinterpreting old evidence.
