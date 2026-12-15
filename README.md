@@ -1,8 +1,14 @@
 # Isobench
 
-Isobench runs bounded AI experiments from a terminal. A researcher can freeze a classification problem, compare configurations, score each submission independently and test a proposed improvement on fresh cases. One trusted operator controls a local installation.
+Isobench runs bounded AI experiments from a terminal. Compare one-shot and interactive programming agents, measure how a team of readers handles a classification task or test an improvement on fresh cases. Each submission has a separate evaluation and a portable evidence record. One trusted operator controls a local installation.
 
-**Upgrading?** Finish outstanding work with its original executable and back up the controller directory. The first write with milestone 4 [upgrades the database](docs/studies.md#reuse-migration-and-trust) to schema 3. Older binaries cannot open the upgraded database. Keep the original executable and profile for each frozen backend.
+**Upgrading?** Finish outstanding work with its original executable and back up the controller directory. The first write [upgrades older databases](docs/studies.md#reuse-migration-and-trust) to schema 3. Milestones 4 and 5 use the same SQLite schema. A milestone 4 binary cannot interpret program records. Keep separate installations and the original executable and profile for each frozen backend.
+
+## Compare programming agents
+
+The [program example](examples/program.json) asks a model to rank stores by revenue and find inventory shortages. One configuration must submit a transformation immediately. The other can preview a table, test a draft, read the result and revise its work. An independent evaluator runs every draft on the sample and hidden inputs. Only the final submission can earn credit.
+
+Follow the [program guide](docs/programs.md) to run a model, inspect repairs and failures, generate a private comparison report and apply a sealed submission to new rows offline. The small table language accepts integer data and fixed operations. It has no general code execution. To try the full workflow with a scripted service, run `cargo build --locked` and `python -I -B tests/test_programs.py -v` with Python 3.10 or newer.
 
 ## Try a complete experiment
 
@@ -55,7 +61,7 @@ By default, the controller writes to `~/.isobench`. Use `--home PATH` or `ISOBEN
 * `reproduce ID` creates a linked experiment with fresh identifiers. It reads the frozen plan and checks the backend fingerprint. The original file can be gone.
 * `export ID NEW_DIRECTORY` writes a private record and returns an `export_sha`. Keep this digest separately. `check DIRECTORY --expect EXPORT_SHA` verifies the files and recomputes assessments without the database or model.
 
-For a second implementation of the scoring check, run `python -I -B tools/audit_export.py DIRECTORY --expect EXPORT_SHA`. This optional standard-library auditor requires a complete run matrix. It reconstructs the final prediction for each task, checks that the scoring inputs match, and computes the totals independently of the Rust executable.
+For a second implementation of the scoring check, run `python -I -B tools/audit_export.py DIRECTORY --expect EXPORT_SHA`. This optional standard-library auditor requires a complete run matrix. It reconstructs the task outputs, checks the scoring inputs and computes totals independently of the Rust executable. For programs it also rebuilds tool feedback and executes every draft with a separate interpreter.
 
 **Exports include prompts, answer keys and model output.** No command uploads results. Review every file before sharing it. A digest checks integrity against a trusted reference. It cannot establish who created a record.
 
@@ -82,10 +88,10 @@ cargo fmt --all --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked
-python -I -B tests/test_loopback.py -v
+python -I -B -m unittest discover -s tests -v
 ```
 
-The optional Python suite starts a scripted HTTP service on loopback and tests interruption, timeout behavior and independent verification. See [implementation and qualification](docs/implementation.md) for design decisions and remaining work.
+The optional Python suite requires Python 3.10 or newer. It starts a scripted HTTP service on loopback and tests interruption, timeout behavior and independent verification. See [implementation and qualification](docs/implementation.md) for design decisions and remaining work.
 
 ## Reproducible checkpoints
 
@@ -93,6 +99,7 @@ The optional Python suite starts a scripted HTTP service on loopback and tests i
 * [Milestone 2](https://github.com/Dojikami/Isobench/tree/milestone-2) adds prospective optimization studies, held-out confirmation and paired analysis.
 * [Milestone 3](https://github.com/Dojikami/Isobench/tree/milestone-3) adds cooperative panels, conditional arbitration and verification of role contexts.
 * [Milestone 4](https://github.com/Dojikami/Isobench/tree/milestone-4) adds matched standalone controls, rotating run order and offline ablation reports.
+* [Milestone 5](https://github.com/Dojikami/Isobench/tree/milestone-5) adds interactive program synthesis, independent hidden tests, draft diagnostics and offline execution of submitted transformations.
 
 Build a tagged checkout with `cargo build --release --locked`. Use a separate controller directory for each version. See [contributing](CONTRIBUTING.md) for release checks.
 
