@@ -14,6 +14,11 @@ A missing input stays missing.
 | milestone-4 | Rotated controls, matched cases and ablation reports |
 | milestone-5 | Table/1 actions, hidden trials, paired outcomes and draft reports |
 
+Consult the versioned [example plans](https://github.com/Dojikami/Isobench/tree/milestone-5/examples),
+[adapter guide](https://github.com/Dojikami/Isobench/blob/milestone-5/docs/adapters.md)
+and [historical regression suites](https://github.com/Dojikami/Isobench/tree/milestone-5/tests)
+at the original tag. Keep that checkout independent of the current controller.
+
 Use a known reader obtained independently of the submission. In an offline
 environment without service credentials, copy the record into a private
 directory and keep the original immutable. For example, with a trusted M5

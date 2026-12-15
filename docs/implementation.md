@@ -1,65 +1,101 @@
 # Implementation and qualification
 
-## Milestones
+## Boundary decision
 
-| Increment | Working scope | Remaining qualification |
+A workload method determines how an input becomes an artifact and how that
+artifact is judged. The controller owns identity, limits, transitions, coverage
+and integrity. It must be possible to change the method without introducing
+a new controller job variant, verdict rule, SQL column or export field.
+
+M6 uses a Rust controller, local SQLite, file evidence and a separate Rust
+host process for each role. The process runs an import-free WebAssembly module
+using a bounded interpreter. This supplies an enforceable interface even on a
+machine where an ordinary child process would share the operator's filesystem
+access. The cost is that native programs, model endpoints and general-purpose
+agent tools cannot run through this interface. Installing a native program
+as the operator would violate that boundary.
+
+```text
+operator profile -> module identities and per-role grants
+                              |
+visible plan -> validator -> controller <-> SQLite decisions
+                              |        <-> create-only snapshots
+                              |
+                 fresh supervised instances
+                              |
+              executor -> sealed submission
+                              |
+              assessor -> assessment
+                              |
+               checker -> verification state
+
+reader <- permitted states and verdicts only
+```
+
+The arrows between stages denote data transfers through the controller.
+There is no shared mutable workspace between roles. See the
+[method contract](methods.md) for rights, limits and wire shapes.
+
+## State and failure handling
+
+The controller locks a private directory, requires schema 6 and uses SQLite
+WAL, FULL synchronization, foreign keys and short immediate transactions.
+Each admission binds a command ID to a fingerprint of the plan, protected
+input, pinned roles, checker grant and controller binary. A repeated command
+with a conflicting fingerprint fails. Generated IDs are random 128-bit
+values. An operator can supply a command ID before dispatch.
+
+The controller records the start of each work, assessment and verification
+operation before invoking the child. A unique index limits outstanding
+operations to one. Each operation binds its role, ID and complete request
+hash. The controller accepts an output of the expected kind only when its
+binding matches. It seals submitted bytes together with the run, work
+operation and definition fingerprint. The assessor receives only that fixed
+target. Verification reruns the method calculation using the selected checker.
+
+Each revision is a bounded snapshot. The controller stages, syncs and publishes
+the file without replacement before committing the revision pointer and digest.
+Reads check the prefix history against the recorded hashes. Recovery reconciles
+one pending snapshot against the last committed prefix. A matching published
+reply can finish the interrupted commit. An unresolved start without a reply
+records an interruption and never relaunches the operation. The child cannot
+initiate external effects. An abandoned child may finish computing within its
+fuel limit, without a channel to publish a result to a new controller.
+
+The CLI can stop between operations. Cancellation requires the writer lock
+and leaves sealed evidence intact. A failed assessment cannot change an earlier
+successful handoff. A failed checker leaves the assessment unverified. A
+disagreement remains visible. Independent replay cannot overwrite a prior
+decision. Use a new run for a fresh execution.
+
+## What was checked
+
+| Scope | Evidence | Remaining limit |
 | --- | --- | --- |
-| Local lifecycle | A CLI invocation admits a bounded matrix, supervises each job, collects predictions, scores independently and seals a record. | Cross-platform and power-loss tests |
-| External execution | A pinned process adapter receives one scoped assignment at a time. Scripted HTTP tests cover classification, review and lost controller recovery. | Qualify isolation, inference and retirement for each new deployment |
-| Analysis | Predeclared validation limits, comparisons, a fixed search rule, fresh linked repetitions and portable verification | Larger benchmarks and independent resource telemetry |
-| Prospective studies | A recorded design, case reservations, search-only selection, two-arm confirmation, paired accuracy analysis and an independently auditable decision | Broader task types, randomized scheduling and cross-installation provenance |
-| Cooperative panels | Separate reader prompts, mandatory or conditional arbitration, per-role accounting and reconstruction of declared contexts | Authenticated actor identities, multiple model endpoints and independent call metering |
-| Matched ablations | Two independent reader controls, rotating execution order, case-level paired counts, a verified cost and accuracy frontier and private reports | Broader task types, randomized ordering and stronger controls for service variability |
-| Program synthesis | Bounded sample tools, multi-turn repair, grading on hidden inputs, independent execution of every candidate and offline application to new rows | More languages, trusted timing of tool work and general code isolation |
+| Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
+| Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
+| Role boundary | Disallowed imports, synthetic file, network and credential probes, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. This is no general native sandbox. |
+| Recovery and integrity | Controller restart at selected transitions, corrupted history, wrong target, stale bindings, duplicate commands and changed intermediate evidence with recomputed digests | No power-loss, backup restore, remote takeover or hostile storage qualification |
+| Calculation | Both reference methods, direct and interactive paths, classification policies and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 
-The first implementation keeps the entire workflow executable on a developer machine. Any integration with a particular virtualization provider, private inference service or administrative account belongs outside the project.
+These are local checks. Every run reports deployment qualification as
+`unqualified`. There is no live service enforcement, actor delegation,
+independent billing, resource telemetry or automatic promotion in this release.
+A future integration must establish actual call identity, authorization,
+reservation, mediation, cancellation and settlement before claiming those
+controls. A recorded tool event cannot establish any of them.
 
-## Decisions
+## Preservation and limits
 
-**Authority and runtime.** One local OS principal owns the controller directory and chooses the trusted adapter. An experiment can supply data, model settings and thresholds. It cannot supply shell commands, executable extensions, output paths or network destinations. A Rust executable runs in separate controller, supervisor, reference worker and evaluator processes. The contracts library defines the protocol. The controller alone opens SQLite. Supervision and evaluation are separate invocations with different inputs. The built-in path has logical separation under one OS identity and supports only trusted fixed workers. The builder receives sample answers. Hidden fixtures are withheld until grading. Executing untrusted general-purpose code is outside this deployment contract.
+The controller's operational store, profile and export require OS access
+controls. Snapshots include protected inputs, and files are unencrypted.
+Digests require a trusted external reference. The local database and snapshots
+share a failure boundary. This release cannot detect rollback of the entire
+installation or prove a module's honesty. The interpreter is part of the
+trusted computing base. Pin approved binaries and treat all author-supplied
+data, including report content, as untrusted.
 
-**Storage.** A writer holds the controller lock. Read-only clients see one SQLite snapshot. The database enables foreign keys, WAL, full synchronous writes and an explicit schema version. Short immediate transactions commit the experiment with its ordered runs, reserve a single operation, or settle a checked receipt with the corresponding activity state. A unique partial index limits outstanding operations across experiments. External calls occur outside transactions. The plan and operation files are written to temporary files, synced, published without replacement and read back. SHA-256 binds them to the database. A failed transaction can leave an unreferenced file. No automatic cleanup removes such files.
-
-**Recovery.** Command IDs bind a plan, adapter fingerprint and reproduction parent. An identical replay returns the recorded experiment without advancing work. Use `resume` to continue. Only the controller invocation that issued a new assignment authorizes its first dispatch. The supervisor holds an operation lock, records a start marker and checks the expected runtime before launch. A saved receipt can settle a lost commit. A missing reference-worker receipt becomes an interrupted attempt. External recovery uses only the adapter's recovery entry point. An uncertain operation holds the global reservation. A timeout bounds the immediate adapter process and cannot prove cancellation on another machine.
-
-**Protocol choices.** One bounded JSON document per process uses EOF framing. Structured hashes use the compact, fixed field order of typed Rust serialization, with bounded integer values and ordered arrays. These are version-specific fingerprints. Interoperable canonicalization, long-lived remote channels, authenticated control leases and replicated recovery logs are deferred until a deployment needs them. The controller has no network listener. A local file lock and one writer cannot fence multiple hosts or recover from a stale database restore.
-
-**Harness.** Classification supports a single call, self-review, or a bounded cooperative panel. A fixed protocol makes the branch, visible inputs and maximum work independently checkable for each task. The adapter receives one assignment and runs the roles serially. A panel occupies one workload environment and uses one model. The supervisor checks a completed call ledger. It cannot authorize each role through a separate authenticated channel or independently meter the provider.
-
-**Programs.** A second workload family uses distinct build and grade jobs on the same two-stage lifecycle. This preserves the operation fence, backend binding and recovery protocol without creating classification tasks or migrating the database. The profile runs the whole interactive loop within a single build assignment. Only the sample tools have model-facing effects. The controller verifies the ordered ledger after handoff. A crash cannot be resumed at a new turn unless the original adapter can reconcile that assignment. The example adapter can only recover a completed receipt.
-
-**Execution boundary.** Table/1 is a small closed instruction set over bounded integer tables. The interpreter has no external capabilities. This lets Rust safely compute the same outputs inside verification. A general language would require a different boundary, including an isolated target that receives test inputs while the trusted evaluator retains answers. The Python example implements sample execution and grading in separate invocations using one interpreter. An independent Python auditor uses a separate implementation and the versioned instruction text. A digest of a reconstructed prompt checks the declared conversation. It cannot prove the request reached a provider. Operators should validate transport records separately.
-
-**Variable call counts.** The controller groups consecutive calls by task, requires exactly one group per input in order and checks each permitted role sequence. A conditional panel can use two or three calls for different tasks in the same run. Both the Rust checker and Python auditor reconstruct the allowed branch and message digests before accepting the final answer. Qualification uses the observed maximum calls per validation task. Study eligibility applies the same rule to each phase. See [panel measurements](panels.md#read-the-evidence) for attribution and interpretation.
-
-## Measurement contract
-
-Classification experiments and study phases execute variants in declaration order within each repetition. Matched ablations and program experiments rotate the order. The planner accepts up to eight variants and 16 repetitions. Classification allows 32 tasks and 64 training examples. [Program experiments](programs.md) allow eight problems, each with one visible sample and two to eight hidden tests. The combined ceilings are 32 runs, 128 calls and 65,536 requested output tokens. These caps bound requested work for one experiment. Providers and infrastructure must independently enforce spending and capacity. Unknown usage stays absent. The controller rejects reported completion counts above the per-call cap.
-
-**Matched controls.** A proposal embedded in a panel provides a useful observation. Testing the reader independently requires a fresh inference with the same context. An [ablation](ablations.md) expands one panel into three configurations before hashing the plan. The controller stores the planned runs in execution order and reconstructs the expected position from each repetition during verification. The paired comparisons match variants by identity within a repetition. Each control receives its own execution and evaluation. The experiment export includes a recomputable report for this plan type. Earlier plan and manifest encodings remain unchanged.
-
-The majority classifier counts training labels. The nearest classifier picks the example with the most overlapping distinct lowercase alphanumeric words. Ties favor the earliest example. Each prediction is scored by exact equality of the final recorded output with the expected label. A failed workload blocks scoring. Missing, failed or cancelled results are visible in the matrix and prevent ranking.
-
-An optional `criteria` object pins minimum validation accuracy in basis points, maximum p95 task latency in microseconds and the allowed calls per task. The task duration is the sum of the recorded serial call intervals for that task. The nearest-rank p95 is taken over all validation tasks and repetitions of a variant. It excludes provisioning, scoring and between-call time. Local intervals measure classification using a monotonic clock. External durations and usage depend on the adapter. Very short local measurements are resolution-sensitive. Incomplete coverage or varying runtime descriptions yield an inconclusive qualification. Abnormal finish reasons fail the validation gate.
-
-`select` chooses the largest number of search hits, breaking ties by declared order. It checks that configuration against the first variant on validation cases, requiring a strict gain and any frozen qualification limits. Without a validated gain, an eligible baseline is retained. If the baseline also fails the limits, no recommendation is returned. Inputs and receipt digests accompany the decision. No configuration is promoted automatically. Search and validation use disjoint inputs in the same scheduled runs. These illustrative results do not establish statistical significance or independent prospective validation.
-
-`compare` requires complete coverage, matching plan fields outside the variants, a matching backend fingerprint and consistent runtime and hardware descriptions. A matching label does not attest to a server's physical hardware or model revision. `reproduce` creates fresh IDs and preserves the parent. Nondeterministic services may produce different predictions.
-
-**Prospective optimization.** The [study workflow](studies.md) gives the optimizer a search record and fixed policy. The original matrix workflow remains available for exploratory work. A study uses the same supervisor, adapter protocol and scoring checks twice. One transaction records the search choice and creates the corresponding confirmation experiment. Only the chosen challenger and the original baseline can run in that experiment. Another transaction records the decision after settlement. The CLI can reconstruct both decisions from the evidence. An explicit study ID links the design and both experiments across interruptions.
-
-## Evidence and checks
-
-A database references one plan under `experiments/ID` and a request and receipt for each settled operation under `operations/ID`. A portable record contains a manifest, a structured experiment record and digest-addressed objects. It includes all planned attempts and controller-visible scoring inputs. Private adapter journals, environment images, executables, administrative logs and credentials stay outside the export. Keep those separately for deployment audits and future reruns. The export can recheck scoring without executing code from the bundle. It is not a disaster-recovery backup.
-
-Verified locally with the locked Rust build and a Python standard-library loopback test service. Tests cover complete runs, withheld labels, fresh reproduction, score reconciliation, budget and schema rejection, command conflicts, cancellation, evidence loss, export corruption, mismatched evaluations and recovery before settlement. The HTTP suite interrupts a live controller during inference, checks that the original supervisor finishes once, simulates service refusal and confirms that an uncertain timeout blocks additional dispatch. Real provider behavior and VM isolation require separate deployment qualification.
-
-Study tests cover schema migration, normalized case reuse, a frozen choice before confirmation, rejected direct access to active child experiments, early stopping, cancellation, a search win reversed by confirmation, missing token counts, interruption during confirmation and altered recommendations with recomputed digests.
-
-Panel tests exercise both arbitration policies, invalid agreement, wrong role order, altered proposals and contexts, omitted token counts, an arbiter that makes correct answers wrong, variable call counts, non-ASCII inputs and tampering with rehashed evidence. Existing plans and receipts omit the new optional fields. The current verifier can still read earlier exports. Older binaries cannot read panel records. Keep separate backups when changing versions.
-
-Ablation tests cover control substitution, altered digests, worst-case budgets, normalized reservations, migrations, interruption between assignments, changed outputs with matched prompts, rotation across three repetitions, linked replays, cancellation, abnormal stops and tampered reports. The private Markdown writer requires an independently checked export and a new output path.
-
-Program tests cover malformed actions, numeric limits, empty tables, premature or missing submission, visible success with hidden failure, repair, call truncation, controller loss after a tool response, linked reproduction and offline application. Tests rehash altered conversations, intermediate grades and report totals. Both checkers reject them. The scripted service tests observable protocol behavior. Qualify model quality, gateway behavior, isolation and cleanup separately for each deployment.
-
-Next steps include trusted resource telemetry, explicit re-evaluation revisions and more tool families. A new table supplied to `trace` is a local diagnostic. It never creates a result revision. Multi-user authorization, live revocation, independent token accounting, distributed scheduling and automatic promotion remain out of scope for this release.
+Use the [historical readback guide](history.md) for original study, panel,
+ablation and program records. The M6 store does not upgrade or resume them.
+The older command paths, service adapters and their original regression suites
+are preserved at the tagged checkpoints.

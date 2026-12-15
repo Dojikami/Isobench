@@ -4,7 +4,11 @@ Keep each implementation checkpoint coherent. Commit the behavior, regression te
 
 ## Verify a checkpoint
 
-Run the [development checks](README.md#development) and build the release executable with `cargo build --release --locked`. Exercise the documented example in a private controller directory. Verify the export with the CLI and the appropriate independent auditor. Check earlier sealed exports after protocol changes. Test database upgrades against a consistent copy of inactive history. For changes to execution boundaries, qualify the affected deployment separately and keep its records outside the repository.
+Run the [development checks](README.md#development) and build both reference modules and the release controller. Run the documented example with a fresh private home, export its record and check it with the CLI and independent auditor. Verify historical seals with their original offline readers. Use copies for migration and recovery checks. Keep integration evidence private.
+
+## Verify changes proportionately
+
+Keep ordinary regression and integration assertions with the tests. A focused deployment check should record the affected boundary, configuration, result and limitation. Before a substantial live campaign, specify the engineering decision, controls, required evidence, cost and time limits, cleanup and stopping conditions. Only claim operational enforcement for the combination actually checked. No milestone requires an experiment for its own sake.
 
 ## Publish a milestone
 
