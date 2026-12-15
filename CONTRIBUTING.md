@@ -4,7 +4,7 @@ Keep each implementation checkpoint coherent. Commit the behavior, regression te
 
 ## Verify a checkpoint
 
-Run the [development checks](README.md#development) and build the release executable with `cargo build --release --locked`. Exercise the documented example in a private controller directory. Verify the export with the CLI and the appropriate independent auditor. For changes to execution boundaries, qualify the affected deployment separately and keep its records outside the repository.
+Run the [development checks](README.md#development) and build the release executable with `cargo build --release --locked`. Exercise the documented example in a private controller directory. Verify the export with the CLI and the appropriate independent auditor. Check earlier sealed exports after protocol changes. Test database upgrades against a consistent copy of inactive history. For changes to execution boundaries, qualify the affected deployment separately and keep its records outside the repository.
 
 ## Publish a milestone
 

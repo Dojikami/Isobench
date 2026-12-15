@@ -2,7 +2,7 @@
 
 Isobench runs bounded AI experiments from a terminal. A researcher can freeze a classification problem, compare configurations, score each submission independently and test a proposed improvement on fresh cases. One trusted operator controls a local installation.
 
-**Upgrading?** Finish outstanding work with its original executable and back up the controller directory. The first write to a milestone 1 installation [upgrades the database](docs/studies.md#reuse-migration-and-trust) to track case history. Milestones 2 and 3 use the same database schema. Keep the original executable and profile for each frozen backend.
+**Upgrading?** Finish outstanding work with its original executable and back up the controller directory. The first write with milestone 4 [upgrades the database](docs/studies.md#reuse-migration-and-trust) to schema 3. Older binaries cannot open the upgraded database. Keep the original executable and profile for each frozen backend.
 
 ## Try a complete experiment
 
@@ -69,6 +69,12 @@ The [panel example](examples/panel.json) gives two readers the same ticket in se
 
 Follow the [panel guide](docs/panels.md) to configure the roles and inspect disagreements, corrections, regressions and per-role usage. All roles share one model and one workload identity. The independent evaluator scores the final answers separately.
 
+## Compare the panel with its readers
+
+The [ablation example](examples/ablation.json) runs each reader independently using the same prompt it received inside the panel. Three repetitions rotate the order of all three configurations. Isobench reports both paired comparisons and identifies which eligible configurations offer a trade-off between accuracy and call count.
+
+Use the [ablation guide](docs/ablations.md) to run the experiment and generate a private Markdown report from a verified export. The report separates corrections made by the panel from differences between independent calls with identical prompts.
+
 ## Development
 
 ```sh
@@ -86,6 +92,7 @@ The optional Python suite starts a scripted HTTP service on loopback and tests i
 * [Milestone 1](https://github.com/Dojikami/Isobench/tree/milestone-1) preserves the experiment lifecycle, independent evaluation, comparison, export and reproduction.
 * [Milestone 2](https://github.com/Dojikami/Isobench/tree/milestone-2) adds prospective optimization studies, held-out confirmation and paired analysis.
 * [Milestone 3](https://github.com/Dojikami/Isobench/tree/milestone-3) adds cooperative panels, conditional arbitration and verification of role contexts.
+* [Milestone 4](https://github.com/Dojikami/Isobench/tree/milestone-4) adds matched standalone controls, rotating run order and offline ablation reports.
 
 Build a tagged checkout with `cargo build --release --locked`. Use a separate controller directory for each version. See [contributing](CONTRIBUTING.md) for release checks.
 

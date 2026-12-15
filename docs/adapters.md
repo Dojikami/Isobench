@@ -33,6 +33,8 @@ In the single-turn arm, each task starts a new conversation. In the review arm t
 
 For a three-role comparison, use the [cooperative panel guide](panels.md). A panel requires an adapter that implements the two arbitration policies and reports a digest for each role's message array. Older adapters may only support chat and review. Qualify support with a scripted service before sending a new method to a provider.
 
+For [matched ablations](ablations.md), implement the generated `reader` method as one `predict` call per input. Build the two messages using the [panel protocol](panels.md#verify-the-message-protocol), including the same compact example encoding. Use the control's own `instruction` and the original task text. Return the required `messages_sha` on each call. The adapter must make a new call for each standalone input. Reusing the panel's recorded proposals would invalidate the comparison.
+
 ## Protocol for a new deployment
 
 The [contracts crate](../contracts/src/lib.rs) defines the closed JSON shapes. No shell interprets a command from the plan. The supervisor launches the profile with its configured arguments followed by either `execute` or `recover`. One UTF-8 JSON request is provided on stdin, terminated by EOF. Return one JSON receipt on stdout with exit code zero. Documents are limited to 1 MiB. Unknown fields, unsupported schemas, missing or out-of-order cases and inconsistent verdicts prevent settlement.

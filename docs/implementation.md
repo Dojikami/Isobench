@@ -9,6 +9,7 @@
 | Analysis | Predeclared validation limits, comparisons, a fixed search rule, fresh linked repetitions and portable verification | Larger benchmarks and independent resource telemetry |
 | Prospective studies | A recorded design, case reservations, search-only selection, two-arm confirmation, paired accuracy analysis and an independently auditable decision | Broader task types, randomized scheduling and cross-installation provenance |
 | Cooperative panels | Separate reader prompts, mandatory or conditional arbitration, per-role accounting and reconstruction of declared contexts | Authenticated actor identities, multiple model endpoints and independent call metering |
+| Matched ablations | Two independent reader controls, rotating execution order, case-level paired counts, a verified cost and accuracy frontier and private reports | Broader task types, randomized ordering and stronger controls for service variability |
 
 The first implementation keeps the entire workflow executable on a developer machine. Any integration with a particular virtualization provider, private inference service or administrative account belongs outside the project.
 
@@ -28,7 +29,9 @@ The first implementation keeps the entire workflow executable on a developer mac
 
 ## Measurement contract
 
-Each repetition executes all variants in declaration order. The planner accepts up to eight variants, 16 repetitions, 32 tasks and 64 training examples. The combined ceilings are 32 runs, 128 calls and 65,536 requested output tokens. These caps bound requested work for one experiment. Providers and infrastructure must independently enforce spending and capacity. Unknown usage stays absent. The controller rejects reported completion counts above the per-call cap.
+Ordinary experiments and study phases execute all variants in declaration order within each repetition. Matched ablations rotate the order. The planner accepts up to eight variants, 16 repetitions, 32 tasks and 64 training examples. The combined ceilings are 32 runs, 128 calls and 65,536 requested output tokens. These caps bound requested work for one experiment. Providers and infrastructure must independently enforce spending and capacity. Unknown usage stays absent. The controller rejects reported completion counts above the per-call cap.
+
+**Matched controls.** A proposal embedded in a panel provides a useful observation. Testing the reader independently requires a fresh inference with the same context. An [ablation](ablations.md) expands one panel into three configurations before hashing the plan. The controller stores the planned runs in execution order and reconstructs the expected position from each repetition during verification. The paired comparisons match variants by identity within a repetition. Each control receives its own execution and evaluation. The experiment export includes a recomputable report for this plan type. Earlier plan and manifest encodings remain unchanged.
 
 The majority classifier counts training labels. The nearest classifier picks the example with the most overlapping distinct lowercase alphanumeric words. Ties favor the earliest example. Each prediction is scored by exact equality of the final recorded output with the expected label. A failed workload blocks scoring. Missing, failed or cancelled results are visible in the matrix and prevent ranking.
 
@@ -49,5 +52,7 @@ Verified locally with the locked Rust build and a Python standard-library loopba
 Study tests cover schema migration, normalized case reuse, a frozen choice before confirmation, rejected direct access to active child experiments, early stopping, cancellation, a search win reversed by confirmation, missing token counts, interruption during confirmation and altered recommendations with recomputed digests.
 
 Panel tests exercise both arbitration policies, invalid agreement, wrong role order, altered proposals and contexts, omitted token counts, an arbiter that makes correct answers wrong, variable call counts, non-ASCII inputs and tampering with rehashed evidence. Existing plans and receipts omit the new optional fields. The current verifier can still read earlier exports. Older binaries cannot read panel records. Keep separate backups when changing versions.
+
+Ablation tests cover control substitution, altered digests, worst-case budgets, normalized reservations, migrations, interruption between assignments, changed outputs with matched prompts, rotation across three repetitions, linked replays, cancellation, abnormal stops and tampered reports. The private Markdown writer requires an independently checked export and a new output path.
 
 Next steps are to retain trusted resource telemetry, add explicit re-evaluation revisions, and qualify a broader tool-using agent harness before accepting untrusted code. Multi-user authorization, live revocation, independent token accounting, distributed scheduling and automatic promotion remain out of scope for this release.

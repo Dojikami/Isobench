@@ -60,9 +60,11 @@ For each validation task, compare the two counts of correct answers across repet
 
 ## Reuse, migration and trust
 
-The first write with this version upgrades a version 1 database to version 2. Finish outstanding work with the original executable first. Preserve a consistent backup of the entire controller directory and the old executable while the controller is stopped. The migration checks prior plan digests and indexes task and training texts, including unfinished experiments. A missing or damaged prior plan blocks the upgrade. An older executable cannot open the upgraded database.
+The first write with this version upgrades database schemas 1 and 2 to schema 3. Finish outstanding work with the original executable first. Preserve a consistent backup of the entire controller directory and the old executable while the controller is stopped. Older executables cannot open the upgraded database.
 
-Validation texts must be new in this controller directory. The material index lowercases text and collapses whitespace before hashing. Changing identifiers or benchmark names cannot restore freshness. During a study, its reserved cases are also unavailable to ordinary experiments. After conclusion, including cancellation or early stopping, those texts remain ineligible for future prospective validation. Use new cases for a replication. Use the original evidence for offline rechecking.
+The version 1 migration checks prior plan digests and indexes task and training texts, including unfinished experiments. A missing or damaged prior plan blocks that step. Version 2 already has this index. Version 3 adds a record of which [ablation experiments](ablations.md) reserved each validation text. Read-only inspection of earlier records does not upgrade the database.
+
+Validation texts for a new study or ablation must be new in this controller directory. The material index lowercases text and collapses whitespace before hashing. Changing identifiers or benchmark names cannot restore freshness. While a study or ablation is active, its reserved cases are also unavailable to ordinary experiments. After conclusion, including cancellation or early stopping, those texts remain ineligible for fresh validation. A linked replay of a completed ablation explicitly reuses its cases. Use new cases for an independent sample. Use the original evidence for offline rechecking.
 
 The trusted operator can see the full design and answer keys. Search workers receive only their own inputs. The controller cannot detect paraphrases, information embedded in instructions, prior model training, other installations or a rollback of local state. Keep a single authoritative history for a research project.
 

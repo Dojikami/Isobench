@@ -27,6 +27,8 @@ The example changes only the arbitration rule and minimizes calls. The first var
 
 ## Define the roles
 
+To test whether either reader could work alone, run a [matched ablation](ablations.md) on fresh cases. This runs and scores the panel and both reader controls independently. It also checks for output changes between matched prompts.
+
 | Role in the receipt | Instruction field | User message |
 | --- | --- | --- |
 | `predict` | `instruction` | The original task text |
