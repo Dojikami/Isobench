@@ -52,7 +52,7 @@ pub struct Installation {
 }
 impl Installation {
     pub fn load(path: &Path) -> Result<Self> {
-        let profile: Profile = serde_json::from_slice(&evidence::bytes(path)?)?;
+        let profile: Profile = wire::decode(&evidence::bytes(path)?)?;
         ensure!(
             profile.schema == "installation/1",
             "unsupported installation"

@@ -82,6 +82,13 @@ impl Store {
             .join(run)
             .join(format!("{n}.json"))
     }
+    pub fn list(&self) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id,command,busy FROM runs ORDER BY rowid DESC")?;
+        let rows=stmt.query_map([],|r|Ok(serde_json::json!({"run":r.get::<_,String>(0)?,"command":r.get::<_,String>(1)?,"unsettled":r.get::<_,bool>(2)?})))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
     pub fn lookup(&self, command: &str) -> Result<Option<String>> {
         Ok(self
             .db

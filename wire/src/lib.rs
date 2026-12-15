@@ -1,5 +1,7 @@
 //! Shared, data-only method ABI. No native extension API.
+mod decode;
 use anyhow::{Result, ensure};
+pub use decode::decode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

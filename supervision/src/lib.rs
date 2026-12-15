@@ -72,8 +72,7 @@ pub fn child() -> Result<()> {
 /// Run only bytes loaded and digest-checked from the operator binding.
 pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
     let data = exchange(code, &serde_json::to_vec(req)?)?;
-    let reply: Reply =
-        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
+    let reply: Reply = wire::decode(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
     req.verify(reply)
 }
 /// Check the interface in a disposable process before supplying any role data.

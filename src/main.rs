@@ -68,6 +68,7 @@ enum Command {
     Cancel {
         run: String,
     },
+    List,
     Show {
         run: String,
     },
@@ -99,9 +100,9 @@ fn build() -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 fn prepare(i: Inputs, install: &Installation) -> Result<Definition> {
-    let plan: Plan = serde_json::from_slice(&evidence::bytes(&i.file)?)?;
+    let plan: Plan = wire::decode(&evidence::bytes(&i.file)?)?;
     let key = match i.key {
-        Some(file) => serde_json::from_slice(&evidence::bytes(&file)?)?,
+        Some(file) => wire::decode(&evidence::bytes(&file)?)?,
         None => Value::Null,
     };
     let d = Definition {
@@ -271,6 +272,7 @@ fn run(cli: Cli) -> Result<Value> {
             db.advance(&mut r, Event::Cancelled)?;
             r.summary(r.verify()?)
         }
+        Command::List => Ok(json!({"runs":store(false)?.list()?})),
         Command::Show { run } => {
             let r = store(false)?.load(&run)?;
             r.summary(r.verify()?)
