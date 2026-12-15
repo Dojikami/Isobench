@@ -2,7 +2,7 @@
 
 Isobench runs bounded AI experiments from a terminal. A researcher can freeze a classification problem, compare configurations, score each submission independently and test a proposed improvement on fresh cases. One trusted operator controls a local installation.
 
-**Upgrading from milestone 1?** Back up the controller directory before the first write. This version [upgrades the database](docs/studies.md#reuse-migration-and-trust) to track case history.
+**Upgrading?** Finish outstanding work with its original executable and back up the controller directory. The first write to a milestone 1 installation [upgrades the database](docs/studies.md#reuse-migration-and-trust) to track case history. Milestones 2 and 3 use the same database schema. Keep the original executable and profile for each frozen backend.
 
 ## Try a complete experiment
 
@@ -61,7 +61,13 @@ For a second implementation of the scoring check, run `python -I -B tools/audit_
 
 ## Run a model
 
-The optional [loopback adapter](adapters/loopback.py) supports single-turn classification and a two-turn review over a local chat-completion service. See the [adapter guide](docs/adapters.md) for configuration, protocol and limits. The built-in reference workers run trusted code only. They share the operator's OS account. Use a separately qualified isolation adapter for any untrusted workload.
+The optional [loopback adapter](adapters/loopback.py) supports direct classification, self-review and cooperative panels over a local chat-completion service. See the [adapter guide](docs/adapters.md) for configuration, protocol and limits. The built-in reference workers run trusted code only. They share the operator's OS account. Use a separately qualified isolation adapter for any untrusted workload.
+
+## Measure the value of a third opinion
+
+The [panel example](examples/panel.json) gives two readers the same ticket in separate conversations. One policy always asks a third role to decide. The other consults it only when the readers lack a valid agreement. The study checks whether skipping those calls saves work without losing correct answers on fresh tickets.
+
+Follow the [panel guide](docs/panels.md) to configure the roles and inspect disagreements, corrections, regressions and per-role usage. All roles share one model and one workload identity. The independent evaluator scores the final answers separately.
 
 ## Development
 
@@ -79,6 +85,7 @@ The optional Python suite starts a scripted HTTP service on loopback and tests i
 
 * [Milestone 1](https://github.com/Dojikami/Isobench/tree/milestone-1) preserves the experiment lifecycle, independent evaluation, comparison, export and reproduction.
 * [Milestone 2](https://github.com/Dojikami/Isobench/tree/milestone-2) adds prospective optimization studies, held-out confirmation and paired analysis.
+* [Milestone 3](https://github.com/Dojikami/Isobench/tree/milestone-3) adds cooperative panels, conditional arbitration and verification of role contexts.
 
 Build a tagged checkout with `cargo build --release --locked`. Use a separate controller directory for each version. See [contributing](CONTRIBUTING.md) for release checks.
 

@@ -31,6 +31,8 @@ Use the same profile for `resume`. The profile is an explicit grant to run trust
 
 In the single-turn arm, each task starts a new conversation. In the review arm the same model sees its draft and a fixed request to check it. The final turn supplies the prediction. Both calls count toward usage and latency. The adapter trims surrounding whitespace before recording output. The scorer performs exact string equality with no normalization. The adapter declines tool calls, uses a fixed loopback destination, avoids redirects and timestamps each request through receipt of its response body. It retains request bodies, response digests and per-call observations in its private journal. Reported token counts come from the service. Runtime and device descriptions come from the operator.
 
+For a three-role comparison, use the [cooperative panel guide](panels.md). A panel requires an adapter that implements the two arbitration policies and reports a digest for each role's message array. Older adapters may only support chat and review. Qualify support with a scripted service before sending a new method to a provider.
+
 ## Protocol for a new deployment
 
 The [contracts crate](../contracts/src/lib.rs) defines the closed JSON shapes. No shell interprets a command from the plan. The supervisor launches the profile with its configured arguments followed by either `execute` or `recover`. One UTF-8 JSON request is provided on stdin, terminated by EOF. Return one JSON receipt on stdout with exit code zero. Documents are limited to 1 MiB. Unknown fields, unsupported schemas, missing or out-of-order cases and inconsistent verdicts prevent settlement.
@@ -40,7 +42,7 @@ The [contracts crate](../contracts/src/lib.rs) defines the closed JSON shapes. N
 | `request/1` | Bind the operation and run IDs, timeout and one job to an authenticated local invocation. |
 | `job.kind = work` | Supply only the variant, examples and ordered input records. Never give the candidate the plan, answers, evaluation scripts, controller paths or credentials. |
 | `receipt/1` | Echo the exact operation and run. Return a submission, report or confirmed failure. The stage determines which outcomes are allowed. |
-| `submission` | Identify the instance, actual model, runtime and hardware. Return one predict call per task, plus a review call for the review arm. Retain raw observations separately as appropriate. |
+| `submission` | Identify the instance, actual model, runtime and hardware. Group calls by task in input order. Record `predict`, followed by `review` for self-review or `peer` and any required `arbitrate` call for a panel. Each panel call must include `messages_sha` as defined in the [message protocol](panels.md#verify-the-message-protocol). |
 | `job.kind = evaluate` | Run a fresh evaluator over the ordered checks. The target is the SHA-256 of the sealed workload receipt. Treat model text as data. |
 | `report` | Echo the target, identify a separate instance, and provide a Boolean verdict for every task in order. |
 | `failed` | Confirm the operation is reconciled and supply a typed reason. Preserve any partial evidence in the adapter journal. |

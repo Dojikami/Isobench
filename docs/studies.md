@@ -42,6 +42,8 @@ Token optimization requires an external adapter and complete reported generated-
 
 The combined budget allows at most 32 runs, 128 calls and 65,536 requested output tokens. The run ceiling is `repetitions × (variants + 2)`. Each repetition reserves two runs for confirmation. Call and token ceilings conservatively include every variant on every task. A workload and its independent evaluation count as one run. Deployments must enforce their own capacity and spending limits.
 
+[Cooperative panels](panels.md) reserve three calls per task. The decision uses the actual call count, including any skipped arbitration. A single three-call task exceeds a two-call qualification threshold even when other tasks require fewer calls. The optional `panel` measurements describe each role and the effect of arbitration. They are recomputed during verification.
+
 ## Interpret a decision
 
 | `decision.outcome` | Interpretation |
