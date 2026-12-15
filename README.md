@@ -1,6 +1,8 @@
 # Isobench
 
-Isobench runs bounded AI experiments from a terminal. A researcher can freeze a classification problem, try several configurations, score each submission independently and reproduce the experiment from its saved inputs. The first release targets one trusted operator on one machine.
+Isobench runs bounded AI experiments from a terminal. A researcher can freeze a classification problem, compare configurations, score each submission independently and test a proposed improvement on fresh cases. One trusted operator controls a local installation.
+
+**Upgrading from milestone 1?** Back up the controller directory before the first write. This version [upgrades the database](docs/studies.md#reuse-migration-and-trust) to track case history.
 
 ## Try a complete experiment
 
@@ -26,6 +28,22 @@ isobench compare ID NEW_ID
 The [routing example](examples/routing.json) tests whether choosing the closest training message improves on always returning the most frequent label. It runs both methods twice. Each repetition contains three search tickets and three separate validation tickets. The nearest-example method should score six out of six validation decisions across both repetitions. The majority baseline should score two. Repeating a deterministic classifier checks the workflow and does not create additional independent test cases.
 
 The workload sees examples and unlabeled tickets. A second process receives the predictions and expected labels after the controller seals the submission. The controller checks the target digest, case coverage and every verdict. **Successful execution, correct predictions and verified evidence are separate results.** A verified record can document a failed attempt. Check `complete_coverage` and the activity states before using a result.
+
+## Test an improvement on fresh cases
+
+The [study example](examples/study.json) uses the same training and search tickets as the routing example and reserves three new tickets for confirmation. Run it once in the same controller directory. The first command previews the design. The second schedules the search and pauses after saving a choice.
+
+```sh
+isobench study plan examples/study.json
+isobench study run examples/study.json --search-only
+isobench study show STUDY_ID
+isobench study resume STUDY_ID
+isobench study verify STUDY_ID
+```
+
+Replace `STUDY_ID` with the returned `study_id`. The example should select `candidate`, then confirm it with two task wins and one tie. Each ticket contributes one paired result across both repetitions. If no challenger improves on the baseline in search, the study finishes without sending any validation tickets.
+
+See the [study guide](docs/studies.md) for accuracy, call and token objectives, case reuse rules and independent verification.
 
 ## Keep and repeat a record
 
@@ -55,6 +73,13 @@ cargo build --locked
 python -I -B tests/test_loopback.py -v
 ```
 
-The optional Python suite starts a scripted HTTP service on loopback and tests interruption and timeout behavior. See [implementation and qualification](docs/implementation.md) for the design decisions and remaining work.
+The optional Python suite starts a scripted HTTP service on loopback and tests interruption, timeout behavior and independent verification. See [implementation and qualification](docs/implementation.md) for design decisions and remaining work.
+
+## Reproducible checkpoints
+
+* [Milestone 1](https://github.com/Dojikami/Isobench/tree/milestone-1) preserves the experiment lifecycle, independent evaluation, comparison, export and reproduction.
+* [Milestone 2](https://github.com/Dojikami/Isobench/tree/milestone-2) adds prospective optimization studies, held-out confirmation and paired analysis.
+
+Build a tagged checkout with `cargo build --release --locked`. Use a separate controller directory for each version. See [contributing](CONTRIBUTING.md) for release checks.
 
 Licensed under [Apache 2.0](LICENSE).

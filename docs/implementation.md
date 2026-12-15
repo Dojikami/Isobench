@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | Local lifecycle | A CLI invocation admits a bounded matrix, supervises each job, collects predictions, scores independently and seals a record. | Cross-platform and power-loss tests |
 | External execution | A pinned process adapter receives one scoped assignment at a time. Scripted HTTP tests cover classification, review and lost controller recovery. | Qualify isolation, inference and retirement for each new deployment |
-| Analysis | Predeclared validation limits, comparisons, a fixed search rule, fresh linked repetitions and portable verification | Larger benchmarks, uncertainty estimates, separate prospective validation and a history of optimization decisions |
+| Analysis | Predeclared validation limits, comparisons, a fixed search rule, fresh linked repetitions and portable verification | Larger benchmarks and independent resource telemetry |
+| Prospective studies | A recorded design, case reservations, search-only selection, two-arm confirmation, paired accuracy analysis and an independently auditable decision | Broader task types, randomized scheduling and cross-installation provenance |
 
 The first implementation keeps the entire workflow executable on a developer machine. Any integration with a particular virtualization provider, private inference service or administrative account belongs outside the project.
 
@@ -34,10 +35,14 @@ An optional `criteria` object pins minimum validation accuracy in basis points, 
 
 `compare` requires complete coverage, matching plan fields outside the variants, a matching backend fingerprint and consistent runtime and hardware descriptions. A matching label does not attest to a server's physical hardware or model revision. `reproduce` creates fresh IDs and preserves the parent. Nondeterministic services may produce different predictions.
 
+**Prospective optimization.** The [study workflow](studies.md) gives the optimizer a search record and fixed policy. The original matrix workflow remains available for exploratory work. A study uses the same supervisor, adapter protocol and scoring checks twice. One transaction records the search choice and creates the corresponding confirmation experiment. Only the chosen challenger and the original baseline can run in that experiment. Another transaction records the decision after settlement. The CLI can reconstruct both decisions from the evidence. An explicit study ID links the design and both experiments across interruptions.
+
 ## Evidence and checks
 
 A database references one plan under `experiments/ID` and a request and receipt for each settled operation under `operations/ID`. A portable record contains a manifest, a structured experiment record and digest-addressed objects. It includes all planned attempts and controller-visible scoring inputs. Private adapter journals, environment images, executables, administrative logs and credentials stay outside the export. Keep those separately for deployment audits and future reruns. The export can recheck scoring without executing code from the bundle. It is not a disaster-recovery backup.
 
 Verified locally with the locked Rust build and a Python standard-library loopback test service. Tests cover complete runs, withheld labels, fresh reproduction, score reconciliation, budget and schema rejection, command conflicts, cancellation, evidence loss, export corruption, mismatched evaluations and recovery before settlement. The HTTP suite interrupts a live controller during inference, checks that the original supervisor finishes once, simulates service refusal and confirms that an uncertain timeout blocks additional dispatch. Real provider behavior and VM isolation require separate deployment qualification.
+
+Study tests cover schema migration, normalized case reuse, a frozen choice before confirmation, rejected direct access to active child experiments, early stopping, cancellation, a search win reversed by confirmation, missing token counts, interruption during confirmation and altered recommendations with recomputed digests.
 
 Next steps are to retain trusted resource telemetry, add explicit re-evaluation revisions, and qualify a broader tool-using agent harness before accepting untrusted code. Multi-user authorization, live revocation, independent token accounting, distributed scheduling and automatic promotion remain out of scope for this release.
