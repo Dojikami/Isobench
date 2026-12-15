@@ -1,5 +1,5 @@
 [workspace]
-members = ["wire", "supervision", "methods/classification"]
+members = ["wire", "supervision", "methods/classification", "methods/table"]
 resolver = "3"
 
 [package]

@@ -1,0 +1,47 @@
+{
+  "schema": "workload/2",
+  "method": "table.1",
+  "objective": "Check sample feedback and sealed output handling",
+  "config": {
+    "interactive": true,
+    "instruction": "Return the requested integer table."
+  },
+  "tasks": [
+    {
+      "id": "sort",
+      "input": {
+        "brief": "Sort by value in ascending order.",
+        "columns": [
+          "value"
+        ],
+        "sample": {
+          "rows": [
+            [
+              2
+            ],
+            [
+              1
+            ]
+          ],
+          "expected": [
+            [
+              1
+            ],
+            [
+              2
+            ]
+          ]
+        },
+        "replies": [
+          "[\"preview\",[\"sort\",0,\"desc\"]]",
+          "[\"test\",[\"sort\",0,\"asc\"]]",
+          "[\"submit\",[\"sort\",0,\"asc\"]]"
+        ]
+      },
+      "needs": [],
+      "outputs": [
+        "submission"
+      ]
+    }
+  ]
+}

@@ -156,7 +156,7 @@ def validate(plan, exp):
 
 
 def system(arm):
-    manual = Path(__file__).resolve().parents[1] / "contracts/src/program/manual.txt"
+    manual = Path(__file__).resolve().parents[1] / "methods/table/src/manual.txt"
     policy = "One turn. Use submit now."
     if arm["method"] == "interactive":
         policy = ("You have four turns. Feedback is [tool result, turns left]. "

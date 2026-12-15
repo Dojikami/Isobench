@@ -1,0 +1,157 @@
+"""Offline semantic audit of complete reference records. No module execution."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from audit_export import unique
+from program_audit import digest, encode, interpret, need, parse, same
+
+
+def ordered(value):
+    return json.loads(json.dumps(value, sort_keys=True, ensure_ascii=False))
+
+
+def request_hash(record, start, body):
+    body = ordered(body)
+    binding = dict(schema="method/1", method=record["definition"]["plan"]["method"],
+                   run=record["run"], operation=start["operation"], role=start["role"],
+                   request_sha=digest(body))
+    return digest(dict(binding=binding, body=body))
+
+
+def labels(config, inp, key):
+    examples = config["examples"]
+    policy = config["policy"]
+    rows = [dict(text=e["text"], label=e["label"]) for e in examples]
+    text = inp["text"]
+    choices = [e["label"] for e in rows]
+    seq = iter(inp["replies"])
+    events = []
+
+    def context(n, user):
+        return [dict(role="system", content=config["instructions"][n] + "\nExamples\n" + encode(rows)),
+                dict(role="user", content=user)]
+
+    def step(role, messages, output):
+        events.append(dict(role=role, messages=messages, output=output))
+
+    def words(s):
+        return {v.lower() for v in re.findall(r"[^\W_]+", s)}
+
+    if policy in ("majority", "nearest"):
+        if policy == "majority":
+            answer = max(choices, key=choices.count)
+        else:
+            answer = max(rows, key=lambda e: len(words(text) & words(e["text"])))["label"]
+        step("predict", text, answer)
+    else:
+        need(policy in ("panel", "chat", "review"))
+        answer = next(seq)
+        first = context(0, text)
+        step("predict", first, answer)
+        if policy == "review":
+            messages = first + [dict(role="assistant", content=answer),
+                                dict(role="user", content="Review the proposed label. Return the correct label only.")]
+            answer = next(seq)
+            step("review", messages, answer)
+        if policy == "panel":
+            peer = next(seq)
+            step("peer", context(1, text), peer)
+            if config.get("always") or answer != peer or answer not in choices:
+                decision = context(2, encode([text, answer, peer]))
+                answer = next(seq)
+                step("arbitrate", decision, answer)
+    need(not list(seq))
+    return events, "label", answer.encode(), answer == key, "exact"
+
+
+def tables(config, inp, key):
+    manual = Path(__file__).resolve().parents[1] / "methods/table/src/manual.txt"
+    sample = inp["sample"]
+    interactive = config["interactive"]
+    width = len(inp["columns"])
+    context = [config["instruction"], manual.read_text(encoding="utf-8").strip(), interactive,
+               inp["brief"], inp["columns"], sample]
+    events, trials = [], []
+    final = None
+    cap = 4 if interactive else 1
+    ready = not interactive
+    need(1 <= len(inp["replies"]) <= cap and 2 <= len(key) <= 8)
+    for turn, raw in enumerate(inp["replies"], 1):
+        need(final is None)
+        action = parse(raw)
+        cells, matched = [], True
+        for case in [sample, *key]:
+            rows = interpret(action, width, case["rows"])
+            cells.append(rows if isinstance(rows, str) else digest(rows))
+            matched &= rows == case["expected"]
+        trials.append(cells)
+        feedback = ["invalid"]
+        if action and action[0] == "submit" and ready:
+            final, feedback = raw, None
+        elif interactive and action and action[0] in ("preview", "test"):
+            ready = True
+            rows = interpret(action, width, sample["rows"])
+            if isinstance(rows, str):
+                feedback = [rows]
+            elif action[0] == "test":
+                feedback = ["test", rows == sample["expected"], rows]
+            else:
+                feedback = ["preview", rows]
+        events.append(dict(prompt_sha=digest(context), feedback=feedback, left=cap-turn, reply=raw))
+        context.append([raw, feedback, cap-turn])
+    need(final is not None or turn == cap)
+    return events, "submission", encode(final).encode(), final is not None and matched, dict(trials=trials)
+
+
+def audit(folder, seal):
+    file = folder / "record.json"
+    need(not folder.is_symlink() and not file.is_symlink() and file.is_file())
+    with file.open("rb") as f:
+        data = f.read(4 * 1024 * 1024 + 1)
+    need(len(data) <= 4 * 1024 * 1024 and hashlib.sha256(data).hexdigest() == seal, "external seal mismatch")
+    r = json.loads(data, object_pairs_hook=unique)
+    d = r["definition"]
+    p = d["plan"]
+    need(r["schema"] == "record/2" and p["schema"] == "workload/2" and digest(d) == r["fingerprint"])
+    need(d["pins"]["method"] == p["method"] and d["pins"]["checker_key"] is True)
+    work, sealed, judge, assessed, check, checked = r["log"]
+    need([e["event"] for e in r["log"]] == ["start", "seal", "start", "assessed", "start", "checked"])
+    need([s["role"] for s in (work, judge, check)] == ["executor", "assessor", "checker"])
+    need(len({e["operation"] for e in (work, judge, check)}) == 3)
+    sub = sealed["submission"]
+    target = digest(["submission/2", r["run"], work["operation"], r["fingerprint"], sub])
+    need(target == sealed["seal"])
+    t = dict(plan=p, submission=sub, seal=target, key=d["key"])
+    a = assessed["assessment"]
+    for start, body in [(work, p), (judge, t), (check, [t, a])]:
+        need(request_hash(r, start, body) == start["request_sha"], "request mismatch")
+    replay = {"classification.1": labels, "table.1": tables}[p["method"]]
+    expected = dict(items=[], events=[])
+    findings = []
+    need(len(p["tasks"]) == len(d["key"]) and len(set(x["id"] for x in p["tasks"])) == len(p["tasks"]))
+    for task in p["tasks"]:
+        label = task["id"]
+        events, name, output, passed, detail = replay(p["config"], task["input"], d["key"][label])
+        need(task["outputs"] == [name] and not task["needs"])
+        for observation in events:
+            expected["events"].append(dict(seq=len(expected["events"])+1, task=label, data=observation))
+        expected["items"].append(dict(task=label, state="produced", inputs=[],
+                                      artifacts=[dict(name=name, bytes=list(output))]))
+        findings.append(dict(task=label, verdict="pass" if passed else "fail", detail=detail))
+    same(sub, expected, "execution mismatch")
+    same(a, dict(target=target, findings=findings), "evaluation mismatch")
+    need(checked["agrees"] is True)
+    return dict(method=p["method"], tasks=len(findings), events=len(expected["events"]), semantic_recheck="checked")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--expect", required=True)
+    args = parser.parse_args()
+    print(json.dumps(audit(args.directory, args.expect)))

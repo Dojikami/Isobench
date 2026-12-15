@@ -397,6 +397,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "method-table"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "isobench-wire",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
