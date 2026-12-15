@@ -14,7 +14,7 @@ use std::{env, fs::File, path::PathBuf};
 use storage::{Store, id};
 
 #[derive(Parser)]
-#[command(version, about = "Run reproducible classification experiments")]
+#[command(version, about = "Run reproducible AI experiments")]
 struct Cli {
     /// Private controller directory (defaults to ~/.isobench).
     #[arg(long, global = true, env = "ISOBENCH_HOME")]
@@ -124,11 +124,11 @@ fn main() -> Result<()> {
             let backend = supervisor::identity(profile)?;
             let mut preview =
                 json!({"plan_sha":digest(&p)?,"backend":backend,"budget":budget,"plan":p});
-            if p.is_ablation() {
+            if p.is_ablation() || p.is_program() {
                 preview["order"] = json!(
                     (1..=p.repetitions)
                         .map(|rep| {
-                            (0..3)
+                            (0..p.variants.len())
                                 .map(|slot| &p.variants[p.scheduled(rep, slot)].name)
                                 .collect::<Vec<_>>()
                         })

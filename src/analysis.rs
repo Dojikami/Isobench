@@ -110,6 +110,11 @@ fn totals(r: &Record) -> Vec<Summary> {
                             .map(|(n, k)| n + u64::from(k));
                     }
                 }
+                Outcome::Grades(g) => {
+                    summary.evaluated += 1;
+                    summary.validation.assessed += g.scores.len();
+                    summary.validation.correct += g.scores.iter().filter(|s| s.pass).count();
+                }
                 Outcome::Report(v) => {
                     summary.evaluated += 1;
                     for (task, verdict) in r.plan.tasks.iter().zip(&v.verdicts) {
@@ -195,8 +200,8 @@ fn assess<'a>(r: &'a Record, c: &Criteria) -> Vec<Assessment<'a>> {
             }
             if let Some(Outcome::Submission(sub)) = receipts.first().map(|r| &r.outcome) {
                 envs.insert((&sub.environment.runtime, &sub.environment.hardware));
-                for (t, calls) in r.plan.tasks.iter().zip(sub.groups()) {
-                    if t.split == Split::Validation {
+                for (i, calls) in sub.groups().enumerate() {
+                    if r.plan.is_program() || r.plan.tasks[i].split == Split::Validation {
                         peak = peak.max(calls.len());
                         normal &= calls.iter().all(|call| call.finish == "stop");
                         durations.push(calls.iter().map(|call| call.elapsed_us).sum::<u64>());
@@ -280,6 +285,10 @@ pub fn select(r: &Record) -> Result<Value> {
     ensure!(
         !r.plan.is_ablation(),
         "ablation has fixed controls; inspect the verified contrasts"
+    );
+    ensure!(
+        !r.plan.is_program(),
+        "programs use hidden tests and have no search split"
     );
     ensure!(
         r.plan.schema == "experiment/1",

@@ -49,6 +49,7 @@ macro_rules! record {
         pub struct $n { $($(#[$attr])* pub $f : $t),* }
     }
 }
+pub mod program;
 record!(Example {
     text: String,
     label: String
@@ -74,10 +75,13 @@ pub enum Method {
     Review,
     Panel,
     Reader,
+    Direct,
+    Interactive,
 }
 impl Method {
     pub fn max_calls(self) -> u32 {
         match self {
+            Self::Interactive => 4,
             Self::Review => 2,
             Self::Panel => 3,
             _ => 1,
@@ -106,8 +110,12 @@ pub struct Plan {
     pub benchmark: String,
     pub repetitions: u32,
     pub timeout_s: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<Example>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<Task>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<program::Problem>,
     pub variants: Vec<Variant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Criteria>,
@@ -118,6 +126,9 @@ record!(Budget {
     requested_tokens: u32
 });
 impl Plan {
+    pub fn is_program(&self) -> bool {
+        self.schema == "program/1"
+    }
     pub fn is_ablation(&self) -> bool {
         self.schema == "ablation/1"
     }
@@ -132,8 +143,8 @@ impl Plan {
 
     /// Zero-based variant at a slot in a one-based repetition.
     pub fn scheduled(&self, repetition: u32, slot: usize) -> usize {
-        if self.is_ablation() {
-            (slot + (repetition - 1) as usize) % 3
+        if self.is_ablation() || self.is_program() {
+            (slot + (repetition - 1) as usize) % self.variants.len()
         } else {
             slot
         }
@@ -143,7 +154,7 @@ impl Plan {
         ensure!(
             matches!(
                 self.schema.as_str(),
-                "experiment/1" | "confirmation/1" | "ablation/1"
+                "experiment/1" | "confirmation/1" | "ablation/1" | "program/1"
             ),
             "unsupported experiment schema"
         );
@@ -155,6 +166,10 @@ impl Plan {
             (1..=16).contains(&self.repetitions) && (1..=1200).contains(&self.timeout_s),
             "invalid repetition count or timeout"
         );
+        if self.is_program() {
+            return program::validate(self, external)?.admit(self);
+        }
+        ensure!(self.problems.is_empty(), "unexpected program problems");
         ensure!(
             (1..=64).contains(&self.examples.len())
                 && (1..=32).contains(&self.tasks.len())
@@ -243,6 +258,7 @@ impl Plan {
                 panel.validate()?;
             }
             match v.method {
+                Method::Direct | Method::Interactive => bail!("program policy requires program/1"),
                 Method::Reader => ensure!(
                     self.is_ablation() && external,
                     "reader requires a panel ablation"
@@ -260,15 +276,7 @@ impl Plan {
             b.calls += calls;
             b.requested_tokens += calls * v.max_tokens;
         }
-        ensure!(
-            b.runs <= 32 && b.calls <= 128 && b.requested_tokens <= 65536,
-            "experiment exceeds admission limits"
-        );
-        ensure!(
-            serde_json::to_vec(self)?.len() <= 128 * 1024,
-            "plan too large"
-        );
-        Ok(b)
+        b.admit(self)
     }
     pub fn work(&self, variant: usize) -> Work {
         Work {
@@ -283,6 +291,19 @@ impl Plan {
                 })
                 .collect(),
         }
+    }
+}
+impl Budget {
+    fn admit(self, plan: &Plan) -> Result<Self> {
+        ensure!(
+            self.runs <= 32 && self.calls <= 128 && self.requested_tokens <= 65536,
+            "experiment exceeds admission limits"
+        );
+        ensure!(
+            serde_json::to_vec(plan)?.len() <= 128 * 1024,
+            "plan too large"
+        );
+        Ok(self)
     }
 }
 record!(Input {
@@ -304,6 +325,29 @@ record!(Environment {
 });
 record!(Submission {environment:Environment,calls:Vec<Call>});
 impl Submission {
+    fn validate(&self, v: &Variant, timeout_s: u32) -> Result<()> {
+        let env = &self.environment;
+        ensure!(
+            nonempty(&env.instance)
+                && nonempty(&env.runtime)
+                && nonempty(&env.hardware)
+                && env.model == v.model,
+            "invalid runtime identity"
+        );
+        for c in &self.calls {
+            ensure!(
+                c.output.len() <= 4096
+                    && name(&c.finish)
+                    && c.elapsed_us <= u64::from(timeout_s) * 1_000_000,
+                "invalid call record"
+            );
+            ensure!(
+                c.generated_tokens.unwrap_or(0) <= v.max_tokens,
+                "reported usage above request limit"
+            );
+        }
+        Ok(())
+    }
     /// Only consume groups after validating the complete ordered ledger.
     pub fn groups(&self) -> impl Iterator<Item = &[Call]> {
         self.calls.chunk_by(|a, b| a.task == b.task)
@@ -325,6 +369,8 @@ record!(Report {instance:String,target:String,verdicts:Vec<Verdict>});
 pub enum Job {
     Work(Work),
     Evaluate(Evaluation),
+    Build(program::Build),
+    Grade(program::Grade),
 }
 record!(Request {
     schema: String,
@@ -338,6 +384,7 @@ record!(Request {
 pub enum Outcome {
     Submission(Submission),
     Report(Report),
+    Grades(program::Grades),
     Failed { reason: Failure },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,16 +412,15 @@ impl Request {
         );
         match (&self.job, &r.outcome) {
             (_, Outcome::Failed { .. }) => Ok(()),
+            (Job::Grade(g), Outcome::Grades(r)) => g.verify(r),
+            (Job::Build(b), Outcome::Submission(s)) => {
+                s.validate(&b.variant, self.timeout_s)?;
+                b.replay(s).map(|_| ())
+            }
             (Job::Work(w), Outcome::Submission(s)) => {
-                let env = &s.environment;
-                ensure!(
-                    nonempty(&env.instance)
-                        && nonempty(&env.runtime)
-                        && nonempty(&env.hardware)
-                        && env.model == w.variant.model,
-                    "invalid runtime identity"
-                );
+                s.validate(&w.variant, self.timeout_s)?;
                 let mut groups = s.groups();
+
                 for input in &w.inputs {
                     let group = groups
                         .next()
@@ -405,18 +451,7 @@ impl Request {
                     }
                 }
                 ensure!(groups.next().is_none(), "extra task calls");
-                for c in &s.calls {
-                    ensure!(
-                        c.output.len() <= 4096
-                            && name(&c.finish)
-                            && c.elapsed_us <= u64::from(self.timeout_s) * 1_000_000,
-                        "invalid call record"
-                    );
-                    ensure!(
-                        c.generated_tokens.unwrap_or(0) <= w.variant.max_tokens,
-                        "reported usage above request limit"
-                    );
-                }
+
                 Ok(())
             }
             (Job::Evaluate(e), Outcome::Report(v)) => {

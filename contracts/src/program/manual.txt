@@ -1,0 +1,8 @@
+Table/1. Reply with one JSON array only, no markdown or explanation. The first element is a tool name. Follow it with 1 to 12 instruction arrays. Each tool takes a complete pipeline starting from the original input. Use zero-based column indices in the CURRENT table. Keep row order except where specified. Integers only, magnitude at most 1000000000 in each table. Maximum 12 columns.
+["where",i,"gt",k] keeps rows with column i greater than integer constant k. Comparisons eq ne gt ge lt le.
+["derive","mul",i,j] appends column i times column j. Alternatives add or sub (i minus j).
+["group",key,"sum",i] replaces the table with [key value, sum of column i] per key, ordered by increasing key. Alternatives min max count (count rows, still supply a valid i).
+["sort",i,"desc"] stable sort by column i. Alternative asc.
+["select",i,j] projects columns in the given order (one to twelve indices).
+["take",n] keeps the first n rows (1 to 64).
+For example ["submit",["where",0,"ne",0],["select",1]] returns column 1 where column 0 is nonzero. Generalize to unseen rows.

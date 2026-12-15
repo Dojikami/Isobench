@@ -190,7 +190,7 @@ impl Store {
         }
         plan.validate(external)?;
         ensure!(
-            plan.schema == "experiment/1" || plan.is_ablation(),
+            plan.schema == "experiment/1" || plan.is_ablation() || plan.is_program(),
             "confirmation plans require a frozen study"
         );
         // The writer lock covers this pre-flight and the transaction below.
@@ -337,11 +337,11 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (stage, update) = match request.job {
-            Job::Work(_) => (
+            Job::Work(_) | Job::Build(_) => (
                 "work",
                 "UPDATE runs SET workload='running' WHERE id=? AND experiment=? AND workload='pending'",
             ),
-            Job::Evaluate(_) => (
+            Job::Evaluate(_) | Job::Grade(_) => (
                 "evaluate",
                 "UPDATE runs SET evaluation='running' WHERE id=? AND experiment=? AND evaluation='pending' AND workload='completed'",
             ),
@@ -473,6 +473,10 @@ impl Prepared<'_> {
 pub fn outcome_state(outcome: &Outcome) -> (&'static str, Option<u32>) {
     match outcome {
         Outcome::Submission(_) => ("completed", None),
+        Outcome::Grades(r) => (
+            "completed",
+            Some(r.scores.iter().filter(|v| v.pass).count() as u32),
+        ),
         Outcome::Report(r) => (
             "completed",
             Some(r.verdicts.iter().filter(|v| v.pass).count() as u32),

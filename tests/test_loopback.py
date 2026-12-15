@@ -59,6 +59,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 result = "access"
             if "delivery" in text:
                 result = "shipping"
+        if hasattr(self.server, "model"):
+            result = self.server.model(messages)
         body = json.dumps({
             "model": data["model"],
             "usage": None if getattr(self.server, "omit_usage", False) else {
@@ -76,7 +78,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
 
-class Loopback(unittest.TestCase):
+class Harness(unittest.TestCase):
+    adapter = ADAPTER
+    dependencies = [ADAPTER]
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -94,9 +99,9 @@ class Loopback(unittest.TestCase):
         profile = self.root / "profile.json"
         profile.write_text(json.dumps({
             "schema": "adapter/1", "program": sys.executable,
-            "args": ["-I", "-B", str(ADAPTER), str(self.server.server_port),
+            "args": ["-I", "-B", str(self.adapter), str(self.server.server_port),
                      "example-model", "scripted", "loopback", str(self.root / "journal")],
-            "dependencies": [str(ADAPTER)],
+            "dependencies": list(map(str, self.dependencies)),
         }))
         self.home = self.root / "state"
         self.cli = [str(APP), "--home", str(self.home), "--adapter", str(profile)]
@@ -104,6 +109,8 @@ class Loopback(unittest.TestCase):
     def command(self, *args):
         return json.loads(subprocess.check_output([*self.cli, *args], stderr=subprocess.PIPE, timeout=25))
 
+
+class Loopback(Harness):
     def test_review_protocol(self):
         result = self.command("run", PLAN)
         self.assertEqual(len(self.server.requests), 18)

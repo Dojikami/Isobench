@@ -15,7 +15,11 @@ pub struct Record {
 
 fn job(plan: &Plan, run: &Run, prior: &[Receipt]) -> Result<Job> {
     if prior.is_empty() {
-        return Ok(Job::Work(plan.work(run.variant)));
+        return Ok(if plan.is_program() {
+            Job::Build(plan.build(run.variant))
+        } else {
+            Job::Work(plan.work(run.variant))
+        });
     }
     let Outcome::Submission(s) = &prior[0].outcome else {
         bail!("cannot evaluate a failed workload")
@@ -24,17 +28,26 @@ fn job(plan: &Plan, run: &Run, prior: &[Receipt]) -> Result<Job> {
         .receipt_sha
         .clone()
         .context("submission not sealed")?;
-    Ok(Job::Evaluate(evaluation(plan, s, sha)))
+    if plan.is_program() {
+        Ok(Job::Grade(program::grade(plan, run.variant, s, sha)?))
+    } else {
+        Ok(Job::Evaluate(evaluation(plan, s, sha)))
+    }
 }
 
 fn reconcile(req: &Request, receipt: &Receipt, prior: &[Receipt]) -> Result<()> {
     req.check_reply(receipt)?;
-    if let Outcome::Report(r) = &receipt.outcome {
+    let instance = match &receipt.outcome {
+        Outcome::Report(r) => Some(&r.instance),
+        Outcome::Grades(r) => Some(&r.instance),
+        _ => None,
+    };
+    if let Some(instance) = instance {
         let Outcome::Submission(s) = &prior[0].outcome else {
             bail!("missing submission")
         };
         ensure!(
-            r.instance != s.environment.instance,
+            instance != &s.environment.instance,
             "evaluation reused workload instance"
         );
     }
@@ -120,10 +133,9 @@ pub fn validate_record(
                 prior.push(r);
             }
         }
-        let count = match prior.last().map(|r| &r.outcome) {
-            Some(Outcome::Report(r)) => Some(r.verdicts.iter().filter(|v| v.pass).count() as u32),
-            _ => None,
-        };
+        let count = prior
+            .last()
+            .and_then(|r| crate::storage::outcome_state(&r.outcome).1);
         ensure!(
             count == run.accepted && (run.evaluation == "completed") == count.is_some(),
             "score mismatch"

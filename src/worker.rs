@@ -60,6 +60,7 @@ pub fn run() -> Result<()> {
     ensure!(req.schema == "request/1", "unknown request");
     let instance = format!("process-{}", req.operation);
     let outcome = match req.job {
+        Job::Build(_) | Job::Grade(_) => bail!("programs require an adapter"),
         Job::Work(w) => Outcome::Submission(classify(w, instance)?),
         Job::Evaluate(e) => Outcome::Report(Report {
             instance,

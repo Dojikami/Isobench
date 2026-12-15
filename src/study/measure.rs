@@ -96,6 +96,7 @@ fn arms(design: &Policy<'_>, record: &Record) -> Vec<Arm> {
                                 arm.hits[i] += u32::from(v.pass);
                             }
                         }
+                        Outcome::Grades(_) => unreachable!("study requires classification"),
                         Outcome::Failed { .. } => {}
                     }
                 }

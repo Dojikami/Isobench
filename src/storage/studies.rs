@@ -17,6 +17,7 @@ fn inputs(plan: &Plan) -> impl Iterator<Item = String> + '_ {
         .iter()
         .map(|e| material_key(&e.text))
         .chain(plan.tasks.iter().map(|t| material_key(&t.text)))
+        .chain(plan.problems.iter().map(|p| material_key(&p.brief.text)))
 }
 
 pub(super) fn register_inputs(tx: &Transaction<'_>, plan: &Plan) -> Result<()> {

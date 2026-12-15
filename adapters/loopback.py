@@ -152,7 +152,7 @@ def classify(job, instance, port, model, runtime, hardware, journal):
     }
 
 
-def main():
+def main(programs=None):
     port, model, runtime, hardware, root, mode = sys.argv[1:]
     port = int(port)
     require(1 <= port <= 65535 and Path(root).is_absolute())
@@ -174,7 +174,20 @@ def main():
     persist(journal / "input.sha", identity)
     instance = uuid.uuid4().hex
     job = req["job"]
-    if job["kind"] == "evaluate":
+    if programs is not None:
+        if job["kind"] == "grade":
+            outcome = programs.grade(job, instance)
+        else:
+            require(job["kind"] == "build" and job["variant"]["model"] == model)
+
+            def infer(task, messages, index):
+                return complete(port, model, job["variant"], messages, task, "build",
+                                journal / str(index))
+
+            outcome = programs.build(job, dict(instance=instance, model=model, runtime=runtime,
+                                                hardware=hardware), infer,
+                                     lambda i, c: persist(journal / f"{i}.call", c))
+    elif job["kind"] == "evaluate":
         outcome = score(job, instance)
     else:
         require(job["kind"] == "work")
