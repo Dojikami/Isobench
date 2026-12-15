@@ -1,0 +1,136 @@
+//! The trusted child interprets one module. Only the request and linear memory
+//! cross the boundary. No WASI, native plugins, inherited role handles or imports.
+use anyhow::{Context, Result, ensure};
+use std::{
+    env,
+    io::{self, Read, Seek, Write},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
+use wire::{MESSAGE, Output, Reply, Request};
+
+const MODULE_MAX: usize = 4 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn interpret(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
+    let mut cfg = Config::default();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg);
+    let module = Module::new(&engine, code)?;
+    ensure!(module.imports().next().is_none(), "host imports prohibited");
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(32 * 1024 * 1024)
+        .table_elements(16384)
+        .tables(1)
+        .memories(1)
+        .instances(1)
+        .build();
+    let mut store = Store::new(&engine, limits);
+    store.limiter(|s| s);
+    store.set_fuel(200_000_000)?;
+    let instance = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
+    let memory = instance
+        .get_memory(&store, "memory")
+        .context("missing role memory")?;
+    let size = u32::try_from(input.len())?;
+    let ptr = instance
+        .get_typed_func::<u32, u32>(&store, "reserve")?
+        .call(&mut store, size)?;
+    memory.write(&mut store, ptr as usize, input)?;
+    let result = instance
+        .get_typed_func::<(u32, u32), u64>(&store, "invoke")?
+        .call(&mut store, (ptr, size))?;
+    let len = result as u32 as usize;
+    ensure!(len <= MESSAGE, "role reply too large");
+    let mut reply = vec![0; len];
+    memory.read(&store, (result >> 32) as usize, &mut reply)?;
+    Ok(reply)
+}
+
+/// Hidden child entry point. Never interpret file paths or commands from stdin.
+pub fn child() -> Result<()> {
+    let mut src = io::stdin().lock();
+    let mut header = [0; 4];
+    src.read_exact(&mut header)?;
+    let n = u32::from_be_bytes(header) as usize;
+    ensure!(n <= MODULE_MAX, "oversized method");
+    let mut code = vec![0; n];
+    src.read_exact(&mut code)?;
+    let mut input = vec![];
+    src.take(MESSAGE as u64 + 1).read_to_end(&mut input)?;
+    ensure!(input.len() <= MESSAGE, "oversized request");
+    let bytes = interpret(&code, &input)?;
+    io::stdout().lock().write_all(&bytes)?;
+    Ok(())
+}
+
+/// Run only bytes loaded and digest-checked from the operator binding.
+pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
+    let body = serde_json::to_vec(req)?;
+    ensure!(
+        code.len() <= MODULE_MAX && body.len() <= MESSAGE,
+        "role limits exceeded"
+    );
+    let dir = tempfile::tempdir()?;
+    let mut src = tempfile::tempfile_in(dir.path())?;
+    src.write_all(&(code.len() as u32).to_be_bytes())?;
+    src.write_all(code)?;
+    src.write_all(&body)?;
+    src.rewind()?;
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.arg("__role").env_clear().current_dir(dir.path());
+    #[cfg(windows)]
+    if let Some(root) = env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    let mut child = cmd
+        .stdin(src)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let out = child.stdout.take().context("no reply channel")?;
+    let reader = thread::spawn(move || {
+        let mut data = vec![];
+        out.take(MESSAGE as u64 + 1).read_to_end(&mut data)?;
+        io::Result::Ok(data)
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= TIMEOUT {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("role deadline reached");
+        }
+        thread::sleep(Duration::from_millis(4));
+    };
+    let data = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("reply channel failed"))??;
+    ensure!(
+        status.success() && data.len() <= MESSAGE,
+        "role failed or exceeded bounds"
+    );
+    // Do not interpolate untrusted diagnostics into the CLI.
+    let reply: Reply =
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
+    req.verify(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn even_a_valid_import_is_denied() {
+        // (module (import "env" "read" (func)))
+        let module = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x02\x0c\x01\x03env\x04read\0\0";
+        assert_eq!(
+            interpret(module, b"").unwrap_err().to_string(),
+            "host imports prohibited"
+        );
+    }
+}
