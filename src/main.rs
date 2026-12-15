@@ -116,6 +116,10 @@ fn main() -> Result<()> {
         } => return supervisor::supervise(&folder, profile, &backend, &request_sha, reconcile),
         Action::Plan { file } => {
             let p = load(file)?;
+            ensure!(
+                p.schema != "confirmation/1",
+                "confirmation plans require a frozen study"
+            );
             let budget = p.validate(external)?;
             let backend = supervisor::identity(profile)?;
             return print_json(

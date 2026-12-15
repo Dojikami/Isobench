@@ -214,6 +214,10 @@ pub fn compare(a: &Record, b: &Record) -> Result<Value> {
 }
 pub fn select(r: &Record) -> Result<Value> {
     ensure!(
+        r.plan.schema == "experiment/1",
+        "confirmation has no search cases; use the study decision"
+    );
+    ensure!(
         complete(r) && uniform(r),
         "selection requires complete verified coverage on comparable runtimes"
     );

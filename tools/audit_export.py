@@ -27,7 +27,9 @@ def read(path, expected):
     return json.loads(data, object_pairs_hook=unique)
 
 
-def audit(root, seal):
+def audit(root, seal, details=None):
+    for folder in [root, root / "objects", root / "records"]:
+        require(folder.is_dir() and not folder.is_symlink(), "invalid directory")
     def obj(sha):
         return read(root / "objects" / sha, sha)
 
@@ -39,8 +41,10 @@ def audit(root, seal):
     plan = obj(exp["plan_sha"])
     tasks = plan["tasks"]
     width = len(plan["variants"])
-    require(plan["schema"] == "experiment/1" and tasks and width and plan["repetitions"] > 0,
+    require(plan["schema"] in ("experiment/1", "confirmation/1") and tasks and width and plan["repetitions"] > 0,
             "empty or unsupported experiment")
+    if details is not None:
+        details.update(experiment=exp, plan=plan, observations=[])
     require(len(exp["runs"]) == width * plan["repetitions"], "missing planned run")
     require(len({t["id"] for t in tasks}) == len(tasks), "duplicate tasks")
     used = set()
@@ -88,6 +92,8 @@ def audit(root, seal):
         count = sum(v["pass"] for v in verdicts)
         require(run["accepted"] == count, "incorrect total")
         hits.append(count)
+        if details is not None:
+            details["observations"].append((submission, verdicts))
     return {"experiment": exp["id"], "accepted_by_run": hits,
             "assessed": len(hits) * len(tasks), "accepted": sum(hits)}
 

@@ -34,7 +34,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         messages = data["messages"]
         result = "billing"
-        if len(messages) == 4:
+        if len(messages) == 4 or getattr(self.server, "strong", False):
             text = messages[1]["content"]
             if "password" in text:
                 result = "access"
@@ -42,7 +42,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 result = "shipping"
         body = json.dumps({
             "model": data["model"],
-            "usage": {"prompt_tokens": 20, "completion_tokens": 2},
+            "usage": None if getattr(self.server, "omit_usage", False) else {
+                "prompt_tokens": 20, "completion_tokens": 2},
             "choices": [{"finish_reason": "stop", "message": {"content": result}}],
         }).encode()
         self.send_response(200)
@@ -92,6 +93,89 @@ class Loopback(unittest.TestCase):
         self.assertEqual(self.command("verify", result["experiment_id"])["integrity"], "verified")
         self.assertTrue(all(r["max_tokens"] == 128 for r in self.server.requests))
         self.assertNotIn('"expected"', json.dumps(self.server.requests))
+
+    def token_study(self):
+        self.server.strong = True
+        plan = json.loads(PLAN.read_bytes())
+        plan["variants"].reverse()
+        plan["criteria"] = dict(min_accuracy_bps=9000, max_p95_us=5000000, max_calls_per_task=2)
+        path = self.root / "study.json"
+        path.write_text(json.dumps(dict(schema="study/1", goal="minimize_tokens", plan=plan)))
+        return path
+
+    def interrupt_study(self, receipts, *args):
+        self.server.release.clear()
+        self.server.started.clear()
+        proc = subprocess.Popen([*self.cli, "study", *args],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(self.server.started.wait(10))
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+            self.server.release.set()
+        until = time.monotonic() + 12
+        while time.monotonic() < until:
+            if len(list(self.home.glob("operations/*/receipt.json"))) == receipts:
+                return
+            time.sleep(0.05)
+        self.fail("supervisor did not finish the original operation")
+
+    def test_fresh_confirmation_waits_for_committed_choice(self):
+        path = self.token_study()
+        self.interrupt_study(1, "run", path, "--search-only")
+        study = self.command("study", "list")[0]["id"]
+        frozen = self.command("study", "resume", study, "--search-only")
+        self.assertEqual(len(self.server.requests), 9)
+        self.assertNotIn("lost password", json.dumps(self.server.requests))
+        self.assertEqual(frozen["choice"]["candidate"], "chat")
+        self.assertIsNone(frozen["decision"])
+        self.interrupt_study(5, "resume", frozen["study_id"])
+        done = self.command("study", "resume", frozen["study_id"])
+        self.assertEqual(done["choice"], frozen["choice"])
+        self.assertEqual(done["decision"]["outcome"], "confirmed")
+        self.assertEqual(done["decision"]["paired"]["generated_token_delta"], -6)
+        self.assertEqual(len(self.server.requests), 18)
+        self.assertEqual(self.command("study", "resume", frozen["study_id"]), done)
+        self.assertEqual(len(self.server.requests), 18)
+        archive = self.root / "export"
+        export = self.command("study", "export", done["study_id"], archive)
+        auditor = [sys.executable, "-I", "-B", str(ROOT / "tools/audit_study.py"),
+                   str(archive), "--expect"]
+        audit = json.loads(subprocess.check_output([*auditor, export["study_sha"]]))
+        self.assertEqual(audit["recommended"], "chat")
+        manifest = archive / "study.json"
+        changed = json.loads(manifest.read_bytes())
+        changed["decision"]["recommended"] = "review"
+        data = json.dumps(changed).encode()
+        manifest.write_bytes(data)
+        seal = hashlib.sha256(data).hexdigest()
+        for command in [auditor, [*self.cli, "study", "check", archive, "--expect"]]:
+            result = subprocess.run([*command, seal], capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"decision drift", result.stderr)
+
+    def test_missing_usage_prevents_token_optimization(self):
+        self.server.omit_usage = True
+        result = self.command("study", "run", self.token_study())
+        self.assertEqual(result["decision"]["outcome"], "inconclusive")
+        self.assertIsNone(result["confirmation_id"])
+        self.assertEqual(len(self.server.requests), 9)
+
+    def test_call_optimization_does_not_require_token_telemetry(self):
+        self.server.omit_usage = True
+        path = self.token_study()
+        design = json.loads(path.read_bytes())
+        design["goal"] = "minimize_calls"
+        path.write_text(json.dumps(design))
+        result = self.command("study", "run", path)
+        self.assertEqual(result["decision"]["outcome"], "confirmed")
+        paired = result["decision"]["paired"]
+        self.assertEqual(paired["call_delta"], -3)
+        self.assertIsNone(paired["generated_token_delta"])
+        self.assertEqual(paired["task_ties"], 3)
+        self.assertEqual(paired["exact_sign_test"], {"numerator": 1, "denominator": 1})
+        self.assertEqual(len(self.server.requests), 18)
 
     def test_offline_service_does_not_earn_a_score(self):
         self.server.refuse = True

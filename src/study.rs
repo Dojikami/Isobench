@@ -216,7 +216,8 @@ fn advance(
             if cancel {
                 db.close(&s.row.search, true)?;
             } else {
-                controller::drive(db, &s.row.search, profile, None)?;
+                controller::drive(db, &s.row.search, profile, None)
+                    .with_context(|| format!("search interrupted; use study resume {key}"))?;
             }
             s = Snapshot::load(db, key)?;
             if s.search.experiment.state == "active" {
@@ -236,7 +237,8 @@ fn advance(
             if cancel {
                 db.close(&c.experiment.id, true)?;
             } else {
-                controller::drive(db, &c.experiment.id, profile, None)?;
+                controller::drive(db, &c.experiment.id, profile, None)
+                    .with_context(|| format!("confirmation interrupted; use study resume {key}"))?;
             }
             s = Snapshot::load(db, key)?;
             if s.confirmation
@@ -275,7 +277,12 @@ pub enum Command {
         search_only: bool,
     },
     /// Reconcile and continue a study under its frozen backend.
-    Resume { id: String },
+    Resume {
+        id: String,
+        /// Stop at the frozen choice, including after an interrupted search.
+        #[arg(long)]
+        search_only: bool,
+    },
     /// Cancel undispatched work while preserving all attempts and reservations.
     Cancel { id: String },
     /// List study IDs, command IDs and decision times.
@@ -337,7 +344,7 @@ impl Command {
                     Snapshot::load(&db, &key)?.summary()
                 }
             }
-            Resume { id } => advance(&mut db, &id, profile, false, false),
+            Resume { id, search_only } => advance(&mut db, &id, profile, search_only, false),
             Cancel { id } => advance(&mut db, &id, profile, false, true),
             List => db.studies(),
             Show { id } => Snapshot::load(&db, &id)?.summary(),

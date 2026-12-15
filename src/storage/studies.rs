@@ -197,6 +197,12 @@ impl Store {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM studies WHERE (search=?1 OR confirmation=?1) AND decision IS NULL)",[key],|r|r.get(0))?)
     }
     pub fn studies(&self) -> Result<Value> {
+        let version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 1 {
+            return Ok(json!([]));
+        }
         let mut q = self.conn.prepare(
             "SELECT s.id,e.command_id,s.created,s.frozen,s.concluded FROM studies s
              JOIN experiments e ON e.id=s.search ORDER BY s.rowid DESC",

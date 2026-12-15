@@ -300,6 +300,7 @@ fn freezes_before_confirmation_and_rejects_reuse() {
     assert_eq!(frozen["choice"]["candidate"], "candidate");
     assert_eq!(frozen["settled_operations"], 0);
     assert_eq!(lab.ok(&args), frozen);
+    assert_eq!(lab.ok(&["study", "resume", id, "--search-only"]), frozen);
     lab.err(
         &["study", "run", "plan", "--command-id", &cmd],
         "command_conflict",
@@ -334,6 +335,11 @@ fn freezes_before_confirmation_and_rejects_reuse() {
     assert_eq!(done["decision"]["metrics"].as_array().unwrap().len(), 2);
     assert_eq!(lab.ok(&["study", "resume", id]), done);
     assert_eq!(lab.ok(&["study", "verify", id])["integrity"], "verified");
+    lab.err(&["select", confirm], "use the study decision");
+    let child = lab.ok(&["show", confirm]);
+    lab.plan(&child["plan"]);
+    lab.err(&["plan", "plan"], "require a frozen study");
+    lab.err(&["run", "plan"], "require a frozen study");
     lab.plan(&design);
     lab.err(&["study", "run", "plan"], "already used");
     let export = lab.ok(&["study", "export", id, "study"]);
@@ -369,6 +375,10 @@ fn validation_can_reverse_a_search_win() {
     let s = lab.ok(&["study", "run", "plan"]);
     assert_eq!(s["choice"]["candidate"], "candidate");
     assert_eq!(s["decision"]["recommended"], "baseline");
+    lab.err(
+        &["select", s["confirmation_id"].as_str().unwrap()],
+        "use the study decision",
+    );
     assert_eq!(s["decision"]["outcome"], "retained");
     assert_eq!(s["decision"]["paired"]["task_losses"], 2);
 }
@@ -406,6 +416,13 @@ fn schema_one_migration_registers_previously_seen_text() {
         .execute_batch("DROP TABLE material; DROP TABLE studies; PRAGMA user_version=1;")
         .unwrap();
     assert_eq!(lab.ok(&["verify", key(&a)])["integrity"], "verified");
+    assert_eq!(lab.ok(&["study", "list"]), json!([]));
+    assert_eq!(
+        lab.db()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     let mut design = study_design();
     design["plan"]["tasks"][4]["text"] = json!("  LOST   Password ");
     lab.plan(&design);
