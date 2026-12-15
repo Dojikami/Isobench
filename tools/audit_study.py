@@ -7,7 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from audit_export import audit, read, require
+from audit_export import audit, paired, read, require
 
 
 def measure(records, rule, goal):
@@ -46,20 +46,6 @@ def measure(records, rule, goal):
             rows[-1]["panel"] = records["panels"][variant["name"]]
         hits.append(scores)
     return rows, hits, conditions
-
-
-def paired(a, b, hits):
-    delta = [x - y for x, y in zip(*hits)]
-    wins = sum(d > 0 for d in delta)
-    losses = sum(d < 0 for d in delta)
-    n = wins + losses
-    tail = sum(math.comb(n, i) for i in range(min(wins, losses) + 1))
-    x, y = (row["reported_generated_tokens"] for row in (a, b))
-    return dict(task_wins=wins, task_losses=losses, task_ties=delta.count(0),
-                accuracy_delta=dict(numerator=sum(delta), denominator=a["planned"]),
-                exact_sign_test=dict(numerator=min(2 * tail, 2**n), denominator=2**n),
-                call_delta=a["calls"] - b["calls"],
-                generated_token_delta=None if None in (x, y) else x - y)
 
 
 def source(records, conditions):
