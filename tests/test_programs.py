@@ -87,7 +87,8 @@ class Programs(Harness):
         subprocess.run(render, check=True, timeout=10)
         text = path.read_text(encoding="utf8")
         self.assertIn("sample only (1 call)", text)
-        self.assertNotIn("702", text.split("## Recorded cost")[-1].split("## Per-problem results")[-1])
+        self.assertIn("| 1 | 0 | 1 | 2/2 |", text)
+        self.assertNotIn("702", text.split("## Per-problem results")[-1])
         self.assertNotIn("shortage", text)
         self.assertNotEqual(subprocess.run(render, capture_output=True).returncode, 0)
         fresh = self.root / "extra.json"

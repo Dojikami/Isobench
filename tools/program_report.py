@@ -66,10 +66,11 @@ def render(directory, seal):
     for c in report["contrasts"]:
         p = c["paired"]
         sign = p["exact_sign_test"]
-        lines.extend([f"**`{c['variant']}` versus `{c['baseline']}`** across distinct problems "
-                      f"gave {p['task_wins']} wins, {p['task_losses']} losses and "
-                      f"{p['task_ties']} ties. Two-sided sign test p = "
-                      f"{sign['numerator']}/{sign['denominator']}.", ""])
+        lines.extend([f"**`{c['variant']}` versus `{c['baseline']}`**", "",
+                      "| Problems won | Problems lost | Ties | Two-sided sign test p |",
+                      "| ---: | ---: | ---: | ---: |",
+                      f"| {p['task_wins']} | {p['task_losses']} | {p['task_ties']} | "
+                      f"{sign['numerator']}/{sign['denominator']} |", ""])
     lines.extend([
         "## Per-problem results",
         "",
