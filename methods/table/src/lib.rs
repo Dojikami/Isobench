@@ -60,12 +60,37 @@ fn sample(t: &Task) -> Result<Input> {
     Ok(input)
 }
 
-fn execute(p: &Plan) -> Result<Submission> {
+fn validate(p: &Plan) -> Result<Config> {
     let c: Config = from_value(p.config.clone())?;
     ensure!(
         !c.instruction.trim().is_empty() && (1..=8).contains(&p.tasks.len()),
         "invalid table work"
     );
+    for task in &p.tasks {
+        let i = sample(task)?;
+        let cap = if c.interactive { 4 } else { 1 };
+        ensure!(
+            (1..=cap).contains(&i.replies.len()) && i.replies.iter().all(|x| x.len() <= 4096),
+            "invalid reply stream"
+        );
+        let mut ready = !c.interactive;
+        let mut submitted = false;
+        for raw in &i.replies {
+            ensure!(!submitted, "extra response");
+            if let Some(a) = Action::parse(raw) {
+                if a.verb == "submit" {
+                    submitted = ready;
+                } else if c.interactive {
+                    ready = true;
+                }
+            }
+        }
+        ensure!(submitted || i.replies.len() == cap, "missing response");
+    }
+    Ok(c)
+}
+fn execute(p: &Plan) -> Result<Submission> {
+    let c = validate(p)?;
     let mut sub = Submission {
         items: vec![],
         events: vec![],
@@ -190,7 +215,7 @@ pub fn handle(req: &Request) -> Result<Output> {
     Ok(match req.binding.role {
         Role::Validator => {
             let p: Plan = from_value(body)?;
-            execute(&p)?.validate(&p)?;
+            validate(&p)?;
             Output::Valid
         }
         Role::Executor => Output::Submission(execute(&from_value(body)?)?),
@@ -207,4 +232,4 @@ pub fn handle(req: &Request) -> Result<Output> {
         }
     })
 }
-wire::guest!(handle);
+wire::guest!("table.1", handle);

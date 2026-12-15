@@ -34,14 +34,17 @@ fn interpret(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
     let memory = instance
         .get_memory(&store, "memory")
         .context("missing role memory")?;
-    let size = u32::try_from(input.len())?;
-    let ptr = instance
-        .get_typed_func::<u32, u32>(&store, "reserve")?
-        .call(&mut store, size)?;
-    memory.write(&mut store, ptr as usize, input)?;
-    let result = instance
-        .get_typed_func::<(u32, u32), u64>(&store, "invoke")?
-        .call(&mut store, (ptr, size))?;
+    let reserve = instance.get_typed_func::<u32, u32>(&store, "reserve")?;
+    let invoke = instance.get_typed_func::<(u32, u32), u64>(&store, "invoke")?;
+    let revision = instance.get_typed_func::<(), u64>(&store, "method_v1")?;
+    let result = if input.is_empty() {
+        revision.call(&mut store, ())?
+    } else {
+        let size = u32::try_from(input.len())?;
+        let ptr = reserve.call(&mut store, size)?;
+        memory.write(&mut store, ptr as usize, input)?;
+        invoke.call(&mut store, (ptr, size))?
+    };
     let len = result as u32 as usize;
     ensure!(len <= MESSAGE, "role reply too large");
     let mut reply = vec![0; len];
@@ -68,7 +71,21 @@ pub fn child() -> Result<()> {
 
 /// Run only bytes loaded and digest-checked from the operator binding.
 pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
-    let body = serde_json::to_vec(req)?;
+    let data = exchange(code, &serde_json::to_vec(req)?)?;
+    let reply: Reply =
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
+    req.verify(reply)
+}
+/// Check the interface in a disposable process before supplying any role data.
+pub fn inspect(code: &[u8], method: &str) -> Result<()> {
+    ensure!(
+        exchange(code, &[])? == method.as_bytes(),
+        "module revision mismatch"
+    );
+    Ok(())
+}
+
+fn exchange(code: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         code.len() <= MODULE_MAX && body.len() <= MESSAGE,
         "role limits exceeded"
@@ -77,7 +94,7 @@ pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
     let mut src = tempfile::tempfile_in(dir.path())?;
     src.write_all(&(code.len() as u32).to_be_bytes())?;
     src.write_all(code)?;
-    src.write_all(&body)?;
+    src.write_all(body)?;
     src.rewind()?;
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("__role").env_clear().current_dir(dir.path());
@@ -115,10 +132,7 @@ pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
         status.success() && data.len() <= MESSAGE,
         "role failed or exceeded bounds"
     );
-    // Do not interpolate untrusted diagnostics into the CLI.
-    let reply: Reply =
-        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
-    req.verify(reply)
+    Ok(data)
 }
 
 #[cfg(test)]

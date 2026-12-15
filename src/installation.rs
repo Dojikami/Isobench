@@ -82,12 +82,12 @@ impl Installation {
         Ok(code)
     }
     pub fn preflight(&self) -> Result<()> {
+        let mut reviewed = std::collections::BTreeSet::new();
         for role in ROLES {
             let code = self.code(role)?;
-            ensure!(
-                code.starts_with(b"\0asm\x01\0\0\0"),
-                "invalid module header"
-            );
+            if reviewed.insert(&self.pins.roles[&role]) {
+                supervision::inspect(&code, &self.pins.method)?;
+            }
         }
         Ok(())
     }

@@ -99,7 +99,7 @@ fn replies(c: &Config, i: &Input) -> Result<Vec<(&'static str, Value, String)>> 
     ensure!(drafts.next().is_none(), "extra reply");
     Ok(calls)
 }
-fn classify(p: &Plan) -> Result<Submission> {
+fn validate(p: &Plan) -> Result<Config> {
     let config: Config = from_value(p.config.clone())?;
     let count = match config.policy.as_str() {
         "panel" => 3,
@@ -119,6 +119,37 @@ fn classify(p: &Plan) -> Result<Submission> {
             && (!config.always || config.policy == "panel"),
         "invalid config"
     );
+    for t in &p.tasks {
+        ensure!(
+            t.outputs == ["label"] && t.needs.is_empty(),
+            "invalid classification task"
+        );
+        let i: Input = from_value(t.input.clone())?;
+        let n = match config.policy.as_str() {
+            "chat" => 1,
+            "review" => 2,
+            "panel"
+                if i.replies.len() >= 2
+                    && !config.always
+                    && i.replies[0] == i.replies[1]
+                    && config.examples.iter().any(|e| e.label == i.replies[0]) =>
+            {
+                2
+            }
+            "panel" => 3,
+            _ => 0,
+        };
+        ensure!(
+            !i.text.trim().is_empty()
+                && i.replies.len() == n
+                && i.replies.iter().all(|x| x.len() <= 4096),
+            "invalid reply stream"
+        );
+    }
+    Ok(config)
+}
+fn classify(p: &Plan) -> Result<Submission> {
+    let config = validate(p)?;
     let mut sub = Submission {
         items: vec![],
         events: vec![],
@@ -173,7 +204,7 @@ pub fn handle(req: &Request) -> Result<Output> {
     Ok(match req.binding.role {
         Role::Validator => {
             let p: Plan = from_value(body)?;
-            classify(&p)?.validate(&p)?;
+            validate(&p)?;
             Output::Valid
         }
         Role::Executor => Output::Submission(classify(&from_value(body)?)?),
@@ -212,4 +243,4 @@ pub fn handle(req: &Request) -> Result<Output> {
         }
     })
 }
-wire::guest!(handle);
+wire::guest!("classification.1", handle);

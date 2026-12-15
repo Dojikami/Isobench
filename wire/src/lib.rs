@@ -279,7 +279,13 @@ impl Request {
 /// the supervisor drops the instance. No imports, filesystem or ambient I/O.
 #[macro_export]
 macro_rules! guest {
-    ($handler:path) => {
+    ($revision:literal, $handler:path) => {
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn method_v1() -> u64 {
+            let name = $revision.as_bytes();
+            ((name.as_ptr() as u64) << 32) | name.len() as u64
+        }
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
         pub extern "C" fn reserve(len: u32) -> u32 {
