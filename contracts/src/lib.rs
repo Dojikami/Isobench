@@ -3,6 +3,8 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::Read};
+mod panel;
+pub use panel::{Arbitration, Panel};
 
 pub const LIMIT: u64 = 1024 * 1024;
 pub fn read<T: DeserializeOwned>(r: impl Read) -> Result<T> {
@@ -32,10 +34,10 @@ fn nonempty(s: &str) -> bool {
 }
 
 macro_rules! record {
-    ($n:ident { $($f:ident : $t:ty),* $(,)? }) => {
+    ($n:ident { $($(#[$attr:meta])* $f:ident : $t:ty),* $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        pub struct $n { $(pub $f : $t),* }
+        pub struct $n { $($(#[$attr])* pub $f : $t),* }
     }
 }
 record!(Example {
@@ -61,13 +63,25 @@ pub enum Method {
     Nearest,
     Chat,
     Review,
+    Panel,
+}
+impl Method {
+    pub fn max_calls(self) -> u32 {
+        match self {
+            Self::Review => 2,
+            Self::Panel => 3,
+            _ => 1,
+        }
+    }
 }
 record!(Variant {
     name: String,
     model: String,
     method: Method,
     instruction: String,
-    max_tokens: u32
+    max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel: Option<Panel>
 });
 record!(Criteria {
     min_accuracy_bps: u32,
@@ -147,7 +161,7 @@ impl Plan {
             ensure!(
                 c.min_accuracy_bps <= 10000
                     && c.max_p95_us > 0
-                    && (1..=2).contains(&c.max_calls_per_task)
+                    && (1..=3).contains(&c.max_calls_per_task)
                     && self.tasks.iter().any(|t| t.split == Split::Validation),
                 "qualification requires valid thresholds and validation tasks"
             );
@@ -166,8 +180,15 @@ impl Plan {
                     && v.instruction.len() <= 2048,
                 "invalid or duplicate variant"
             );
+            ensure!(
+                (v.method == Method::Panel) == v.panel.is_some(),
+                "panel policy mismatch"
+            );
+            if let Some(panel) = &v.panel {
+                panel.validate()?;
+            }
             match v.method {
-                Method::Chat | Method::Review => ensure!(
+                Method::Chat | Method::Review | Method::Panel => ensure!(
                     external && nonempty(&v.instruction) && (1..=2048).contains(&v.max_tokens),
                     "chat requires an approved adapter, instruction and token cap"
                 ),
@@ -176,9 +197,7 @@ impl Plan {
                     "invalid reference model configuration"
                 ),
             }
-            let calls = self.tasks.len() as u32
-                * self.repetitions
-                * if v.method == Method::Review { 2 } else { 1 };
+            let calls = self.tasks.len() as u32 * self.repetitions * v.method.max_calls();
             b.calls += calls;
             b.requested_tokens += calls * v.max_tokens;
         }
@@ -212,7 +231,12 @@ record!(Input {
     text: String
 });
 record!(Work {variant:Variant, examples:Vec<Example>,inputs:Vec<Input>});
-record!(Call {task:String,role:String,output:String,elapsed_us:u64,input_tokens:Option<u32>,generated_tokens:Option<u32>,finish:String});
+record!(Call {
+    task: String, role: String, output: String, elapsed_us: u64,
+    input_tokens: Option<u32>, generated_tokens: Option<u32>, finish: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    messages_sha: Option<String>
+});
 record!(Environment {
     instance: String,
     runtime: String,
@@ -220,6 +244,12 @@ record!(Environment {
     hardware: String
 });
 record!(Submission {environment:Environment,calls:Vec<Call>});
+impl Submission {
+    /// Only consume groups after validating the complete ordered ledger.
+    pub fn groups(&self) -> impl Iterator<Item = &[Call]> {
+        self.calls.chunk_by(|a, b| a.task == b.task)
+    }
+}
 record!(Check {
     task: String,
     output: String,
@@ -285,20 +315,34 @@ impl Request {
                         && env.model == w.variant.model,
                     "invalid runtime identity"
                 );
-                let roles: &[_] = if w.variant.method == Method::Review {
-                    &["predict", "review"]
-                } else {
-                    &["predict"]
-                };
-                ensure!(
-                    s.calls.len() == roles.len() * w.inputs.len(),
-                    "wrong number of calls"
-                );
-                for (i, c) in s.calls.iter().enumerate() {
+                let mut groups = s.groups();
+                for input in &w.inputs {
+                    let group = groups
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("missing task calls"))?;
+                    ensure!(group[0].task == input.id, "wrong call order");
+                    if w.variant.method == Method::Panel {
+                        panel::check(w, input, group)?;
+                    } else {
+                        let roles: &[_] = if w.variant.method == Method::Review {
+                            &["predict", "review"]
+                        } else {
+                            &["predict"]
+                        };
+                        ensure!(
+                            group
+                                .iter()
+                                .map(|c| c.role.as_str())
+                                .eq(roles.iter().copied())
+                                && group.iter().all(|c| c.messages_sha.is_none()),
+                            "invalid call roles"
+                        );
+                    }
+                }
+                ensure!(groups.next().is_none(), "extra task calls");
+                for c in &s.calls {
                     ensure!(
-                        c.task == w.inputs[i / roles.len()].id
-                            && c.role == roles[i % roles.len()]
-                            && c.output.len() <= 4096
+                        c.output.len() <= 4096
                             && name(&c.finish)
                             && c.elapsed_us <= u64::from(self.timeout_s) * 1_000_000,
                         "invalid call record"
@@ -330,19 +374,14 @@ impl Request {
     }
 }
 
-pub fn evaluation(plan: &Plan, variant: usize, s: &Submission, target: String) -> Evaluation {
-    let width = if plan.variants[variant].method == Method::Review {
-        2
-    } else {
-        1
-    };
+pub fn evaluation(plan: &Plan, s: &Submission, target: String) -> Evaluation {
     let checks = plan
         .tasks
         .iter()
-        .zip(s.calls.chunks_exact(width))
+        .zip(s.groups())
         .map(|(t, c)| Check {
             task: t.id.clone(),
-            output: c[width - 1].output.clone(),
+            output: c.last().unwrap().output.clone(),
             expected: t.expected.clone(),
         })
         .collect();

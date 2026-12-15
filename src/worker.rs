@@ -38,6 +38,7 @@ fn classify(w: Work, instance: String) -> Result<Submission> {
             input_tokens: None,
             generated_tokens: None,
             finish: "stop".into(),
+            messages_sha: None,
         });
     }
     Ok(Submission {

@@ -19,14 +19,76 @@ struct Summary {
     calls: usize,
     call_us: u64,
     reported_generated_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel: Option<PanelStats>,
+}
+
+#[derive(Serialize, Default)]
+pub(crate) struct PanelStats {
+    assessed: usize,
+    agreements: usize,
+    arbitrations: usize,
+    corrected: usize,
+    regressed: usize,
+    roles: std::collections::BTreeMap<String, RoleStats>,
+}
+
+#[derive(Serialize)]
+struct RoleStats {
+    calls: usize,
+    correct: usize,
+    call_us: u64,
+    reported_generated_tokens: Option<u64>,
+}
+
+/// Compare each draft against the sealed key only after independent scoring.
+/// Attribute overhead even when a third call leaves the decision unchanged.
+pub(crate) fn panel_stats(r: &Record, index: usize) -> Option<PanelStats> {
+    r.plan.variants[index].panel.as_ref()?;
+    let mut stats = PanelStats::default();
+    for (run, receipts) in r.experiment.runs.iter().zip(&r.receipts) {
+        if run.variant != index || run.accepted.is_none() {
+            continue;
+        }
+        let Outcome::Submission(s) = &receipts[0].outcome else {
+            unreachable!()
+        };
+        for (t, group) in r.plan.tasks.iter().zip(s.groups()) {
+            let initial = &group[0].output;
+            let final_label = &group.last().unwrap().output;
+            stats.assessed += 1;
+            stats.agreements += usize::from(Panel::agree(&group[0], &group[1], &r.plan.examples));
+            stats.arbitrations += usize::from(group.len() == 3);
+            stats.corrected += usize::from(initial != &t.expected && final_label == &t.expected);
+            stats.regressed += usize::from(initial == &t.expected && final_label != &t.expected);
+            for c in group {
+                let role = stats.roles.entry(c.role.clone()).or_insert(RoleStats {
+                    calls: 0,
+                    correct: 0,
+                    call_us: 0,
+                    reported_generated_tokens: Some(0),
+                });
+                role.calls += 1;
+                role.correct += usize::from(c.output == t.expected);
+                role.call_us += c.elapsed_us;
+                role.reported_generated_tokens = role
+                    .reported_generated_tokens
+                    .zip(c.generated_tokens)
+                    .map(|(n, k)| n + u64::from(k));
+            }
+        }
+    }
+    Some(stats)
 }
 fn totals(r: &Record) -> Vec<Summary> {
     let mut stats: Vec<_> = r
         .plan
         .variants
         .iter()
-        .map(|v| Summary {
+        .enumerate()
+        .map(|(i, v)| Summary {
             variant: v.name.clone(),
+            panel: panel_stats(r, i),
             planned: r.plan.repetitions,
             reported_generated_tokens: Some(0),
             ..Default::default()
@@ -117,12 +179,7 @@ struct Assessment<'a> {
 fn assess<'a>(r: &'a Record, c: &Criteria) -> Vec<Assessment<'a>> {
     let mut results = vec![];
     for (index, s) in totals(r).into_iter().enumerate() {
-        let variant = &r.plan.variants[index];
-        let width = if variant.method == Method::Review {
-            2
-        } else {
-            1
-        };
+        let mut peak = 0;
         let mut durations = vec![];
         let mut envs = std::collections::BTreeSet::new();
         let mut normal = true;
@@ -132,8 +189,9 @@ fn assess<'a>(r: &'a Record, c: &Criteria) -> Vec<Assessment<'a>> {
             }
             if let Some(Outcome::Submission(sub)) = receipts.first().map(|r| &r.outcome) {
                 envs.insert((&sub.environment.runtime, &sub.environment.hardware));
-                for (t, calls) in r.plan.tasks.iter().zip(sub.calls.chunks_exact(width)) {
+                for (t, calls) in r.plan.tasks.iter().zip(sub.groups()) {
                     if t.split == Split::Validation {
+                        peak = peak.max(calls.len());
                         normal &= calls.iter().all(|call| call.finish == "stop");
                         durations.push(calls.iter().map(|call| call.elapsed_us).sum::<u64>());
                     }
@@ -149,7 +207,7 @@ fn assess<'a>(r: &'a Record, c: &Criteria) -> Vec<Assessment<'a>> {
             "inconclusive"
         } else if normal
             && s.validation.correct * 10000 >= s.validation.assessed * c.min_accuracy_bps as usize
-            && width <= c.max_calls_per_task as usize
+            && peak <= c.max_calls_per_task as usize
             && p95.is_some_and(|n| n <= u64::from(c.max_p95_us))
         {
             "pass"
@@ -157,14 +215,14 @@ fn assess<'a>(r: &'a Record, c: &Criteria) -> Vec<Assessment<'a>> {
             "fail"
         };
         results.push(Assessment {
-            variant: &variant.name,
+            variant: &r.plan.variants[index].name,
             status,
             runtime: env.map(|e| e.0.as_str()),
             hardware: env.map(|e| e.1.as_str()),
             validation_hits: s.validation.correct,
             validation_total: s.validation.assessed,
             p95_task_us: p95,
-            calls_per_task: width,
+            calls_per_task: peak,
             all_normal_stops: covered && normal,
         });
     }

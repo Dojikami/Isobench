@@ -95,6 +95,7 @@ fn wrong_order_truncated_calls_and_excess_usage_are_invalid() {
             input_tokens: None,
             generated_tokens: None,
             finish: "stop".into(),
+            messages_sha: None,
         })
         .collect();
     let check = |calls| {

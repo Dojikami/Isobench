@@ -24,7 +24,7 @@ fn job(plan: &Plan, run: &Run, prior: &[Receipt]) -> Result<Job> {
         .receipt_sha
         .clone()
         .context("submission not sealed")?;
-    Ok(Job::Evaluate(evaluation(plan, run.variant, s, sha)))
+    Ok(Job::Evaluate(evaluation(plan, s, sha)))
 }
 
 fn reconcile(req: &Request, receipt: &Receipt, prior: &[Receipt]) -> Result<()> {

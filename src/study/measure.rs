@@ -19,6 +19,8 @@ pub(super) struct Arm {
     p95_task_us: Option<u64>,
     normal_stops: bool,
     eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel: Option<crate::analysis::PanelStats>,
     #[serde(skip)]
     hits: Vec<u32>,
 }
@@ -50,9 +52,10 @@ fn arms(design: &Policy<'_>, record: &Record) -> Vec<Arm> {
         .iter()
         .enumerate()
         .map(|(index, v)| {
-            let width = if v.method == Method::Review { 2 } else { 1 };
+            let mut peak = 0;
             let mut arm = Arm {
                 name: v.name.clone(),
+                panel: crate::analysis::panel_stats(record, index),
                 correct: 0,
                 assessed: 0,
                 planned: plan.tasks.len() as u32 * plan.repetitions,
@@ -72,7 +75,8 @@ fn arms(design: &Policy<'_>, record: &Record) -> Vec<Arm> {
                 for receipt in receipts {
                     match &receipt.outcome {
                         Outcome::Submission(s) => {
-                            for group in s.calls.chunks_exact(width) {
+                            for group in s.groups() {
+                                peak = peak.max(group.len());
                                 times.push(group.iter().map(|c| c.elapsed_us).sum::<u64>());
                             }
                             for c in &s.calls {
@@ -105,7 +109,7 @@ fn arms(design: &Policy<'_>, record: &Record) -> Vec<Arm> {
             }
             arm.eligible = complete(record)
                 && arm.normal_stops
-                && width as u32 <= limits.max_calls_per_task
+                && peak as u32 <= limits.max_calls_per_task
                 && arm.correct * 10000 >= limits.min_accuracy_bps * arm.planned
                 && arm
                     .p95_task_us

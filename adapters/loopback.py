@@ -82,26 +82,59 @@ def complete(port, model, variant, messages, task, role, path):
         conn.close()
 
 
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def panel_turns(v, examples, text, calls):
+    policy = v["panel"]
+    samples = compact([dict(text=e["text"], label=e["label"]) for e in examples])
+
+    def context(instruction, user):
+        return [{"role": "system", "content": instruction + "\nExamples\n" + samples},
+                {"role": "user", "content": user}]
+
+    # The caller appends exactly one result between turns. Only the arbiter
+    # gets the other roles' proposals, as strings in a JSON array.
+    yield "predict", context(v["instruction"], text)
+    yield "peer", context(policy["peer_instruction"], text)
+    first, peer = calls[-2:]
+    agree = (first["finish"] == peer["finish"] == "stop"
+             and first["output"] == peer["output"]
+             and first["output"] in {e["label"] for e in examples})
+    if policy["arbitration"] == "always" or not agree:
+        user = compact([text, first["output"], peer["output"]])
+        yield "arbitrate", context(policy["arbiter_instruction"], user)
+
+
+def turns(v, examples, text, calls):
+    if v["method"] == "panel":
+        yield from panel_turns(v, examples, text, calls)
+        return
+    messages = [
+        {"role": "system", "content": v["instruction"] + "\nExamples\n" + json.dumps(examples)},
+        {"role": "user", "content": text},
+    ]
+    yield "predict", messages
+    if v["method"] == "review":
+        yield "review", messages + [
+            {"role": "assistant", "content": calls[-1]["output"]},
+            {"role": "user", "content": "Review the proposed label. Return the correct label only."},
+        ]
+
+
 def classify(job, instance, port, model, runtime, hardware, journal):
     v = job["variant"]
-    if v["method"] not in ("chat", "review") or model != v["model"]:
+    if v["method"] not in ("chat", "review", "panel") or model != v["model"]:
         return {"kind": "failed", "reason": "infrastructure"}
     calls = []
     for item in job["inputs"]:
-        messages = [
-            {"role": "system", "content": v["instruction"] + "\nExamples\n" + json.dumps(job["examples"])},
-            {"role": "user", "content": item["text"]},
-        ]
-        roles = ["predict", "review"] if v["method"] == "review" else ["predict"]
-        for role in roles:
-            if role == "review":
-                messages.extend([
-                    {"role": "assistant", "content": calls[-1]["output"]},
-                    {"role": "user", "content": "Review the proposed label. Return the correct label only."},
-                ])
+        for role, messages in turns(v, job["examples"], item["text"], calls):
             call = complete(port, model, v, messages, item["id"], role, journal / str(len(calls)))
             if call is None:
                 return {"kind": "failed", "reason": "infrastructure"}
+            if v["method"] == "panel":
+                call["messages_sha"] = hashlib.sha256(compact(messages).encode()).hexdigest()
             persist(journal / f"{len(calls)}.call", call)
             calls.append(call)
     return {
