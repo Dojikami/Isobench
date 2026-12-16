@@ -229,14 +229,14 @@ impl Decision {
     pub fn expires(&self) -> Option<i64> {
         self.path.expires
     }
-    fn require(self) -> Result<Self> {
+    pub(super) fn require(self) -> Result<Self> {
         if let Some(reason) = self.denied {
             bail!("{reason}")
         }
         Ok(self)
     }
 }
-fn decide(
+pub(super) fn decide(
     db: &Connection,
     h: &History,
     actor: &str,

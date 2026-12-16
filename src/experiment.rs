@@ -199,7 +199,10 @@ pub(super) fn receipt(
         )
         .optional()?;
     if let Some((fingerprint, body)) = found {
-        ensure!(sha.is_none_or(|s| s == fingerprint), "command_conflict");
+        if sha.is_some_and(|s| s != fingerprint) {
+            crate::governance::denial(h, "receipt.read", "command_conflict")?;
+            bail!("command_conflict")
+        }
         let (actor, target): (String, String) = db.query_row(
             "SELECT actor,target FROM receipt_access WHERE caller=? AND command=?",
             params![owner, cmd.as_str()],
@@ -209,7 +212,15 @@ pub(super) fn receipt(
             crate::governance::denial(h, "receipt.read", "receipt_actor_mismatch")?;
             bail!("receipt_actor_mismatch");
         }
-        crate::governance::authorize(db, h, "read", &target)?;
+        crate::governance::decide(
+            db,
+            h,
+            h.actor(),
+            "read",
+            &target,
+            json!({"receipt":cmd,"replay":sha.is_some()}),
+        )?
+        .require()?;
         return Ok(Some(wire::decode(&body)?));
     }
     Ok(None)

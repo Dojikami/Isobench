@@ -145,6 +145,7 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
             parent,
         } => {
             scope(&action, &target)?;
+            ensure!(action != "backup", "owner_only_backup");
             ensure!(
                 subject != "local" && subject != issuer && eligible(db, &subject, &action)?,
                 "role_or_cycle_denied"
@@ -163,9 +164,14 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
                     "parent_unavailable"
                 );
                 ensure!(p.expires.is_none_or(|t| expires <= t), "expiry_escalation");
-                for (ancestor, _) in p.grants {
-                    ensure!(grant(db, &ancestor)?.subject != subject, "delegation_cycle");
+                for (ancestor, _) in &p.grants {
+                    ensure!(grant(db, ancestor)?.subject != subject, "delegation_cycle");
                 }
+                h.access(
+                    &json!({"actor":issuer,"action":"delegate","time":s.at,"allowed":true,
+                    "subject":subject,"delegated_action":action,"target":target,"parent":k,
+                    "authority":p,"expires":expires,"delegable":delegable}),
+                )?;
             }
             db.execute(
                 "INSERT INTO grants VALUES(?,?,?,?,?,?,?,?,?,NULL)",

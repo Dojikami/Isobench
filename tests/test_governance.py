@@ -108,6 +108,27 @@ class Governance(unittest.TestCase):
         self.assertTrue(any(row["record"]["decision"]["allowed"] for row in log))
         self.assertTrue(any(not row["record"]["decision"]["allowed"] for row in log))
 
+    def test_standalone_receipt_and_access_integrity(self):
+        self.actor("direct")
+        self.grant("direct", "start")
+        read = self.grant("direct", "read")
+        args = ["run", *self.inputs, "--steps", "0", "--command-id", "5"*32]
+        result = self.cli(*args, actor="direct")
+        self.assertEqual(result, self.cli(*args, actor="direct"))
+        self.revoke(read)
+        self.cli(*args, actor="direct", error="grant_denied")
+        for action in ("show", "report"):
+            self.cli(action, result["run"], actor="direct", error="grant_denied")
+        self.cli("command", "get", "5"*32, actor="direct", error="grant_denied")
+        self.assertEqual(len(self.cli("list")["runs"]), 1)
+        entries = [json.loads(p.read_bytes()) for p in (self.home / "recovery").glob("*.json")]
+        entry = next(x for x in entries if x["decision"] == "run.create")
+        self.assertEqual((entry["caller"], entry["actor"]), (self.principal, "direct"))
+        access = self.guard / "access" / (entry["authority"] + ".json")
+        access.rename(self.root / "missing")
+        self.cli("list", error="outcome_unknown")
+        self.cli("integrity", "--finish-publication", error="outcome_unknown")
+
     def test_framed_authority_and_revocation(self):
         self.actor("caller")
         self.grant("caller", "start")

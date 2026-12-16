@@ -433,6 +433,21 @@ impl History {
             snapshot(db, &h.index)?.1.is_empty(),
             "database differs from verified history"
         );
+        // Each path used to issue or reassess work and both parts of an
+        // external review must retain the original protected decision.
+        let mut audit = db.prepare(
+            "SELECT decision,actor FROM assignment_authority
+            UNION SELECT decision,actor FROM call_reviews
+            UNION SELECT execution_decision,actor FROM call_reviews",
+        )?;
+        let mut referenced = audit.query([])?;
+        while let Some(row) = referenced.next()? {
+            ensure!(
+                h.read_access(&row.get::<_, String>(0)?)?["decision"]["actor"]
+                    == row.get::<_, String>(1)?,
+                "authority reference mismatch"
+            );
+        }
         // Check for extra objects (including a later intent or checkpoint) before
         // writing anything. A valid prefix alone cannot authorize a repair.
         if let Some((bytes, stage)) = tail {

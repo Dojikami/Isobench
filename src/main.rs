@@ -417,8 +417,8 @@ fn run(cli: Cli) -> Result<Value> {
         }
         Command::Cancel { run } => {
             let mut db = store(true)?;
-            db.permit("cancel", &db.run_scope(&run)?)?;
             db.permit("read", &db.run_scope(&run)?)?;
+            db.permit("cancel", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
             let mut r = db.load(&run)?;
             db.recover(&mut r)?;
