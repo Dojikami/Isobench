@@ -127,6 +127,17 @@ impl Installation {
         }
         Ok(())
     }
+    pub fn invoke_bound(
+        &self,
+        r: &Request,
+        exchange: &wire::authority::Exchange,
+    ) -> Result<Output> {
+        ensure!(
+            r.binding.method == self.pins.method && r.binding.request_sha == digest(&r.body)?,
+            "invocation mismatch"
+        );
+        supervision::launch_bound(&self.code(r.binding.role)?, r, exchange)
+    }
     pub fn invoke(&self, r: &Request) -> Result<Output> {
         ensure!(
             r.binding.method == self.pins.method && r.binding.request_sha == digest(&r.body)?,

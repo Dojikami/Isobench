@@ -331,16 +331,36 @@ fn gap(store: &mut Store, w: &Work, run: &str, reason: &str) -> Result<()> {
     store.history.commit(tx, "evaluation.evidence_gap")
 }
 
-fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<bool> {
-    let next:Option<(String,u16,u16,String)>=store.db.query_row(
+type Coordinate = (String, u16, u16, String);
+fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
+    Ok(store.db.query_row(
         "SELECT x.id,p.combination,p.repetition,x.origin FROM executions x JOIN planned_runs p ON p.id=x.planned
          JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity
          WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid LIMIT 1",
-        [e.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let Some((run, c, n, command)) = next else {
+        [e.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?)
+}
+
+// Refuse an already prohibited first step before issuing a resume receipt.
+// Every later step and actual invocation still passes its own current check.
+pub fn permit_next(store: &Store, e: &ExperimentId) -> Result<()> {
+    if let Some((run, _, _, _)) = next_run(store, e)? {
+        let work = work(&store.db, &run)?.context("unknown_run")?;
+        let action = match state(&store.db, &work.work)?.as_str() {
+            "pending" | "running" | "finalizing" => "execute",
+            _ => "evaluate",
+        };
+        store.permit(action, e.as_str())?;
+    }
+    Ok(())
+}
+fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<bool> {
+    let Some((run, c, n, command)) = next_run(store, e)? else {
         return Ok(false);
     };
     let w = work(&store.db, &run)?.context("unknown_run")?;
+    if state(&store.db, &w.work)? == "pending" {
+        store.permit("execute", e.as_str())?;
+    }
     if !store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)",
         [&run],
@@ -360,9 +380,16 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<b
     let mut r = store.load(&run)?;
     store.recover(&mut r)?;
     match state(&store.db, &w.work)?.as_str() {
-        "finalizing" => publish(store, &w, &r)?,
-        "failed" | "timed_out" => gap(store, &w, &run, "submission_unavailable")?,
+        "finalizing" => {
+            store.permit("execute", e.as_str())?;
+            publish(store, &w, &r)?
+        }
+        "failed" | "timed_out" => {
+            store.permit("evaluate", e.as_str())?;
+            gap(store, &w, &run, "submission_unavailable")?
+        }
         "completed" => {
+            store.permit("evaluate", e.as_str())?;
             let (sub, _) = r.submission().context("missing submission")?;
             let path = store
                 .root

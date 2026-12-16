@@ -129,5 +129,63 @@ CREATE TABLE history(
   entry BLOB NOT NULL,
   sha TEXT NOT NULL UNIQUE
 ) STRICT;
-PRAGMA user_version=801;
+-- Actor names are local, immutable identifiers. Only the bootstrapped
+-- actor has an OS login. A represented identity is never a login.
+CREATE TABLE actors(
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, principal TEXT UNIQUE
+) STRICT;
+CREATE TABLE actor_roles(
+ actor TEXT NOT NULL REFERENCES actors, role TEXT NOT NULL,
+ PRIMARY KEY(actor,role)
+) STRICT;
+CREATE TABLE grants(
+ id TEXT PRIMARY KEY, revision INTEGER NOT NULL, issuer TEXT NOT NULL REFERENCES actors,
+ subject TEXT NOT NULL REFERENCES actors, action TEXT NOT NULL, target TEXT NOT NULL,
+ expires INTEGER, delegable INTEGER NOT NULL CHECK(delegable IN (0,1)),
+ parent TEXT REFERENCES grants, represented TEXT REFERENCES actors,
+ UNIQUE(id,revision)
+) STRICT;
+CREATE INDEX grant_paths ON grants(subject,action,target);
+CREATE TABLE revocations(
+ grant_id TEXT PRIMARY KEY REFERENCES grants, revision INTEGER NOT NULL, issuer TEXT NOT NULL REFERENCES actors
+) STRICT;
+CREATE TABLE policies(
+ revision INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
+ target TEXT NOT NULL, rule TEXT NOT NULL, bound INTEGER
+) STRICT;
+CREATE INDEX policy_scope ON policies(actor,action,target,revision);
+CREATE TABLE receipt_access(
+ caller TEXT NOT NULL, command TEXT NOT NULL, actor TEXT NOT NULL REFERENCES actors,
+ target TEXT NOT NULL, PRIMARY KEY(caller,command),
+ FOREIGN KEY(caller,command) REFERENCES receipts
+) STRICT;
+CREATE TABLE authority_changes(
+ revision INTEGER PRIMARY KEY, caller TEXT NOT NULL, actor TEXT NOT NULL REFERENCES actors,
+ command TEXT NOT NULL, fingerprint TEXT NOT NULL, response BLOB NOT NULL,
+ UNIQUE(caller,command)
+) STRICT;
+-- A review binds an operation name to its original scope. No service can
+-- consume this row as a permission to forward or as a reservation.
+CREATE TABLE call_reviews(
+ operation TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+ actor TEXT NOT NULL REFERENCES actors, activity TEXT NOT NULL REFERENCES activities,
+ decision TEXT NOT NULL, execution_decision TEXT NOT NULL
+) STRICT;
+CREATE TABLE assignment_authority(
+ decision TEXT PRIMARY KEY, assignment TEXT NOT NULL REFERENCES assignments, actor TEXT NOT NULL REFERENCES actors,
+ action TEXT NOT NULL, target TEXT NOT NULL, revision INTEGER NOT NULL, permitted INTEGER NOT NULL,
+ expires INTEGER, UNIQUE(assignment,revision)
+) STRICT;
+CREATE TABLE assignment_grants(
+ decision TEXT NOT NULL REFERENCES assignment_authority, grant_id TEXT NOT NULL,
+ revision INTEGER NOT NULL, PRIMARY KEY(decision,grant_id),
+ FOREIGN KEY(grant_id,revision) REFERENCES grants(id,revision)
+) STRICT;
+CREATE INDEX affected_grant ON assignment_grants(grant_id,revision);
+CREATE TABLE assignment_policies(
+ decision TEXT NOT NULL REFERENCES assignment_authority,
+ revision INTEGER NOT NULL REFERENCES policies, PRIMARY KEY(decision,revision)
+) STRICT;
+CREATE INDEX affected_policy ON assignment_policies(revision);
+PRAGMA user_version=9;
 COMMIT;

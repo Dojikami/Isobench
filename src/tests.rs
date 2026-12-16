@@ -161,12 +161,17 @@ fn old_state_and_tampered_history_are_refused() {
 #[test]
 fn restore_gap_is_not_a_new_installation() {
     let (tmp, mut db, mut r) = setup();
-    let copy = tmp.path().join("initial.sqlite");
+    let copy = tmp
+        .path()
+        .parent()
+        .unwrap()
+        .join(format!("{}.sqlite", id()));
     assert_eq!(db.snapshot(&copy).unwrap(), db.history.status());
     assert!(db.snapshot(&copy).is_err());
     db.advance(&mut r, Event::Cancelled).unwrap();
     drop(db);
-    fs::copy(copy, tmp.path().join("controller.sqlite")).unwrap();
+    fs::copy(&copy, tmp.path().join("controller.sqlite")).unwrap();
+    fs::remove_file(copy).unwrap();
     assert!(Store::open(tmp.path(), true).is_err());
 }
 #[test]

@@ -15,10 +15,11 @@ pub enum CatalogCommand {
     Inspect { revision: String },
 }
 impl CatalogCommand {
-    pub fn run(self, home: &Path) -> Result<Value> {
+    pub fn run(self, home: &Path, actor: Option<&str>) -> Result<Value> {
         match self {
             Self::Register { file } => {
                 let data = evidence::bytes(&file)?;
+                crate::governance::validate_definition(&decode(&data)?)?;
                 let defs: Vec<Definition> =
                     if data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
                         decode(&data)?
@@ -33,7 +34,8 @@ impl CatalogCommand {
                     );
                     def.references()?;
                 }
-                let mut store = Store::open(home, true)?;
+                let mut store = Store::open(home, true)?.acting(actor)?;
+                store.permit("catalog_write", "*")?;
                 let tx = store
                     .db
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -86,17 +88,21 @@ impl CatalogCommand {
                     }
                     registered.insert(key, sha);
                 }
+                crate::governance::authorize(&tx, &store.history, "catalog_write", "*")?;
                 store.history.commit(tx, "catalog.register")?;
                 Ok(json!({"registered":registered}))
             }
             Self::Inspect { revision } => {
-                let graph = Store::catalog(home)?.resolve(std::slice::from_ref(&revision))?;
+                let graph = Store::catalog(home)?
+                    .acting(actor)?
+                    .resolve(std::slice::from_ref(&revision))?;
                 Ok(
                     json!({"revision":revision,"sha":digest(&graph[&revision])?,"definitions":graph}),
                 )
             }
             Self::List => {
-                let store = Store::catalog(home)?;
+                let store = Store::catalog(home)?.acting(actor)?;
+                store.permit("catalog_read", "*")?;
                 let mut stmt = store
                     .db
                     .prepare("SELECT id,sha,data FROM definitions ORDER BY id")?;
@@ -153,6 +159,7 @@ fn load(db: &Connection, roots: &[String]) -> Result<Graph> {
 }
 impl Store {
     pub fn resolve(&self, roots: &[String]) -> Result<Graph> {
+        self.permit("catalog_read", "*")?;
         load(&self.db, roots)
     }
 }

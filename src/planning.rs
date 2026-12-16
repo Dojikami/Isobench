@@ -209,6 +209,7 @@ fn validate(install: &Installation, p: &Plan) -> Result<()> {
 pub fn prepare(
     inputs: Inputs,
     home: Option<&Path>,
+    actor: Option<&str>,
     install: &Installation,
     select: Option<(Option<usize>, Option<usize>)>,
 ) -> Result<Prepared> {
@@ -223,7 +224,12 @@ pub fn prepare(
         serde_json::to_vec(&key)?.len() <= 128 * 1024,
         "key too large"
     );
-    prepare_input(input, key, home, None, install, select)
+    let catalog = if input["schema"] == "resolve/1" {
+        Some(Store::catalog(home.context("supply --home for registry")?)?.acting(actor)?)
+    } else {
+        None
+    };
+    prepare_input(input, key, home, catalog.as_ref(), install, select)
 }
 
 pub fn prepare_input(
@@ -238,6 +244,7 @@ pub fn prepare_input(
         serde_json::to_vec(&key)?.len() <= 128 * 1024,
         "key too large"
     );
+    crate::governance::validate_definition(&input)?;
     let controller = crate::build()?;
     let pins = install.pins.clone();
     let desc = Description::for_installation(&pins, &controller)?;

@@ -64,10 +64,13 @@ struct Entry {
     previous: String,
     caller: String,
     actor: String,
+    authority: Option<String>,
     decision: String,
     changes: Vec<Change>,
 }
 pub struct History {
+    actor: String,
+    authority: std::cell::RefCell<Option<String>>,
     binding: Binding,
     guard: PathBuf,
     archive: PathBuf,
@@ -177,6 +180,65 @@ fn checkpoint(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 impl History {
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+    pub fn represent(&mut self, actor: &str) -> Result<()> {
+        ensure!(wire::id(actor), "invalid_actor");
+        self.actor = actor.to_owned();
+        self.authority.replace(None);
+        Ok(())
+    }
+    pub fn next_revision(&self) -> i64 {
+        self.seq + 1
+    }
+    pub fn access(&self, decision: &Value) -> Result<String> {
+        let bytes = canonical(&json!({"schema":"access/1","nonce":id(),
+            "source":self.owner(),"destination":self.binding.installation,
+            "generation":self.binding.generation,"head":self.head,"decision":decision}))?;
+        let sha = hash(&bytes);
+        let path = self.guard.join("access").join(format!("{sha}.json"));
+        checkpoint(&path, &bytes).context("access_audit_unavailable")?;
+        verify_protected(&path, &bytes)?;
+        if decision["actor"] == self.actor && decision["context"]["phase"] != "reassessment" {
+            self.authority.replace(Some(sha.clone()));
+        }
+        Ok(sha)
+    }
+    pub fn read_access(&self, sha: &str) -> Result<Value> {
+        ensure!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "bad audit id"
+        );
+        let path = self.guard.join("access").join(format!("{sha}.json"));
+        let bytes = evidence::bytes(&path)?;
+        ensure!(
+            hash(&bytes) == sha && path.metadata()?.permissions().readonly(),
+            "access audit mismatch"
+        );
+        let log: Value = wire::decode(&bytes)?;
+        ensure!(
+            log["source"] == self.owner()
+                && log["destination"] == self.binding.installation
+                && log["generation"] == self.binding.generation,
+            "access binding mismatch"
+        );
+        Ok(log)
+    }
+    pub fn access_ids(&self) -> Result<Vec<String>> {
+        fs::read_dir(self.guard.join("access"))?
+            .map(|item| {
+                let name = item?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid audit file"))?;
+                Ok(name
+                    .strip_suffix(".json")
+                    .context("invalid audit file")?
+                    .to_owned())
+            })
+            .collect()
+    }
     fn verify_lock(&self, mut file: &fs::File, fresh: bool) -> Result<()> {
         use std::io::{Read, Seek, Write};
         let expected = canonical(&serde_json::to_value(&self.binding)?)?;
@@ -221,7 +283,7 @@ impl History {
             fs::create_dir_all(&guard)?;
             fs::create_dir(&archive)?;
             let b = Binding {
-                schema: "owner/2".into(),
+                schema: "owner/3".into(),
                 installation: id(),
                 generation: "1".into(),
                 owner: caller.id().into(),
@@ -239,6 +301,7 @@ impl History {
                 "checkpoint directory must be empty"
             );
             checkpoint(&binding_file, &canonical(&serde_json::to_value(b)?)?)?;
+            fs::create_dir(guard.join("access"))?;
         }
         ensure!(
             fs::symlink_metadata(&guard)?.is_dir() && fs::symlink_metadata(&archive)?.is_dir(),
@@ -250,7 +313,8 @@ impl History {
         );
         let binding: Binding = wire::decode(&evidence::bytes(&binding_file)?)?;
         ensure!(
-            binding.schema == "owner/2"
+            binding.schema == "owner/3"
+                && fs::symlink_metadata(guard.join("access"))?.is_dir()
                 && binding.owner == caller.id()
                 && binding.location == location
                 && binding.checkpoint_store
@@ -266,6 +330,8 @@ impl History {
         );
         let head = hash(&canonical(&serde_json::to_value(&binding)?)?);
         let mut h = Self {
+            actor: "local".into(),
+            authority: Default::default(),
             binding,
             guard,
             archive,
@@ -310,15 +376,21 @@ impl History {
             ensure!(seq == h.seq + 1 && hash(&bytes) == sha, "history gap");
             let entry: Entry = serde_json::from_slice(&bytes)?;
             ensure!(
-                entry.schema == "recovery/1"
+                entry.schema == "recovery/2"
                     && entry.sequence == seq.to_string()
                     && entry.previous == h.head
                     && entry.installation == h.binding.installation
                     && entry.generation == h.binding.generation
                     && entry.caller == h.owner()
-                    && entry.actor == h.owner(),
+                    && wire::id(&entry.actor),
                 "audit mismatch"
             );
+            if let Some(ref sha) = entry.authority {
+                ensure!(
+                    h.read_access(sha)?["decision"]["actor"] == entry.actor,
+                    "authority mismatch"
+                );
+            }
             for c in entry.changes {
                 ensure!(
                     h.index.get(&c.key) == c.before.as_ref()
@@ -365,6 +437,7 @@ impl History {
         // writing anything. A valid prefix alone cannot authorize a repair.
         if let Some((bytes, stage)) = tail {
             h.inventory(Some(stage))?;
+            crate::governance::authorize(db, &h, "administer", "*")?;
             h.publish(&bytes, stage)?;
         }
         h.inventory(None)?;
@@ -372,7 +445,7 @@ impl History {
     }
     fn inventory(&self, pending: Option<Publication>) -> Result<()> {
         let n = self.seq as usize;
-        // Owner, one intent and one checkpoint per sequence. Only the
+        // Owner and access directory, one intent and one checkpoint per sequence. Only the
         // unfinished tail can have a marker and lack either publication.
         let (guard, archive) = match pending {
             None => (2 * n + 1, n),
@@ -381,7 +454,7 @@ impl History {
             Some(Publication::Checkpointed) => (2 * n + 1, n + 1),
         };
         ensure!(
-            count(&self.guard)? == guard && count(&self.archive)? == archive,
+            count(&self.guard)? == guard + 1 && count(&self.archive)? == archive,
             "uncovered history"
         );
         Ok(())
@@ -425,13 +498,14 @@ impl History {
         let (next, changes) = snapshot(&tx, &self.index)?;
         let seq = self.seq + 1;
         let entry = Entry {
-            schema: "recovery/1".into(),
+            schema: "recovery/2".into(),
             installation: self.binding.installation.clone(),
             generation: self.binding.generation.clone(),
             sequence: seq.to_string(),
             previous: self.head.clone(),
             caller: self.owner().into(),
-            actor: self.owner().into(),
+            actor: self.actor.clone(),
+            authority: self.authority.borrow().clone(),
             decision: decision.into(),
             changes,
         };

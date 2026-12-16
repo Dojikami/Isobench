@@ -1,0 +1,397 @@
+//! Local actor management and policy resolution. Grants are immutable
+//! revisions. A decision authorizes one controller action, never a service call.
+mod assignment;
+mod management;
+use crate::{
+    integrity::History,
+    storage::{Store, id},
+};
+use anyhow::{Context, Result, bail, ensure};
+pub use assignment::issue;
+pub use management::Cli;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::Path};
+
+const ACTIONS: &[&str] = &[
+    "administer",
+    "catalog_read",
+    "catalog_write",
+    "start",
+    "resume",
+    "execute",
+    "evaluate",
+    "read",
+    "retry",
+    "cancel",
+    "conclude",
+    "account",
+    "export",
+    "backup",
+    "integrity",
+    "inference",
+    "tool",
+];
+
+pub fn bootstrap(db: &Connection, principal: &str) -> Result<()> {
+    db.execute("INSERT INTO actors VALUES('local','human',?)", [principal])?;
+    for role in ["administrator", "researcher", "evaluator"] {
+        db.execute("INSERT INTO actor_roles VALUES('local',?)", [role])?;
+    }
+    for action in ACTIONS {
+        db.execute(
+            "INSERT INTO grants VALUES(?,1,'local','local',?,'*',NULL,0,NULL,NULL)",
+            params![id(), action],
+        )?;
+    }
+    Ok(())
+}
+
+fn now() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
+fn eligible(db: &Connection, actor: &str, action: &str) -> Result<bool> {
+    let roles: &[&str] = match action {
+        "administer" | "backup" | "account" | "integrity" => &["administrator"],
+        "evaluate" => &["evaluator"],
+        "resume" | "read" | "catalog_read" | "export" => {
+            &["researcher", "evaluator", "administrator"]
+        }
+        "start" | "retry" | "conclude" | "execute" | "cancel" | "catalog_write" | "inference"
+        | "tool" => &["researcher"],
+        _ => return Ok(false),
+    };
+    for role in roles {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM actor_roles WHERE actor=? AND role=?)",
+            params![actor, role],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Serialize)]
+struct Grant {
+    id: String,
+    revision: i64,
+    issuer: String,
+    subject: String,
+    action: String,
+    target: String,
+    expires: Option<i64>,
+    delegable: bool,
+    parent: Option<String>,
+    represented: Option<String>,
+    revoked: bool,
+}
+fn grant(db: &Connection, key: &str) -> Result<Grant> {
+    db.query_row("SELECT g.*,v.grant_id IS NOT NULL FROM grants g LEFT JOIN revocations v ON g.id=v.grant_id WHERE g.id=?",[key],|r|
+        Ok(Grant{id:r.get(0)?,revision:r.get(1)?,issuer:r.get(2)?,subject:r.get(3)?,action:r.get(4)?,
+            target:r.get(5)?,expires:r.get(6)?,delegable:r.get(7)?,parent:r.get(8)?,represented:r.get(9)?,revoked:r.get(10)?})
+    ).optional()?.context("unknown_grant")
+}
+fn covers(scope: &str, target: &str) -> bool {
+    scope == "*" || scope == target
+}
+
+struct Scope<'a> {
+    actor: &'a str,
+    action: &'a str,
+    target: &'a str,
+    at: i64,
+}
+#[derive(Default, Clone, Serialize)]
+struct PathEvidence {
+    grants: Vec<(String, i64)>,
+    policies: BTreeSet<i64>,
+    expires: Option<i64>,
+}
+
+fn restrictions(
+    db: &Connection,
+    actor: &str,
+    s: &Scope<'_>,
+    p: &mut PathEvidence,
+) -> Result<Option<&'static str>> {
+    let mut stmt=db.prepare("SELECT revision,rule FROM policies WHERE revision IN
+        (SELECT MAX(revision) FROM policies WHERE actor IN ('*',?) AND action=? AND target IN ('*',?) GROUP BY actor,action,target) ORDER BY revision")?;
+    let mut rows = stmt.query(params![actor, s.action, s.target])?;
+    let mut reason = None;
+    while let Some(row) = rows.next()? {
+        p.policies.insert(row.get(0)?);
+        match row.get::<_, String>(1)?.as_str() {
+            "allow" => {}
+            "deny" => reason = Some("policy_denied"),
+            "live_revocation" => reason = Some("live_revocation_unavailable"),
+            "retention_limit" => reason = Some("retention_enforcement_unavailable"),
+            "managed_key" => reason = Some("managed_key_unavailable"),
+            _ => bail!("unknown policy"),
+        }
+    }
+    Ok(reason)
+}
+
+fn path(db: &Connection, s: &Scope<'_>, leaf: &str, p: &mut PathEvidence) -> Result<bool> {
+    let mut key = leaf.to_string();
+    let mut subject = s.actor.to_owned();
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(subject.clone()) || seen.len() > 16 {
+            return Ok(false);
+        }
+        let g = grant(db, &key)?;
+        if g.subject != subject
+            || g.action != s.action
+            || !covers(&g.target, s.target)
+            || g.represented.is_some()
+            || g.revoked
+            || g.expires.is_some_and(|t| t <= s.at)
+            || (key != leaf && !g.delegable)
+            || !eligible(db, &subject, s.action)?
+            || restrictions(db, &subject, s, p)?.is_some()
+        {
+            return Ok(false);
+        }
+        p.expires = p.expires.into_iter().chain(g.expires).min();
+        p.grants.push((key, g.revision));
+        match g.parent {
+            None => return Ok(g.issuer == "local"),
+            Some(parent) => {
+                key = parent;
+                subject = g.issuer;
+            }
+        }
+    }
+}
+
+fn resolve(
+    db: &Connection,
+    h: &History,
+    s: &Scope<'_>,
+    p: &mut PathEvidence,
+) -> Result<Option<&'static str>> {
+    let local: String = db.query_row(
+        "SELECT id FROM actors WHERE principal=?",
+        [h.owner()],
+        |r| r.get(0),
+    )?;
+    ensure!(local == "local", "unrecognized principal");
+    if let Some(why) = restrictions(db, &local, s, p)? {
+        return Ok(Some(why));
+    }
+    if s.actor != local {
+        let rep:Option<(String,i64,i64)>=db.query_row(
+            "SELECT id,revision,expires FROM grants WHERE subject=? AND issuer='local' AND represented=?
+             AND action IN ('*',?) AND target IN ('*',?) AND expires>? AND NOT EXISTS(SELECT 1 FROM revocations WHERE grant_id=grants.id)
+             ORDER BY expires DESC,id LIMIT 1",
+             params![local,s.actor,s.action,s.target,s.at],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((key, rev, until)) = rep else {
+            return Ok(Some("representation_denied"));
+        };
+        p.grants.push((key, rev));
+        p.expires = Some(until);
+        if let Some(why) = restrictions(db, s.actor, s, p)? {
+            return Ok(Some(why));
+        }
+    }
+    if !eligible(db, s.actor, s.action)? {
+        return Ok(Some("role_denied"));
+    }
+    let mut stmt=db.prepare("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?) ORDER BY revision DESC,id")?;
+    let mut rows = stmt.query(params![s.actor, s.action, s.target])?;
+    while let Some(row) = rows.next()? {
+        let mut candidate = p.clone();
+        if path(db, s, &row.get::<_, String>(0)?, &mut candidate)? {
+            *p = candidate;
+            return Ok(None);
+        }
+    }
+    Ok(Some("grant_denied"))
+}
+
+pub struct Decision {
+    pub digest: String,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    path: PathEvidence,
+    denied: Option<&'static str>,
+}
+impl Decision {
+    pub fn expires(&self) -> Option<i64> {
+        self.path.expires
+    }
+    fn require(self) -> Result<Self> {
+        if let Some(reason) = self.denied {
+            bail!("{reason}")
+        }
+        Ok(self)
+    }
+}
+fn decide(
+    db: &Connection,
+    h: &History,
+    actor: &str,
+    action: &str,
+    target: &str,
+    context: Value,
+) -> Result<Decision> {
+    let s = Scope {
+        actor,
+        action,
+        target,
+        at: now()?,
+    };
+    let mut p = PathEvidence::default();
+    let denied = resolve(db, h, &s, &mut p)?;
+    let digest = h.access(
+        &json!({"actor":actor,"action":action,"target":target,"time":s.at,
+        "allowed":denied.is_none(),"reason":denied,"authority":p,"context":context}),
+    )?;
+    Ok(Decision {
+        digest,
+        actor: actor.into(),
+        action: action.into(),
+        target: target.into(),
+        path: p,
+        denied,
+    })
+}
+pub fn authorize(db: &Connection, h: &History, action: &str, target: &str) -> Result<Decision> {
+    decide(db, h, h.actor(), action, target, Value::Null)?.require()
+}
+pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
+    h.access(
+        &json!({"actor":h.actor(),"action":action,"allowed":false,"time":now()?,"reason":reason}),
+    )?;
+    Ok(())
+}
+impl Store {
+    pub fn acting(mut self, actor: Option<&str>) -> Result<Self> {
+        if let Some(name) = actor {
+            self.history.represent(name)?;
+        }
+        Ok(self)
+    }
+    pub fn permit(&self, action: &str, target: &str) -> Result<Decision> {
+        authorize(&self.db, &self.history, action, target)
+    }
+    pub fn run_scope(&self, run: &str) -> Result<String> {
+        ensure!(crate::record::valid_id(run), "invalid run id");
+        Ok(self
+            .db
+            .query_row("SELECT experiment FROM executions WHERE id=?", [run], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or_else(|| run.into()))
+    }
+    pub fn permit_copy(&self, action: &str, target: &str, dest: &Path) -> Result<()> {
+        let parent = std::path::absolute(dest)?
+            .parent()
+            .context("missing copy parent")?
+            .canonicalize()?;
+        if Some(parent.as_path()) != self.root.parent() || dest.file_name().is_none() {
+            denial(&self.history, action, "copy_destination_denied")?;
+            bail!("copy_destination_denied")
+        }
+        decide(&self.db,&self.history,self.history.actor(),action,target,
+            json!({"destination_sha":wire::hash(std::path::absolute(dest)?.to_str().context("invalid destination")?.as_bytes()),
+                "retention":"operator_managed","key":"private_local_volume"}))?.require()?;
+        Ok(())
+    }
+}
+
+// Logical definitions may carry a credential reference, never a provider
+// binding. Opaque user text still requires review by the data owner.
+pub fn validate_definition(value: &Value) -> Result<()> {
+    match value {
+        Value::Object(fields) => {
+            for (key, v) in fields {
+                let k = key.to_ascii_lowercase().replace(['-', '_'], "");
+                ensure!(
+                    !matches!(
+                        k.as_str(),
+                        "credential"
+                            | "credentials"
+                            | "apikey"
+                            | "accesstoken"
+                            | "authtoken"
+                            | "authorization"
+                            | "password"
+                            | "bearertoken"
+                            | "clientsecret"
+                            | "privatekey"
+                            | "secret"
+                            | "token"
+                    ),
+                    "credential_field_forbidden"
+                );
+                if k == "credentialref" {
+                    ensure!(
+                        v.as_str().is_some_and(wire::id),
+                        "invalid_credential_reference"
+                    );
+                }
+                validate_definition(v)?;
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                validate_definition(v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expiry_is_exclusive_across_the_whole_chain() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path(), true).unwrap();
+        let db = &store.db;
+        db.execute_batch(
+            "INSERT INTO actors VALUES('a','human',NULL),('b','human',NULL);
+            INSERT INTO actor_roles VALUES('a','researcher'),('b','researcher');
+            INSERT INTO grants VALUES('r',2,'local','local','read','*',130,0,NULL,'b'),
+            ('p',3,'local','a','read','*',100,1,NULL,NULL),
+            ('c',4,'a','b','read','*',100,0,'p',NULL);",
+        )
+        .unwrap();
+        let check = |at| {
+            resolve(
+                db,
+                &store.history,
+                &Scope {
+                    actor: "b",
+                    action: "read",
+                    target: "*",
+                    at,
+                },
+                &mut PathEvidence::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(check(99), None);
+        assert_eq!(check(100), Some("grant_denied"));
+        assert_eq!(check(130), Some("representation_denied"));
+        db.execute("UPDATE grants SET expires=110 WHERE id='c'", [])
+            .unwrap();
+        assert_eq!(check(100), Some("grant_denied"));
+        db.execute("UPDATE grants SET issuer='b',parent='c' WHERE id='p'", [])
+            .unwrap();
+        assert_eq!(check(99), Some("grant_denied"));
+    }
+}

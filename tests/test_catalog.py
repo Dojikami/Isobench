@@ -48,7 +48,7 @@ class Catalog(unittest.TestCase):
 
     def snapshot(self):
         return {p.relative_to(self.home): (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
-                for p in self.home.rglob("*") if p.is_file()}
+                for p in self.home.rglob("*") if p.is_file() and p.parent != self.home / "checkpoints/access"}
 
     def test_catalog_queries_are_read_only(self):
         self.home = self.root / "with # and %23"
@@ -57,6 +57,7 @@ class Catalog(unittest.TestCase):
         self.cli("catalog", "list")
         self.cli("catalog", "inspect", "example@1")
         self.assertEqual(self.snapshot(), before)
+        self.assertTrue(any((self.home / "checkpoints/access").glob("*.json")))
         (self.home / "controller.sqlite-wal").write_bytes(b"pending")
         self.cli("catalog", "inspect", "example@1", error="writer recovery")
 

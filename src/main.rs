@@ -1,6 +1,7 @@
 mod catalog;
 mod evidence;
 mod experiment;
+mod governance;
 mod identity;
 mod installation;
 mod integrity;
@@ -35,6 +36,9 @@ struct Cli {
     /// Private controller directory. Use a fresh directory for this release.
     #[arg(long, global = true, env = "ISOBENCH_HOME")]
     home: Option<PathBuf>,
+    /// Request representation. This field cannot select the authenticated caller.
+    #[arg(long, global = true)]
+    on_behalf_of: Option<String>,
     /// Operator-controlled method bindings, never sourced from a plan or record.
     #[arg(long, global = true)]
     profile: Option<PathBuf>,
@@ -50,6 +54,11 @@ struct Inputs {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage local actors, grants and policies or inspect authority.
+    Governance {
+        #[command(subcommand)]
+        action: governance::Cli,
+    },
     /// Manage a frozen investigation and its activities.
     Experiment {
         #[arg(long, global = true)]
@@ -138,7 +147,10 @@ enum Command {
         expect: String,
     },
     #[command(hide = true, name = "__role")]
-    Role,
+    Role {
+        #[arg(hide = true)]
+        _envelope: Option<String>,
+    },
 }
 
 fn build() -> Result<String> {
@@ -199,7 +211,8 @@ fn drive(
                 request_sha: digest(&req)?,
             },
         )?;
-        let event = match installation.invoke(&req) {
+        let exchange = db.exchange(&req, &installation.pins.roles[&role])?;
+        let event = match installation.invoke_bound(&req, &exchange) {
             Ok(output) => finish(&r, &operation, output).unwrap_or(Event::Failure {
                 reason: Failure::InvalidReply,
             }),
@@ -233,16 +246,41 @@ fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
 }
 fn run(cli: Cli) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
-    let store = |write| Store::open(cli.home.as_deref().context("supply --home")?, write);
+    let actor = cli.on_behalf_of.as_deref();
+    let store =
+        |write| Store::open(cli.home.as_deref().context("supply --home")?, write)?.acting(actor);
+    if actor.is_some()
+        && matches!(
+            cli.action,
+            Command::Check { .. }
+                | Command::Bind { .. }
+                | Command::Probe { .. }
+                | Command::Describe
+                | Command::Integrity {
+                    finish_publication: true,
+                    ..
+                }
+        )
+    {
+        bail!("local_operator_only")
+    }
     match cli.action {
+        Command::Governance { action } => {
+            action.run(cli.home.as_deref().context("supply --home")?, actor)
+        }
         Command::Experiment { action, command_id } => action.execute(
             cli.home.as_deref().context("supply --home")?,
             cli.profile.as_deref(),
             command_id,
+            actor,
         ),
         Command::Receipt {
             action: experiment::Receipt::Get { command_id },
-        } => experiment::get(cli.home.as_deref().context("supply --home")?, &command_id),
+        } => experiment::get(
+            cli.home.as_deref().context("supply --home")?,
+            &command_id,
+            actor,
+        ),
         Command::Receipt {
             action: experiment::Receipt::Submit,
         } => unreachable!(),
@@ -257,6 +295,7 @@ fn run(cli: Cli) -> Result<Value> {
             if let Some(dest) = snapshot {
                 db.snapshot(&dest)
             } else {
+                db.permit("integrity", "*")?;
                 Ok(db.history.status())
             }
         }
@@ -267,7 +306,9 @@ fn run(cli: Cli) -> Result<Value> {
             &install()?,
             check.as_deref(),
         )?)?),
-        Command::Catalog { action } => action.run(cli.home.as_deref().context("supply --home")?),
+        Command::Catalog { action } => {
+            action.run(cli.home.as_deref().context("supply --home")?, actor)
+        }
         Command::Bind {
             method,
             module,
@@ -285,7 +326,7 @@ fn run(cli: Cli) -> Result<Value> {
             )
         }
         Command::Plan(inputs) => {
-            Ok(planning::prepare(inputs, cli.home.as_deref(), &install()?, None)?.preview)
+            Ok(planning::prepare(inputs, cli.home.as_deref(), actor, &install()?, None)?.preview)
         }
         Command::Run {
             inputs,
@@ -305,12 +346,11 @@ fn run(cli: Cli) -> Result<Value> {
             let input: Value = wire::decode(&evidence::bytes(&inputs.file)?)?;
             let sha = hash(&wire::commands::canonical(
                 &json!({"schema":"run.start/1","command_id":command,
-                "input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps}),
+                "actor":actor,"input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps}),
             )?);
             let replay = |db: &Store| -> Result<Option<Value>> {
                 let cmd = command.parse().map_err(anyhow::Error::msg)?;
-                if let Some(v) = experiment::receipt(&db.db, db.history.owner(), &cmd, Some(&sha))?
-                {
+                if let Some(v) = experiment::receipt(&db.db, &db.history, &cmd, Some(&sha))? {
                     let run = v["references"]["run"]
                         .as_str()
                         .context("command_conflict")?;
@@ -320,17 +360,23 @@ fn run(cli: Cli) -> Result<Value> {
                 Ok(None)
             };
             let home = cli.home.as_deref().context("supply --home")?;
-            if home.join("controller.sqlite").try_exists()?
-                && let Some(v) = replay(&store(false)?)?
-            {
-                return Ok(v);
-            }
+            let existing = if home.join("controller.sqlite").try_exists()? {
+                let db = store(false)?;
+                if let Some(v) = replay(&db)? {
+                    return Ok(v);
+                }
+                db.permit("start", "*")?;
+                Some(db)
+            } else {
+                ensure!(actor.is_none(), "representation_denied");
+                None
+            };
             let install = install()?;
             let prepared = planning::prepare_input(
                 input,
                 key,
                 Some(home),
-                None,
+                existing.as_ref(),
                 &install,
                 Some((combination, repetition)),
             )?;
@@ -338,11 +384,16 @@ fn run(cli: Cli) -> Result<Value> {
                 expect.is_none_or(|s| prepared.fingerprint == s),
                 "plan_changed: changed fingerprint"
             );
+            drop(existing);
             let definition = prepared.definition;
             let fingerprint = digest(&definition)?;
             let mut db = store(true)?;
             if let Some(v) = replay(&db)? {
                 return Ok(v);
+            }
+            db.permit("start", "*")?;
+            if definition.selection.is_some() {
+                db.permit("catalog_read", "*")?;
             }
             let r = Record {
                 schema: "record/3".into(),
@@ -352,17 +403,22 @@ fn run(cli: Cli) -> Result<Value> {
                 fingerprint,
                 log: vec![],
             };
+            db.permit("read", &r.run)?;
             db.create_with_receipt(&r, Some(&sha))?;
             drive(&mut db, r, &install, steps)
         }
         Command::Resume { run, steps } => {
             let mut db = store(true)?;
+            db.permit("resume", &db.run_scope(&run)?)?;
+            db.permit("read", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
             let r = db.load(&run)?;
             drive(&mut db, r, &install()?, steps)
         }
         Command::Cancel { run } => {
             let mut db = store(true)?;
+            db.permit("cancel", &db.run_scope(&run)?)?;
+            db.permit("read", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
             let mut r = db.load(&run)?;
             db.recover(&mut r)?;
@@ -370,13 +426,28 @@ fn run(cli: Cli) -> Result<Value> {
             db.advance(&mut r, Event::Cancelled)?;
             r.summary(r.verify()?)
         }
-        Command::List => Ok(json!({"runs":store(false)?.list()?})),
+        Command::List => {
+            let db = store(false)?;
+            db.permit("read", "*")?;
+            let rows = db.list()?;
+            for row in &rows {
+                db.permit(
+                    "read",
+                    &db.run_scope(row["run"].as_str().context("bad run")?)?,
+                )?;
+            }
+            Ok(json!({"runs":rows}))
+        }
         Command::Show { run } => {
-            let r = store(false)?.load(&run)?;
+            let db = store(false)?;
+            db.permit("read", &db.run_scope(&run)?)?;
+            let r = db.load(&run)?;
             r.summary(r.verify()?)
         }
         Command::Report { run } => {
-            let r = store(false)?.load(&run)?;
+            let db = store(false)?;
+            db.permit("read", &db.run_scope(&run)?)?;
+            let r = db.load(&run)?;
             let i = install()?;
             ensure!(i.pins == r.definition.pins, "report reader changed");
             let mut result = r.summary(r.verify()?)?;
@@ -393,6 +464,9 @@ fn run(cli: Cli) -> Result<Value> {
         } => {
             ensure!(include_protected, "export requires --include-protected");
             let db = store(false)?;
+            let target = db.run_scope(&run)?;
+            db.permit("read", &target)?;
+            db.permit_copy("export", &target, &dir)?;
             experiment::execution::exportable(&db, &run)?;
             let r = db.load(&run)?;
             ensure!(!r.verify()?.running(), "operation unresolved");
@@ -408,7 +482,7 @@ fn run(cli: Cli) -> Result<Value> {
             check(&dir, &sha, None)
         }
         Command::Check { dir, expect } => check(&dir, &expect, cli.profile.as_deref()),
-        Command::Role => unreachable!(),
+        Command::Role { .. } => unreachable!(),
     }
 }
 fn main() -> Result<()> {
@@ -419,12 +493,16 @@ fn main() -> Result<()> {
             action: experiment::Receipt::Submit
         }
     ) {
+        ensure!(
+            cli.on_behalf_of.is_none(),
+            "use the framed representation field"
+        );
         return experiment::submit(
             cli.home.as_deref().context("supply --home")?,
             cli.profile.as_deref(),
         );
     }
-    if matches!(cli.action, Command::Role) {
+    if matches!(cli.action, Command::Role { .. }) {
         return supervision::child();
     }
     println!("{}", serde_json::to_string(&run(cli)?)?);

@@ -189,7 +189,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(receipt, self.cli("command", "get", cmd["command_id"]))
         self.assertEqual(self.submit(dict(cmd, on_behalf_of="x"))["code"], "command_conflict")
         self.assertEqual(self.submit(dict(cmd, command_id="d" * 32, on_behalf_of="x"))["code"],
-                         "delegation_unavailable")
+                         "representation_denied")
         self.assertEqual(self.submit(dict(cmd, request=dict(start, work_funding="three")))["code"],
                          "command_conflict")
         self.assertEqual(len(self.experiment("list")["experiments"]), 1)

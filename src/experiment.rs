@@ -89,14 +89,27 @@ impl Cli {
         home: &Path,
         profile: Option<&Path>,
         command_id: Option<CommandId>,
+        actor: Option<&str>,
     ) -> Result<Value> {
+        let query_store = |target: &str| -> Result<Store> {
+            let store = Store::open(home, false)?.acting(actor)?;
+            store.permit("read", target)?;
+            Ok(store)
+        };
         let request = match self {
-            Self::List => return query::list(&Store::open(home, false)?.db),
+            Self::List => {
+                let store = query_store("*")?;
+                let v = query::list(&store.db)?;
+                for row in v["experiments"].as_array().context("invalid list")? {
+                    store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
+                }
+                return Ok(v);
+            }
             Self::Show { experiment } => {
-                return query::inspect(&Store::open(home, false)?, &experiment, false);
+                return query::inspect(&query_store(experiment.as_str())?, &experiment, false);
             }
             Self::Obligations { experiment } => {
-                return query::inspect(&Store::open(home, false)?, &experiment, true);
+                return query::inspect(&query_store(experiment.as_str())?, &experiment, true);
             }
             Self::Start {
                 inputs,
@@ -154,7 +167,7 @@ impl Cli {
         let generated = command_id.is_none();
         let cmd = Command {
             command_id: command_id.unwrap_or_else(fresh),
-            on_behalf_of: None,
+            on_behalf_of: actor.map(str::to_owned),
             request,
         };
         let (cmd, sha) = commands::decode(&serde_json::to_vec(&cmd)?)?;
@@ -165,10 +178,19 @@ impl Cli {
 
 pub(super) fn receipt(
     db: &Connection,
-    owner: &str,
+    h: &crate::integrity::History,
     cmd: &CommandId,
     sha: Option<&str>,
 ) -> Result<Option<Value>> {
+    let owner = h.owner();
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authority_changes WHERE caller=? AND command=?)",
+            params![owner, cmd.as_str()],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "command_conflict"
+    );
     let found: Option<(String, Vec<u8>)> = db
         .query_row(
             "SELECT fingerprint,response FROM receipts WHERE caller=? AND command=?",
@@ -178,13 +200,27 @@ pub(super) fn receipt(
         .optional()?;
     if let Some((fingerprint, body)) = found {
         ensure!(sha.is_none_or(|s| s == fingerprint), "command_conflict");
+        let (actor, target): (String, String) = db.query_row(
+            "SELECT actor,target FROM receipt_access WHERE caller=? AND command=?",
+            params![owner, cmd.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if actor != h.actor() {
+            crate::governance::denial(h, "receipt.read", "receipt_actor_mismatch")?;
+            bail!("receipt_actor_mismatch");
+        }
+        crate::governance::authorize(db, h, "read", &target)?;
         return Ok(Some(wire::decode(&body)?));
     }
     Ok(None)
 }
-pub fn get(home: &Path, cmd: &CommandId) -> Result<Value> {
-    let store = Store::open(home, false)?;
-    receipt(&store.db, store.history.owner(), cmd, None)?.context("receipt_missing")
+pub fn get(home: &Path, cmd: &CommandId, actor: Option<&str>) -> Result<Value> {
+    let store = Store::open(home, false)?.acting(actor)?;
+    if let Some(result) = receipt(&store.db, &store.history, cmd, None)? {
+        return Ok(result);
+    }
+    crate::governance::denial(&store.history, "receipt.read", "receipt_missing")?;
+    bail!("receipt_missing")
 }
 
 fn accept(
@@ -194,10 +230,20 @@ fn accept(
     sha: &str,
 ) -> Result<(Value, bool)> {
     let owner = store.history.owner().to_owned();
-    if let Some(v) = receipt(&store.db, &owner, &cmd.command_id, Some(sha))? {
+    if let Some(v) = receipt(&store.db, &store.history, &cmd.command_id, Some(sha))? {
         return Ok((v, false));
     }
-    ensure!(cmd.on_behalf_of.is_none(), "delegation_unavailable");
+    let (action, scope) = match &cmd.request {
+        Action::Start { .. } => ("start", "*"),
+        Action::Resume { experiment, .. } => ("resume", experiment.as_str()),
+        Action::Cancel { experiment } => ("cancel", experiment.as_str()),
+        Action::Retry { experiment, .. } => ("retry", experiment.as_str()),
+        Action::Conclude { experiment, .. } => ("conclude", experiment.as_str()),
+        Action::Charge { experiment, .. } | Action::Settle { experiment, .. } => {
+            ("account", experiment.as_str())
+        }
+    };
+    store.permit(action, scope)?;
     let load = || Installation::load(profile.context("installation_required")?);
     let prepared = match &cmd.request {
         Action::Start { input, key, .. } => Some(planning::prepare_input(
@@ -210,6 +256,7 @@ fn accept(
         )?),
         Action::Resume { experiment, .. } => {
             decision::active(&store.db, experiment)?;
+            execution::permit_next(store, experiment)?;
             execution::validate(store, experiment, &load()?)?;
             None
         }
@@ -222,9 +269,10 @@ fn accept(
     };
     let tx = store.db.transaction_with_behavior(Immediate)?;
     ensure!(
-        receipt(&tx, &owner, &cmd.command_id, Some(sha))?.is_none(),
+        receipt(&tx, &store.history, &cmd.command_id, Some(sha))?.is_none(),
         "concurrent_delivery"
     );
+    crate::governance::authorize(&tx, &store.history, action, scope)?;
     let references = decision::apply(
         &tx,
         &cmd.request,
@@ -237,6 +285,18 @@ fn accept(
     tx.execute(
         "INSERT INTO receipts VALUES(?,?,?,?)",
         params![owner, cmd.command_id.as_str(), sha, bytes],
+    )?;
+    let target = result["references"]["experiment"]
+        .as_str()
+        .context("missing experiment reference")?;
+    tx.execute(
+        "INSERT INTO receipt_access VALUES(?,?,?,?)",
+        params![
+            owner,
+            cmd.command_id.as_str(),
+            store.history.actor(),
+            target
+        ],
     )?;
     let action = serde_json::to_value(&cmd.request)?;
     store.history.commit(
@@ -257,7 +317,7 @@ fn deliver(
     sha: &str,
     generated: bool,
 ) -> Result<Value> {
-    let mut store = Store::open(home, true)?;
+    let mut store = Store::open(home, true)?.acting(cmd.on_behalf_of.as_deref())?;
     if generated {
         // This client-side hint is neither a receipt nor proof of acceptance.
         let path = store
@@ -273,6 +333,11 @@ fn deliver(
         Ok(v) => v,
         Err(err) => {
             if !err.to_string().starts_with("outcome_unknown") {
+                crate::governance::denial(
+                    &store.history,
+                    "experiment.command",
+                    "command_rejected",
+                )?;
                 let tx = store.db.transaction_with_behavior(Immediate)?;
                 store
                     .history
@@ -286,7 +351,21 @@ fn deliver(
             let i = Installation::load(profile.context("installation_required")?)?;
             execution::drive(&mut store, &experiment, &i, steps)
         };
-        run().context("outcome_unknown: resume accepted, inspect the receipt and experiment")?;
+        if let Err(err) = run() {
+            if matches!(
+                err.to_string().as_str(),
+                "grant_denied"
+                    | "role_denied"
+                    | "policy_denied"
+                    | "representation_denied"
+                    | "live_revocation_unavailable"
+            ) {
+                bail!("resume_accepted_action_denied");
+            }
+            return Err(
+                err.context("outcome_unknown: resume accepted, inspect the receipt and experiment")
+            );
+        }
     }
     Ok(result)
 }
@@ -305,7 +384,13 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
                 | "required_activity_open"
                 | "retry_unavailable"
                 | "findings_required"
-                | "delegation_unavailable"
+                | "resume_accepted_action_denied"
+                | "representation_denied"
+                | "grant_denied"
+                | "policy_denied"
+                | "role_denied"
+                | "receipt_actor_mismatch"
+                | "live_revocation_unavailable"
         ) {
             &code
         } else {
@@ -413,6 +498,84 @@ mod tests {
         store.create(&r).unwrap();
         (temp, store, e, r)
     }
+    #[test]
+    fn revocation_rechecks_an_issued_assignment_without_claiming_a_stop() {
+        let (temp, store, e, mut record) = pending();
+        drop(store);
+        let apply = |change: Value| {
+            let file = temp.path().join("admin.json");
+            std::fs::write(&file, serde_json::to_vec(&change).unwrap()).unwrap();
+            crate::governance::Cli::Apply {
+                file,
+                command_id: None,
+            }
+            .run(temp.path(), None)
+            .unwrap()
+        };
+        apply(
+            json!({"schema":"actor.create/1","actor":"worker","kind":"human","roles":["researcher"]}),
+        );
+        let expires = 2_000_000_000_i64
+            + std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+        apply(
+            json!({"schema":"representation.issue/1","actor":"worker","action":"execute","target":e,"expires":expires}),
+        );
+        let grant = json!({"schema":"grant.issue/1","subject":"worker","action":"execute","target":e,"expires":expires});
+        let fallback = apply(grant.clone());
+        let first = apply(grant);
+        let mut store = Store::open(temp.path(), true)
+            .unwrap()
+            .acting(Some("worker"))
+            .unwrap();
+        let operation = id();
+        let role = Role::Executor;
+        let request = record.request(role, &operation).unwrap();
+        store
+            .advance(
+                &mut record,
+                Event::Start {
+                    role,
+                    operation: operation.clone(),
+                    request_sha: digest(&request).unwrap(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        let revoke = |key: &Value| {
+            apply(
+                json!({"schema":"grant.revoke/1","grant":key["grant"],"revision":key["revision"]}),
+            )
+        };
+        let affected = |key: &Value| {
+            crate::governance::Cli::Affected {
+                grant: Some(key["grant"].as_str().unwrap().into()),
+                revision: key["revision"].as_i64(),
+                policy: None,
+            }
+            .run(temp.path(), None)
+            .unwrap()
+        };
+        assert_eq!(revoke(&first)["reassessed"], 1);
+        assert_eq!(
+            affected(&first)["decisions"][0]["last_decision_permitted"],
+            true
+        );
+        assert_eq!(affected(&fallback)["decisions"][0]["operation"], operation);
+        assert_eq!(revoke(&fallback)["reassessed"], 1);
+        let after = affected(&first);
+        assert_eq!(after["decisions"][0]["last_decision_permitted"], false);
+        assert_eq!(after["decisions"][0]["reconciliation"], "pending");
+        assert_eq!(after["stop_verified"], false);
+        let store = Store::open(temp.path(), true)
+            .unwrap()
+            .acting(Some("worker"))
+            .unwrap();
+        assert!(store.exchange(&request, &"a".repeat(64)).is_err());
+    }
+
     #[test]
     fn restart_after_issue_keeps_identity_and_closes_unknown_work_once() {
         let (temp, mut store, e, mut r) = pending();

@@ -16,7 +16,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 801;
+const SCHEMA: i64 = 9;
 
 pub fn id() -> String {
     let mut bytes = [0; 16];
@@ -82,7 +82,9 @@ impl Store {
         Self::writer(root, false)
     }
     pub fn finish_publication(root: &Path) -> Result<serde_json::Value> {
-        Ok(Self::writer(root, true)?.history.status())
+        let store = Self::writer(root, true)?;
+        store.permit("administer", "*")?;
+        Ok(store.history.status())
     }
     fn writer(root: &Path, finish: bool) -> Result<Self> {
         let path = root.join("controller.sqlite");
@@ -128,7 +130,7 @@ impl Store {
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             version == SCHEMA || (!exists && version == 0),
-            "use a fresh 0.8.1 home. Historical stores need their pinned reader"
+            "use a fresh 0.9 home. Historical stores need their pinned reader"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
@@ -155,7 +157,9 @@ impl Store {
         let mut history =
             History::open(&db, &root, access).context("outcome_unknown: integrity check failed")?;
         if version == 0 {
-            history.commit(db.transaction_with_behavior(Immediate)?, "initialize")?;
+            let tx = db.transaction_with_behavior(Immediate)?;
+            crate::governance::bootstrap(&tx, history.owner())?;
+            history.commit(tx, "initialize")?;
         }
         Ok(Self {
             root,
@@ -165,7 +169,28 @@ impl Store {
         })
     }
     pub fn snapshot(&self, path: &Path) -> Result<serde_json::Value> {
-        let file = File::options().write(true).create_new(true).open(path)?;
+        self.permit_copy("backup", "*", path)?;
+        // A full snapshot can disclose every record, including configuration,
+        // protected answer inputs and earlier versions of each row.
+        self.permit("administer", "*")?;
+        self.permit("catalog_read", "*")?;
+        self.permit("read", "*")?;
+        self.permit("export", "*")?;
+        let mut scope=self.db.prepare("SELECT id FROM experiments UNION SELECT id FROM runs WHERE id NOT IN (SELECT id FROM executions)")?;
+        let targets = scope.query_map([], |row| row.get::<_, String>(0))?;
+        for key in targets {
+            let target = key?;
+            self.permit("read", &target)?;
+            self.permit("export", &target)?;
+        }
+        let mut opts = File::options();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
         self.db.backup("main", path, None)?;
         file.sync_all()?;
         let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -264,6 +289,7 @@ impl Store {
             params![record.run, sha],
         )?;
         if let Some(sha) = command_sha {
+            crate::governance::authorize(&tx, &self.history, "start", "*")?;
             let result = serde_json::json!({"schema":"receipt/1","command_id":record.command,"fingerprint":sha,"references":{"run":record.run}});
             tx.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?)",
@@ -272,6 +298,15 @@ impl Store {
                     record.command,
                     sha,
                     wire::commands::canonical(&result)?
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO receipt_access VALUES(?,?,?,?)",
+                params![
+                    self.history.owner(),
+                    record.command,
+                    self.history.actor(),
+                    record.run
                 ],
             )?;
         }
@@ -296,6 +331,23 @@ impl Store {
         let n = record.log.len();
         let path = self.path(&record.run, n);
         let sha = digest(record)?;
+        let tx = self.db.transaction_with_behavior(Immediate)?;
+        crate::experiment::execution::transition(&tx, record, self.history.actor())?;
+        if let Some(Event::Start {
+            role,
+            operation,
+            request_sha,
+        }) = record.log.last()
+        {
+            crate::governance::issue(
+                &tx,
+                &self.history,
+                &record.run,
+                *role,
+                operation,
+                request_sha,
+            )?;
+        }
         if path.try_exists()? {
             ensure!(
                 evidence::bytes(&path)? == serde_json::to_vec(record)?,
@@ -304,7 +356,6 @@ impl Store {
         } else {
             ensure!(evidence::save(&path, record)? == sha, "publication failed");
         }
-        let tx = self.db.transaction_with_behavior(Immediate)?;
         ensure!(
             tx.execute(
                 "UPDATE runs SET n=?,sha=?,busy=? WHERE id=? AND n=? AND sha=?",
@@ -323,7 +374,6 @@ impl Store {
             "INSERT INTO revisions VALUES(?,?,?)",
             params![record.run, n as i64, sha],
         )?;
-        crate::experiment::execution::transition(&tx, record, self.history.owner())?;
         self.history.commit(tx, "run.transition")?;
         Ok(())
     }
