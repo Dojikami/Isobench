@@ -2,6 +2,7 @@
 //! A crash after publication can only attach the next legal transition.
 use crate::{
     evidence,
+    integrity::{Access, History},
     record::{Event, Failure, Record, Stage, valid_id},
 };
 use anyhow::{Context, Result, ensure};
@@ -14,6 +15,8 @@ use std::{
     time::Duration,
 };
 use wire::digest;
+
+const SCHEMA: i64 = 801;
 
 pub fn id() -> String {
     let mut bytes = [0; 16];
@@ -61,11 +64,10 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version == 8, "incompatible catalog");
+        ensure!(version == SCHEMA, "incompatible catalog");
         let root = root.canonicalize()?;
-        let history = crate::integrity::History::open(&db, &root, false)
+        let history = History::open(&db, &root, Access::Verify(&lock))
             .context("outcome_unknown: integrity check failed")?;
-        history.verify_lock(&lock, false)?;
         Ok(Self {
             root,
             history,
@@ -74,8 +76,18 @@ impl Store {
         })
     }
     pub fn open(root: &Path, write: bool) -> Result<Self> {
+        if !write {
+            return Self::catalog(root);
+        }
+        Self::writer(root, false)
+    }
+    pub fn finish_publication(root: &Path) -> Result<serde_json::Value> {
+        Ok(Self::writer(root, true)?.history.status())
+    }
+    fn writer(root: &Path, finish: bool) -> Result<Self> {
         let path = root.join("controller.sqlite");
         let exists = path.try_exists()?;
+        ensure!(!finish || exists, "no installation to verify");
         ensure!(
             exists == root.join("writer.lock").try_exists()?,
             "outcome_unknown: installation lock or database missing"
@@ -87,7 +99,7 @@ impl Store {
                 "invalid installation paths"
             );
         }
-        let (db, lock) = if write {
+        let (db, lock) = {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -104,18 +116,24 @@ impl Store {
                 .open(root.join("writer.lock"))?;
             lock.try_lock()
                 .context("another writer holds this installation")?;
-            (Connection::open(path)?, lock)
-        } else {
-            return Self::catalog(root);
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+            let db = if exists {
+                Connection::open_with_flags(path, flags)?
+            } else {
+                Connection::open(path)?
+            };
+            (db, lock)
         };
         db.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version == 8 || (!exists && version == 0),
-            "use a fresh M8 home. Historical stores need their pinned reader"
+            version == SCHEMA || (!exists && version == 0),
+            "use a fresh 0.8.1 home. Historical stores need their pinned reader"
         );
         db.pragma_update(None, "foreign_keys", true)?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        if !exists {
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
         db.pragma_update(None, "synchronous", "FULL")?;
         let settings:(String,i64,bool)=db.query_row("SELECT journal_mode,synchronous,foreign_keys FROM pragma_journal_mode,pragma_synchronous,pragma_foreign_keys",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         ensure!(
@@ -127,9 +145,15 @@ impl Store {
         }
         let root = root.canonicalize()?;
         let mut db = db;
-        let mut history = crate::integrity::History::open(&db, &root, version == 0)
-            .context("outcome_unknown: integrity check failed")?;
-        history.verify_lock(&lock, version == 0)?;
+        let access = if version == 0 {
+            Access::Initialize(&lock)
+        } else if finish {
+            Access::Finish(&lock)
+        } else {
+            Access::Verify(&lock)
+        };
+        let mut history =
+            History::open(&db, &root, access).context("outcome_unknown: integrity check failed")?;
         if version == 0 {
             history.commit(db.transaction_with_behavior(Immediate)?, "initialize")?;
         }
@@ -146,10 +170,10 @@ impl Store {
         file.sync_all()?;
         let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         ensure!(
-            copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 8,
+            copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == SCHEMA,
             "backup schema"
         );
-        let history = crate::integrity::History::open(&copy, &self.root, false)?;
+        let history = History::open(&copy, &self.root, Access::Snapshot)?;
         ensure!(
             history.status() == self.history.status(),
             "backup divergence"

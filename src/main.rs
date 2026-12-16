@@ -67,6 +67,9 @@ enum Command {
     Integrity {
         #[arg(long)]
         snapshot: Option<PathBuf>,
+        /// Finish only a verified pending publication under the installation writer lock.
+        #[arg(long, conflicts_with = "snapshot")]
+        finish_publication: bool,
     },
     /// Show static operation declarations without testing health.
     Describe,
@@ -243,7 +246,13 @@ fn run(cli: Cli) -> Result<Value> {
         Command::Receipt {
             action: experiment::Receipt::Submit,
         } => unreachable!(),
-        Command::Integrity { snapshot } => {
+        Command::Integrity {
+            snapshot,
+            finish_publication,
+        } => {
+            if finish_publication {
+                return Store::finish_publication(cli.home.as_deref().context("supply --home")?);
+            }
             let db = store(false)?;
             if let Some(dest) = snapshot {
                 db.snapshot(&dest)

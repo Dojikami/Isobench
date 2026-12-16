@@ -232,6 +232,8 @@ class Lifecycle(unittest.TestCase):
         self.start()
         checkpoint = sorted(self.guard.glob("[0-9]*.json"))[-1]
         checkpoint.rename(self.base / "missing")
+        self.cli("integrity", "--finish-publication", error="outcome_unknown")
+        self.assertFalse(checkpoint.exists())
         self.experiment("resume", self.e, error="outcome_unknown")
         self.assertFalse((self.home / "records").exists())
 

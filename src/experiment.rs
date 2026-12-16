@@ -317,6 +317,8 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod publication_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -324,7 +326,7 @@ mod tests {
         record::{Event, Record, Stage},
     };
     use wire::{Plan, ROLES, Role, digest};
-    fn pending() -> (tempfile::TempDir, Store, ExperimentId, Record) {
+    pub(super) fn pending() -> (tempfile::TempDir, Store, ExperimentId, Record) {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path(), true).unwrap();
         let cmd: CommandId = fresh();

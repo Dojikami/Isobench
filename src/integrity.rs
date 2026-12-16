@@ -13,6 +13,29 @@ use std::{
 use wire::{commands::canonical, hash};
 
 type Index = BTreeMap<String, String>;
+const MAX_ENTRY: usize = 64 * 1024 * 1024;
+
+pub enum Access<'a> {
+    Initialize(&'a fs::File),
+    Verify(&'a fs::File),
+    Finish(&'a fs::File),
+    Snapshot,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Publication {
+    Pending,
+    Archived,
+    Checkpointed,
+}
+
+// Test subprocesses exit without destructors to leave the actual committed WAL.
+#[cfg(test)]
+fn interrupt(point: &str) {
+    if std::env::var("ISOBENCH_TEST_STOP").as_deref() == Ok(point) {
+        std::process::exit(73);
+    }
+}
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -154,7 +177,7 @@ fn checkpoint(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 impl History {
-    pub fn verify_lock(&self, mut file: &fs::File, fresh: bool) -> Result<()> {
+    fn verify_lock(&self, mut file: &fs::File, fresh: bool) -> Result<()> {
         use std::io::{Read, Seek, Write};
         let expected = canonical(&serde_json::to_value(&self.binding)?)?;
         if fresh {
@@ -174,11 +197,15 @@ impl History {
         &self.binding.owner
     }
     pub fn status(&self) -> Value {
+        self.checkpoint_for(self.seq, &self.head)
+    }
+    fn checkpoint_for(&self, seq: i64, digest: &str) -> Value {
         json!({"schema":"checkpoint/1","installation":self.binding.installation,
-        "generation":self.binding.generation,"sequence":self.seq.to_string(),"digest":self.head})
+        "generation":self.binding.generation,"sequence":seq.to_string(),"digest":digest})
     }
 
-    pub fn open(db: &Connection, root: &Path, fresh: bool) -> Result<Self> {
+    pub fn open(db: &Connection, root: &Path, access: Access<'_>) -> Result<Self> {
+        let fresh = matches!(access, Access::Initialize(_));
         let caller = Caller::current()?;
         let location = hash(root.to_str().context("non UTF-8 home")?.as_bytes());
         let guard = std::env::var_os("ISOBENCH_CHECKPOINTS")
@@ -194,7 +221,7 @@ impl History {
             fs::create_dir_all(&guard)?;
             fs::create_dir(&archive)?;
             let b = Binding {
-                schema: "owner/1".into(),
+                schema: "owner/2".into(),
                 installation: id(),
                 generation: "1".into(),
                 owner: caller.id().into(),
@@ -223,7 +250,7 @@ impl History {
         );
         let binding: Binding = wire::decode(&evidence::bytes(&binding_file)?)?;
         ensure!(
-            binding.schema == "owner/1"
+            binding.schema == "owner/2"
                 && binding.owner == caller.id()
                 && binding.location == location
                 && binding.checkpoint_store
@@ -246,13 +273,38 @@ impl History {
             head,
             index: Index::new(),
         };
+        match access {
+            Access::Initialize(f) | Access::Verify(f) | Access::Finish(f) => {
+                h.verify_lock(f, fresh)?
+            }
+            Access::Snapshot => (),
+        }
         if fresh {
             return Ok(h);
         }
-        let mut stmt = db.prepare("SELECT seq,entry,sha FROM history ORDER BY seq")?;
+        let pending = h.archive.join("publishing");
+        let marker = if present(&pending)? {
+            ensure!(
+                matches!(access, Access::Finish(_)),
+                "publication unfinished"
+            );
+            Some(evidence::bytes(&pending)?)
+        } else {
+            None
+        };
+        let last: i64 =
+            db.query_row("SELECT COALESCE(max(seq),0) FROM history", [], |r| r.get(0))?;
+        ensure!(last > 0, "missing history");
+        let mut tail = None;
+        let mut stmt =
+            db.prepare("SELECT seq,entry,sha,length(entry) FROM history ORDER BY seq")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let seq = r.get::<_, i64>(0)?;
+            ensure!(
+                r.get::<_, i64>(3)? <= MAX_ENTRY as i64,
+                "oversized recovery entry"
+            );
             let bytes: Vec<u8> = r.get(1)?;
             let sha: String = r.get(2)?;
             ensure!(seq == h.seq + 1 && hash(&bytes) == sha, "history gap");
@@ -281,37 +333,92 @@ impl History {
             }
             h.seq = seq;
             h.head = sha;
-            h.check_files(&bytes, false)?;
+            let expected = canonical(&h.status())?;
+            verify_protected(&h.intent(seq), &expected)?;
+            let (path, witness) = h.paths();
+            let stage = match (present(&path)?, present(&witness)?) {
+                (false, false) => Publication::Pending,
+                (false, true) => bail!("checkpoint without archive"),
+                (true, false) => Publication::Archived,
+                (true, true) => Publication::Checkpointed,
+            };
+            if seq == last
+                && let Some(marker) = &marker
+            {
+                ensure!(*marker == expected, "publication marker mismatch");
+                tail = Some((bytes, stage));
+            } else {
+                ensure!(
+                    stage == Publication::Checkpointed,
+                    "missing confirmed publication"
+                );
+                verify_archive(&path, &bytes)?;
+                verify_protected(&witness, &expected)?;
+            }
         }
-        ensure!(
-            h.seq > 0
-                && fs::read_dir(&h.guard)?.count() == h.seq as usize + 1
-                && fs::read_dir(&h.archive)?.count() == h.seq as usize,
-            "uncovered history"
-        );
+        ensure!(h.seq == last, "incomplete history");
         ensure!(
             snapshot(db, &h.index)?.1.is_empty(),
             "database differs from verified history"
         );
+        // Check for extra objects (including a later intent or checkpoint) before
+        // writing anything. A valid prefix alone cannot authorize a repair.
+        if let Some((bytes, stage)) = tail {
+            h.inventory(Some(stage))?;
+            h.publish(&bytes, stage)?;
+        }
+        h.inventory(None)?;
         Ok(h)
     }
-    fn check_files(&self, bytes: &[u8], publish: bool) -> Result<()> {
-        let name = format!("{:020}.json", self.seq);
-        let path = self.archive.join(&name);
-        let witness = self.guard.join(name);
-        let checkpoint = canonical(&self.status())?;
-        if publish {
-            evidence::publish_large(&path, bytes)?;
-            self::checkpoint(&witness, &checkpoint)?;
-        }
+    fn inventory(&self, pending: Option<Publication>) -> Result<()> {
+        let n = self.seq as usize;
+        // Owner, one intent and one checkpoint per sequence. Only the
+        // unfinished tail can have a marker and lack either publication.
+        let (guard, archive) = match pending {
+            None => (2 * n + 1, n),
+            Some(Publication::Pending) => (2 * n, n),
+            Some(Publication::Archived) => (2 * n, n + 1),
+            Some(Publication::Checkpointed) => (2 * n + 1, n + 1),
+        };
         ensure!(
-            fs::symlink_metadata(&path)?.is_file()
-                && fs::metadata(&path)?.len() == bytes.len() as u64
-                && fs::read(path)? == bytes
-                && witness.metadata()?.permissions().readonly()
-                && evidence::bytes(&witness)? == checkpoint,
-            "archive or checkpoint mismatch"
+            count(&self.guard)? == guard && count(&self.archive)? == archive,
+            "uncovered history"
         );
+        Ok(())
+    }
+    fn intent(&self, seq: i64) -> PathBuf {
+        self.guard.join(format!("{seq:020}.intent"))
+    }
+    fn paths(&self) -> (PathBuf, PathBuf) {
+        let name = format!("{:020}.json", self.seq);
+        (self.archive.join(&name), self.guard.join(name))
+    }
+    fn publish(&self, bytes: &[u8], stage: Publication) -> Result<()> {
+        let (path, witness) = self.paths();
+        let expected = canonical(&self.status())?;
+        verify_protected(&self.intent(self.seq), &expected)?;
+        let pending = self.archive.join("publishing");
+        ensure!(
+            evidence::bytes(&pending)? == expected,
+            "publication marker mismatch"
+        );
+        if stage == Publication::Pending {
+            evidence::publish_large(&path, bytes)?;
+        }
+        verify_archive(&path, bytes)?;
+        #[cfg(test)]
+        interrupt("after_archive");
+        if stage != Publication::Checkpointed {
+            self::checkpoint(&witness, &expected)?;
+        }
+        verify_protected(&witness, &expected)?;
+        #[cfg(test)]
+        interrupt("after_checkpoint");
+        fs::remove_file(pending)?;
+        #[cfg(unix)]
+        fs::File::open(&self.archive)?.sync_all()?;
+        #[cfg(test)]
+        interrupt("before_reply");
         Ok(())
     }
     pub fn commit(&mut self, tx: Transaction<'_>, decision: &str) -> Result<()> {
@@ -329,17 +436,60 @@ impl History {
             changes,
         };
         let bytes = canonical(&serde_json::to_value(entry)?)?;
-        ensure!(bytes.len() <= 64 * 1024 * 1024, "recovery batch too large");
+        ensure!(bytes.len() <= MAX_ENTRY, "recovery batch too large");
         let sha = hash(&bytes);
         tx.execute(
             "INSERT INTO history VALUES(?,?,?)",
             params![seq, bytes, sha],
         )?;
-        tx.commit()?;
-        self.seq = seq;
-        self.head = sha;
-        self.index = next;
-        self.check_files(&bytes, true)
-            .context("outcome_unknown: committed, durability incomplete")
+        #[cfg(test)]
+        interrupt("before_intent");
+        // A create-only pin in the independent store authenticates the exact
+        // candidate. Neither this intent nor the local marker proves commit.
+        let expected = canonical(&self.checkpoint_for(seq, &sha))?;
+        let finish = || -> Result<()> {
+            let pin = self.intent(seq);
+            checkpoint(&pin, &expected)?;
+            verify_protected(&pin, &expected)?;
+            #[cfg(test)]
+            interrupt("after_intent");
+            evidence::publish(&self.archive.join("publishing"), &expected)?;
+            #[cfg(test)]
+            interrupt("before_commit");
+            tx.commit()?;
+            #[cfg(test)]
+            interrupt("after_commit");
+            self.seq = seq;
+            self.head = sha;
+            self.index = next;
+            self.publish(&bytes, Publication::Pending)
+        };
+        finish().context("outcome_unknown: publication incomplete")
     }
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn count(path: &Path) -> Result<usize> {
+    Ok(fs::read_dir(path)?.try_fold(0usize, |n, entry| entry.map(|_| n + 1))?)
+}
+fn verify_protected(path: &Path, expected: &[u8]) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(path)?.permissions().readonly() && evidence::bytes(path)? == expected,
+        "protected digest mismatch"
+    );
+    Ok(())
+}
+fn verify_archive(path: &Path, expected: &[u8]) -> Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        m.is_file() && m.len() == expected.len() as u64 && fs::read(path)? == expected,
+        "archive mismatch"
+    );
+    Ok(())
 }

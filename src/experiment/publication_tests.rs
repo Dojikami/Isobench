@@ -1,0 +1,266 @@
+//! Stop a real writer between durability steps, then enter through the CLI.
+use super::tests::pending;
+use crate::{Cli, run, storage::Store};
+use clap::Parser;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+use tempfile::TempDir;
+
+fn cli(root: &Path, args: &[&str]) -> anyhow::Result<Value> {
+    run(Cli::try_parse_from(
+        ["isobench", "--home", root.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied()),
+    )?)
+}
+
+fn finish(root: &Path) -> anyhow::Result<Value> {
+    cli(root, &["integrity", "--finish-publication"])
+}
+
+fn cancel(root: &Path, experiment: &str) -> anyhow::Result<Value> {
+    cli(
+        root,
+        &[
+            "experiment",
+            "cancel",
+            experiment,
+            "--command-id",
+            &"1".repeat(32),
+        ],
+    )
+}
+
+fn interrupt(root: &Path, action: &str, boundary: &str) {
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "experiment::publication_tests::interrupted_decision",
+        ])
+        .env("ISOBENCH_TEST_STOP", boundary)
+        .env("ISOBENCH_TEST_HOME", root)
+        .env("ISOBENCH_TEST_ACTION", action)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(73), "{boundary}: {result:?}");
+}
+
+fn fixture(boundary: &str) -> (TempDir, String, i64) {
+    let (tmp, store, experiment, _) = pending();
+    let seq = store.history.status()["sequence"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap()
+        + 1;
+    drop(store);
+    interrupt(tmp.path(), experiment.as_str(), boundary);
+    (tmp, experiment.as_str().into(), seq)
+}
+
+#[test]
+fn interrupted_decision() {
+    if let Some(root) = std::env::var_os("ISOBENCH_TEST_HOME") {
+        let root = Path::new(&root);
+        match std::env::var("ISOBENCH_TEST_ACTION").unwrap().as_str() {
+            "initialize" => {
+                Store::open(root, true).unwrap();
+            }
+            "finish" => {
+                finish(root).unwrap();
+            }
+            action if action.starts_with("issue-") => {
+                let mut store = Store::open(root, true).unwrap();
+                let mut record = store.load(&action[6..]).unwrap();
+                let operation = "b".repeat(32);
+                let role = wire::Role::Executor;
+                let request_sha = wire::digest(&record.request(role, &operation).unwrap()).unwrap();
+                store
+                    .advance(
+                        &mut record,
+                        crate::record::Event::Start {
+                            role,
+                            operation,
+                            request_sha,
+                        },
+                    )
+                    .unwrap();
+            }
+            e => {
+                cancel(root, e).unwrap();
+            }
+        }
+        panic!("test did not reach interrupt");
+    }
+    for point in [
+        "after_commit",
+        "after_archive",
+        "after_checkpoint",
+        "before_reply",
+    ] {
+        let (tmp, e, n) = fixture(point);
+        let root = tmp.path();
+        let archive = root.join(format!("recovery/{n:020}.json"));
+        let witness = root.join(format!("checkpoints/{n:020}.json"));
+        assert_eq!(archive.exists(), point != "after_commit");
+        assert_eq!(
+            witness.exists(),
+            matches!(point, "after_checkpoint" | "before_reply")
+        );
+        if point != "before_reply" {
+            assert!(Store::open(root, false).is_err());
+            assert!(Store::open(root, true).is_err());
+        }
+        let status = finish(root).unwrap();
+        assert_eq!(status["sequence"], n.to_string());
+        assert_eq!(status, finish(root).unwrap());
+        assert_eq!(
+            status,
+            serde_json::from_slice::<Value>(&fs::read(witness).unwrap()).unwrap()
+        );
+        let bytes = fs::read(archive).unwrap();
+        assert_eq!(wire::hash(&bytes), status["digest"]);
+        let receipt = cli(root, &["command", "get", &"1".repeat(32)]).unwrap();
+        assert_eq!(receipt, cancel(root, &e).unwrap());
+        assert_eq!(status, cli(root, &["integrity"]).unwrap());
+        let state = cli(root, &["experiment", "show", &e]).unwrap();
+        assert_eq!(state["state"], "cancelled");
+        assert_eq!(state["operations"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn finishing_issue_neither_dispatches_nor_reconciles() {
+    let (tmp, store, experiment, record) = pending();
+    let root = tmp.path();
+    drop(store);
+    interrupt(root, &format!("issue-{}", record.run), "after_commit");
+    finish(root).unwrap();
+    let view = || cli(root, &["experiment", "show", experiment.as_str()]).unwrap();
+    let before = view();
+    assert_eq!(before["unresolved_operations"][0]["id"], "b".repeat(32));
+    assert_eq!(before["runs"][0]["state"], "running");
+    assert!(!root.join("published").exists());
+    cancel(root, experiment.as_str()).unwrap();
+    let after = view();
+    assert_eq!(after["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(after["operations"][0]["id"], "b".repeat(32));
+    assert_eq!(after["activities"][0]["reason"], "interrupted");
+    assert_eq!(after["unresolved_operations"], serde_json::json!([]));
+}
+
+#[test]
+fn first_committed_publication_and_repeated_interruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert!(finish(root).is_err());
+    assert_eq!(root.read_dir().unwrap().count(), 0);
+    interrupt(root, "initialize", "after_commit");
+    interrupt(root, "finish", "after_archive");
+    interrupt(root, "finish", "after_checkpoint");
+    assert_eq!(finish(root).unwrap()["sequence"], "1");
+    let store = Store::open(root, true).unwrap();
+    assert!(finish(root).is_err());
+    drop(store);
+    assert!(Store::open(root, false).is_ok());
+}
+
+#[test]
+fn rollback_does_not_promote_an_intent() {
+    let (tmp, e, n) = fixture("before_intent");
+    assert_eq!(finish(tmp.path()).unwrap()["sequence"], (n - 1).to_string());
+    cancel(tmp.path(), &e).unwrap();
+    for point in ["after_intent", "before_commit"] {
+        let (tmp, _, n) = fixture(point);
+        let root = tmp.path();
+        assert!(finish(root).is_err());
+        assert!(Store::open(root, true).is_err());
+        let db = Connection::open(root.join("controller.sqlite")).unwrap();
+        let last: i64 = db
+            .query_row("SELECT MAX(seq) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last, n - 1);
+        assert!(!root.join(format!("checkpoints/{n:020}.json")).exists());
+        assert!(!root.join(format!("recovery/{n:020}.json")).exists());
+    }
+}
+
+#[test]
+fn validate_every_authority_before_filling_a_gap() {
+    for fault in [
+        "lock",
+        "intent",
+        "marker",
+        "prior",
+        "extra",
+        "row",
+        "rehash",
+        "archive",
+        "checkpoint",
+        "order",
+    ] {
+        let (tmp, _, n) = fixture("after_commit");
+        let root = tmp.path();
+        let archive = root.join(format!("recovery/{n:020}.json"));
+        let witness = root.join(format!("checkpoints/{n:020}.json"));
+        let marker = root.join("recovery/publishing");
+        let db = Connection::open(root.join("controller.sqlite")).unwrap();
+        match fault {
+            "lock" => fs::write(root.join("writer.lock"), b"changed").unwrap(),
+            "intent" => fs::rename(
+                root.join(format!("checkpoints/{n:020}.intent")),
+                root.join("removed"),
+            )
+            .unwrap(),
+            "marker" => fs::write(&marker, b"wrong").unwrap(),
+            "prior" => fs::remove_file(root.join("recovery/00000000000000000001.json")).unwrap(),
+            "extra" => fs::write(root.join("checkpoints/later"), b"extra").unwrap(),
+            "row" => {
+                db.execute("UPDATE experiments SET revision=revision+1", [])
+                    .unwrap();
+            }
+            "rehash" => {
+                // Even a self-consistent chain, matching database and rewritten
+                // local marker cannot replace the independently pinned digest.
+                let entry: Vec<u8> = db
+                    .query_row("SELECT entry FROM history WHERE seq=?", [n], |r| r.get(0))
+                    .unwrap();
+                let mut changed: Value = serde_json::from_slice(&entry).unwrap();
+                changed["decision"] = "forged".into();
+                let bytes = wire::commands::canonical(&changed).unwrap();
+                let hash = wire::hash(&bytes);
+                db.execute(
+                    "UPDATE history SET entry=?,sha=? WHERE seq=?",
+                    rusqlite::params![bytes, hash, n],
+                )
+                .unwrap();
+                let mut status: Value =
+                    serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+                status["digest"] = hash.into();
+                fs::write(&marker, wire::commands::canonical(&status).unwrap()).unwrap();
+            }
+            "archive" => fs::write(&archive, b"partial").unwrap(),
+            "checkpoint" => {
+                let entry: Vec<u8> = db
+                    .query_row("SELECT entry FROM history WHERE seq=?", [n], |r| r.get(0))
+                    .unwrap();
+                fs::write(&archive, entry).unwrap();
+                fs::write(&witness, b"partial").unwrap();
+            }
+            "order" => {
+                fs::copy(root.join(format!("checkpoints/{n:020}.intent")), &witness).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        drop(db);
+        let before = (fs::read(&archive).ok(), fs::read(&witness).ok());
+        assert!(finish(root).is_err(), "{fault}");
+        assert_eq!(
+            before,
+            (fs::read(&archive).ok(), fs::read(&witness).ok()),
+            "{fault}"
+        );
+        assert!(marker.exists());
+    }
+}

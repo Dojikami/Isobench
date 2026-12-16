@@ -119,5 +119,5 @@ CREATE TABLE history(
   entry BLOB NOT NULL,
   sha TEXT NOT NULL UNIQUE
 ) STRICT;
-PRAGMA user_version=8;
+PRAGMA user_version=801;
 COMMIT;
