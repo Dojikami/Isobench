@@ -13,5 +13,14 @@ CREATE TABLE revisions(
   sha TEXT NOT NULL,
   PRIMARY KEY(run,n)
 ) STRICT;
-PRAGMA user_version=6;
+CREATE TABLE definitions(
+  id TEXT PRIMARY KEY,
+  sha TEXT NOT NULL CHECK(length(sha)=64),
+  data BLOB NOT NULL CHECK(length(data) BETWEEN 1 AND 524288)
+) STRICT;
+CREATE TRIGGER immutable_definition BEFORE UPDATE ON definitions
+BEGIN SELECT RAISE(ABORT,'immutable definition'); END;
+CREATE TRIGGER preserve_definition BEFORE DELETE ON definitions
+BEGIN SELECT RAISE(ABORT,'immutable definition'); END;
+PRAGMA user_version=7;
 COMMIT;

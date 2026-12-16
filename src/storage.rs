@@ -20,10 +20,46 @@ pub fn id() -> String {
 }
 pub struct Store {
     root: PathBuf,
-    db: Connection,
+    pub(crate) db: Connection,
     _lock: Option<File>,
 }
 impl Store {
+    // A normal read-only SQLite open can still create WAL sidecars. Catalog
+    // queries take a shared guard against our sole writer before using immutable
+    // mode. Never ignore uncheckpointed data after a crash.
+    pub fn catalog(root: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let lock = File::open(root.join("writer.lock")).context("catalog not initialized")?;
+        lock.try_lock_shared().context("catalog writer active")?;
+        for name in ["controller.sqlite-wal", "controller.sqlite-journal"] {
+            let path = root.join(name);
+            ensure!(
+                !path.try_exists()? || fs::metadata(path)?.len() == 0,
+                "catalog requires writer recovery"
+            );
+        }
+        let path = std::path::absolute(root.join("controller.sqlite"))?;
+        let uri = path
+            .to_str()
+            .context("catalog path requires UTF-8")?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let uri = uri.replace('\\', "/");
+        ensure!(!uri.starts_with("//"), "use a local catalog path");
+        let db = Connection::open_with_flags(
+            format!("file:{uri}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version == 7, "incompatible catalog");
+        Ok(Self {
+            root: root.canonicalize()?,
+            _lock: Some(lock),
+            db,
+        })
+    }
     pub fn open(root: &Path, write: bool) -> Result<Self> {
         let path = root.join("controller.sqlite");
         let (db, lock) = if write {
@@ -52,8 +88,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version == 6 || (write && version == 0),
-            "use a fresh M6 home. Historical stores need their pinned reader"
+            version == 7 || (write && version == 0),
+            "use a fresh M7 home. Historical stores need their pinned reader"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if write {

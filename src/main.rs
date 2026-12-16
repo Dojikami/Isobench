@@ -1,3 +1,4 @@
+mod catalog;
 mod evidence;
 mod installation;
 mod record;
@@ -40,6 +41,11 @@ struct Inputs {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Register and inspect immutable logical definitions.
+    Catalog {
+        #[command(subcommand)]
+        action: catalog::CatalogCommand,
+    },
     /// Print an installation for a reviewed module. Edit individual role bindings as needed.
     Bind {
         method: String,
@@ -208,6 +214,7 @@ fn run(cli: Cli) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let store = |write| Store::open(cli.home.as_deref().context("supply --home")?, write);
     match cli.action {
+        Command::Catalog { action } => action.run(cli.home.as_deref().context("supply --home")?),
         Command::Bind {
             method,
             module,

@@ -1,0 +1,133 @@
+[
+  {
+    "schema": "definition/1",
+    "id": "labels@1",
+    "provenance": {
+      "source": "synthetic-example",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "method",
+      "operation": {
+        "name": "classification.1",
+        "contract": "method/1",
+        "input": "workload/2"
+      },
+      "fields": {
+        "policy": {
+          "type": "text",
+          "options": [
+            "majority",
+            "nearest",
+            "review"
+          ],
+          "default": "majority"
+        },
+        "examples": {
+          "type": "list",
+          "default": [
+            {
+              "text": "reset a password",
+              "label": "access"
+            },
+            {
+              "text": "check an invoice",
+              "label": "billing"
+            }
+          ]
+        },
+        "instructions": {
+          "type": "list",
+          "default": []
+        },
+        "always": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "routing@1",
+    "provenance": {
+      "source": "synthetic-example",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "workload",
+      "method": "labels@1",
+      "objective": "Verify the routing interface with deterministic predictions",
+      "tasks": [
+        {
+          "id": "first",
+          "needs": [],
+          "input": {
+            "text": "forgot my password",
+            "replies": []
+          },
+          "outputs": [
+            "label"
+          ]
+        },
+        {
+          "id": "second",
+          "needs": [],
+          "input": {
+            "text": "invoice copy",
+            "replies": []
+          },
+          "outputs": [
+            "label"
+          ]
+        }
+      ],
+      "metrics": {
+        "correct": "exact-match/1"
+      },
+      "criteria": {
+        "label": "exact"
+      },
+      "preservation": "sealed",
+      "collection": {
+        "events": true
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "example@1",
+    "provenance": {
+      "source": "synthetic-example",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "benchmark",
+      "workload": "routing@1",
+      "defaults": {
+        "policy": "nearest"
+      },
+      "constraints": {
+        "policy": [
+          "nearest",
+          "majority"
+        ]
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "offline@1",
+    "provenance": {
+      "source": "synthetic-example",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "profile",
+      "method": "labels@1",
+      "settings": {
+        "instructions": []
+      }
+    }
+  }
+]
