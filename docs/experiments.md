@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 801. The example uses a POSIX shell. On Windows
+private directory for schema 9. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -100,7 +100,8 @@ Run these commands only when they match the intended decision.
 Use `--work-funding` and `--evaluation-funding` at start to select separate
 reference labels. Defaults are `local-work` and `local-evaluation`.
 They identify intended funding only. There is no budget reservation,
-authority delegation, service billing or settlement enforcement here.
+service billing or settlement enforcement here. See [local governance](governance.md)
+for actor and role permissions.
 
 A trusted local operator can record a reported outstanding charge using
 `experiment charge EXP OPERATION --source ID --unit UNIT --amount COUNT`.
@@ -124,7 +125,8 @@ the receipt after a lost response.
 
 The controller looks up the authenticated caller and command ID before
 loading the installed method or resolving the catalog. An identical
-redelivery returns the original references without repeating execution.
+redelivery checks the represented actor and current read access before
+returning the original references without repeating execution.
 Changed inputs under the same ID produce `command_conflict`. Use the same
 input contents, protected key, options and ID for redelivery. A new resume
 after a known interruption uses a fresh command ID. An issued local
@@ -152,7 +154,9 @@ The maximum frame is 1 MiB. Canonical SHA-256 fingerprints use UTF-16
 object key order and a restricted JSON number domain of exact integers
 from −9007199254740991 through 9007199254740991. Encode exact decimal values
 and wider counters as strings where accepted. Depth is limited to 48.
-Unknown versions, fields, duplicate keys and delegation are rejected.
+Unknown versions, unknown fields and duplicate keys are rejected.
+Use the optional top-level `on_behalf_of` field for a represented actor.
+The controller checks representation and grants for that action and scope.
 The client cannot supply a caller identity, executable path or credential
 binding through the protocol.
 
@@ -160,7 +164,8 @@ binding through the protocol.
 
 Run `integrity` to verify the current database against its recovery entries
 and checkpoints. Use `integrity --snapshot NEW_FILE` to create and verify
-a consistent SQLite backup in a separate private location. Keep the
+a consistent SQLite backup beside the private home. The
+[copy restrictions](governance.md#delegation-and-policy) apply. Keep the
 returned checkpoint, original controller, role files and evidence separately.
 A database snapshot alone cannot restore the installation.
 
@@ -178,7 +183,8 @@ The default checkpoint directory is `checkpoints/` under the private home.
 For independent administration, set `ISOBENCH_CHECKPOINTS` before the first
 write to a dedicated empty local directory outside the database restore
 path. Use OS controls that allow creation and reading and prevent alteration
-or deletion of existing intents and checkpoints. The example separates the paths under
+or deletion of existing intents, checkpoints and access decisions. The
+example separates the paths under
 one account. Read-only files alone cannot defend against an administrator
 who can replace both stores.
 

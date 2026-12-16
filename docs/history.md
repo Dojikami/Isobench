@@ -1,6 +1,6 @@
 # Read historical records offline
 
-The eight previous release tags preserve their source, dependency locks, tests,
+The nine previous release tags preserve their source, dependency locks, tests,
 commands and method semantics. Keep each original manifest, external seal,
 deployment record, provenance and the matching trusted executable and dependencies
 in private storage. Keep the earlier decision even if a later method disagrees.
@@ -16,6 +16,21 @@ A missing input stays missing.
 | milestone-6 | Direct offline methods with `installation/1`, schema 6 and `record/2`. The historical `verified` stage records checker agreement. |
 | milestone-7 | Catalog, selected coordinates and frozen configuration under schema 7. Method records use `record/3`. |
 | milestone-8 | Version 0.8.0 experiment lifecycle and command receipts under schema 8, with post-commit archives and checkpoints. |
+| milestone-8.1 | Version 0.8.1 uses schema 801, independent pre-commit intents and verified publication completion. |
+
+## Moving from 0.8.1 to 0.9
+
+Keep the [0.8.1 release](https://github.com/Dojikami/Isobench/tree/milestone-8.1)
+with its schema 801 home and checkpoint directory. Finish any pending
+publication under the original owner and version. Version 0.9 uses schema
+9, `owner/3`, `recovery/2` and a protected directory of access decisions.
+The schema numbers identify distinct formats. They are tested for equality.
+
+Initialize a fresh private home and empty checkpoint directory. Review
+actor identities, grants and policies under the new owner. No earlier
+receipt or role is a grant in the new installation. The controller can
+check compatible `record/3` method exports independently of access to the
+original store. Preserve the original decisions separately.
 
 ## Moving from 0.8.0 to 0.8.1
 

@@ -86,7 +86,7 @@ writer finish recovery before retrying. Never remove journals by hand.
 
 ## State and failure handling
 
-The controller locks a private directory, requires schema 801 and uses SQLite
+The controller locks a private directory, requires schema 9 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -95,6 +95,49 @@ options. The preview and execution fingerprints also cover resolved data
 and the installed implementation. The [command handler](../src/experiment.rs)
 checks for a receipt before planning and again inside the decision.
 Generated IDs are random 128-bit values.
+
+### Actor management and governance
+
+The authenticated owner is the only local login. [Actor management](../src/governance/management.rs)
+records the identities it can represent and the actions authorized for each
+actor. [Policy resolution](../src/governance.rs) checks roles, current
+representation, matching restrictions and every link to a root grant.
+A grant ID names one immutable grant. The database sequence of its issue
+is the grant revision. Revocation preserves the grant and appends a separate
+record. [Administrative commands](governance.md) have their own receipts
+and reject ID collisions with experiment and direct run commands.
+
+```text
+OS principal -> installation binding -> caller and represented actor
+                                       |
+                         roles, grants, policy revisions
+                                       |
+                     protected access decision or refusal
+                            |                      |
+            local assignment and operation    prospective call review
+                            |                      |
+            recheck before method dispatch    no admission or forwarding
+                            |
+              private one-child role exchange
+```
+
+[Assignment checks](../src/governance/assignment.rs) index both
+delegation and policy revisions within the assignment transaction. The
+controller checks the request again after commit. The parent pins the
+[exchange digest](../wire/src/authority.rs) on a single local process
+invocation. The [child](../supervision/src/lib.rs) checks that digest, the
+destination module, request, identity fields and a maximum 30-second
+admission window before providing role data to the module. The reply travels
+on the dedicated output pipe with the original method binding. This trust
+model depends on the OS-protected local process and channel. A digest
+supplied on an untrusted connection would provide no sender authentication.
+
+The controller records query decisions separately from the immutable
+SQLite snapshot. It refuses access if it cannot publish the decision.
+Database writes retain their sequenced recovery log. The access log can
+grow with every query and has no automatic retention service. See
+[governance boundaries](governance.md#trace-a-decision) for the limits of
+reassessment and reporting.
 
 ### Why separate execution from publication
 
@@ -202,6 +245,7 @@ decision. Use a new run for a fresh execution.
 
 | Scope | Evidence | Remaining limit |
 | --- | --- | --- |
+| Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or in-flight control |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no mid-call preemption, remote recovery or automatic accounting |
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and pending journal refusal | One local controller, trusted storage and operator, no distributed catalog |
@@ -216,7 +260,7 @@ decision. Use a new run for a fresh execution.
 | Calculation | Both reference methods, direct and interactive paths, classification policies and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 
 These are local checks. Every run reports deployment qualification as
-`unqualified`. There is no live service enforcement, actor delegation,
+`unqualified`. There is no live service enforcement, independent agent authentication,
 independent billing, resource telemetry or automatic promotion in this release.
 A future integration must establish actual call identity, authorization,
 reservation, mediation, cancellation and settlement before claiming those
@@ -233,6 +277,6 @@ trusted computing base. Pin approved binaries and treat all author-supplied
 data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
-ablation and program records. The M8 store does not upgrade or resume them.
+ablation and program records. The M9 store does not upgrade or resume them.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

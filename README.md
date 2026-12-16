@@ -5,21 +5,21 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**0.8 adds the [experiment lifecycle](docs/experiments.md).** Freeze a
-[registered matrix](docs/catalog.md) or direct workload, run pending
-repetitions, inspect delivery and evaluation, and record findings. Receipts
-bind decisions to the local account. Recovery entries and separate integrity
-checkpoints cover database changes.
+**0.9 adds [local governance](docs/governance.md).** Register actors,
+assign roles, delegate scoped permissions and trace decisions to the
+grants and policies behind them. The controller checks access again when
+you retrieve a receipt. It refuses requirements for live revocation.
+A prospective inference or tool decision cannot start a service call.
 
-**0.8.1** adds [verified completion of an interrupted publication](docs/experiments.md#finish-an-interrupted-publication)
-and separates the stored activity graph from the local execution template.
-Use a fresh home and checkpoint directory for this version.
+Use a **fresh private home and checkpoint directory** for this version.
+Keep the original binaries, stores, seals and decision records for earlier
+installations.
 
 **Execution remains offline.** The reference methods
 perform deterministic classification and replay supplied responses, including
 Table/1 transformations. They make no model calls. Use the
-[original M8 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-8)
-for 0.8.0 stores. For the earlier service adapters, studies,
+[M8.1 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-8.1)
+for 0.8.1 stores. For the earlier service adapters, studies,
 ablations and original CLI, see the [M5 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-5).
 Keep earlier evidence and its original interpretation using the
 [historical readback guide](docs/history.md).
@@ -38,6 +38,8 @@ cargo build --release --locked --target wasm32-unknown-unknown -p method-classif
 
 ## Choose a workflow
 
+- [Grant access to one experiment](docs/governance.md#grant-access-to-one-experiment)
+  and inspect the effects of revocation.
 - [Start and inspect an experiment](docs/experiments.md#start-and-inspect)
   to track every included repetition, retries, evidence gaps and charges.
 - [Preview a registered configuration](docs/catalog.md#preview-and-run-a-registered-workload)
@@ -69,7 +71,7 @@ python -I -B tools/audit_method.py "$private/export" --expect SEAL
 The [label definition](examples/labels/plan.json) uses nearest-example
 prediction. To replay the [table example](examples/tables/plan.json), bind
 `table.1` to `method_table.wasm` and use both files under `examples/tables`.
-Give each export a fresh destination.
+Give each export a fresh destination beside the controller home.
 
 **Protect the profile, home and export.** Bind only independently reviewed
 modules. The generated profile grants all roles to the same module in separate
@@ -121,7 +123,10 @@ python -I -B -m unittest discover -s tests -v
 The suite compiles a standalone fixture against the shared messages and checks
 the frozen release binary, storage, permission boundaries, malformed replies,
 interruption and offline verification. Catalog tests cover atomic registration,
-read-only resolution, drift, scoped reviews and incompatible operations. It opens a test listener on loopback
+read-only resolution, drift, scoped reviews and incompatible operations.
+Governance tests cover delegation, replay, access restrictions, revocation
+and the distinction between call review and dispatch. The method suite
+opens a test listener on loopback
 to detect unexpected access. No provider or VM is needed.
 
 Licensed under [Apache 2.0](LICENSE).

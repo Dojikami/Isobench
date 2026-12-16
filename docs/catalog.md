@@ -78,7 +78,15 @@ implement metrics or trigger service calls.
 Keep sensitive material outside definitions. Settings, examples and task
 inputs are visible to authorized readers. Opaque method data may be included
 in a preview, snapshot or export. Never put credentials in these files.
-Keep protected answers in the separate `--key` input.
+Keep protected answers in the separate `--key` input. The controller rejects
+common credential field names in logical definitions and accepts a
+`credential_ref` only as a logical identifier. It cannot detect arbitrary
+secrets in opaque payloads. Review data before submission.
+
+[Catalog access](governance.md#roles-and-scopes) requires `catalog_write`
+for registration and `catalog_read` for listing, inspection and resolution.
+A preview leaves the registry and experiment records unchanged. The
+controller writes a separate protected access decision for each check.
 
 ## Resolve configuration
 
