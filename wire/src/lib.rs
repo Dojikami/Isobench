@@ -1,4 +1,6 @@
 //! Logical method messages. The guest macro below implements one transport.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod commands;
 mod decode;
 use anyhow::{Result, ensure};
 pub use decode::decode;
