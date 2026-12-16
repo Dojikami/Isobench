@@ -1,4 +1,4 @@
-//! Shared, data-only method ABI. No native extension API.
+//! Logical method messages. The guest macro below implements one transport.
 mod decode;
 use anyhow::{Result, ensure};
 pub use decode::decode;

@@ -59,11 +59,18 @@ pub enum Event {
     },
     Checked {
         agrees: bool,
+        independence: Independence,
     },
     Failure {
         reason: Failure,
     },
     Cancelled,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Independence {
+    // Even distinct hashes could be builds of the same implementation.
+    NotEstablished,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,7 +89,7 @@ pub enum Stage {
     Assessing,
     Assessed,
     Checking,
-    Verified,
+    Agreed,
     Disputed,
     Failed,
     Cancelled,
@@ -169,7 +176,7 @@ impl Record {
     pub fn verify(&self) -> Result<Stage> {
         use Stage::*;
         ensure!(
-            self.schema == "record/2"
+            self.schema == "record/3"
                 && valid_id(&self.run)
                 && valid_id(&self.command)
                 && self.log.len() <= 6,
@@ -217,9 +224,9 @@ impl Record {
                     assessment.validate(s, seal)?;
                     Assessed
                 }
-                Event::Checked { agrees } if stage == Checking => {
+                Event::Checked { agrees, .. } if stage == Checking => {
                     if *agrees {
-                        Verified
+                        Agreed
                     } else {
                         Disputed
                     }
@@ -244,7 +251,7 @@ impl Record {
             }
         });
         let outcome = match stage {
-            Stage::Verified => "checked",
+            Stage::Agreed => "agreed",
             Stage::Disputed => "disputed",
             _ => "unverified",
         };
@@ -254,7 +261,8 @@ impl Record {
             "execution":if self.submission().is_some(){"sealed"}else if failure.is_some(){"failed"}else{"no_submission"},
             "items":self.submission().map(|(s,_)|s.items.iter().map(|x|(&x.task,x.state)).collect::<Vec<_>>()),
             "assessment":self.assessment().map(|a|a.findings.iter().map(|x|(&x.task,x.verdict)).collect::<Vec<_>>()),
-            "recorded_semantics":outcome,"deployment":"unqualified"}),
+            "recorded_semantics":outcome,"implementation_independence":Independence::NotEstablished,
+            "same_assessor_checker_binary":self.definition.pins.roles[&Role::Assessor]==self.definition.pins.roles[&Role::Checker],"deployment":"unqualified"}),
         )
     }
     pub fn recheck(&self, install: &Installation) -> Result<bool> {

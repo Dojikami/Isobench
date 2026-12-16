@@ -74,7 +74,9 @@ An export includes protected inputs. Keep its expected digest separately.
 Pass `--home` or set `ISOBENCH_HOME` for stateful commands. Execution, planning,
 resumption and method reports need `--profile`. Inspect the returned JSON even
 when the command succeeds. A persisted failure is a valid record.
-`stage: verified` means the checker agreed with the assessment. A task can
+`stage: agreed` records semantic agreement. Neither a separate process nor a
+different binary establishes implementation independence. The Python audit
+produces a separate receipt for independent replay of the reference calculations. A task can
 still fail or be inconclusive. The recorded conclusion, current
 `semantic_recheck`, byte integrity and deployment qualification are separate.
 

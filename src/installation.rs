@@ -13,6 +13,8 @@ use wire::{Output, ROLES, Request, Role, digest, hash, id};
 #[serde(deny_unknown_fields)]
 struct Profile {
     schema: String,
+    contract: String,
+    mechanism: Mechanism,
     method: String,
     checker_key: bool,
     roles: BTreeMap<Role, Module>,
@@ -24,9 +26,19 @@ struct Module {
     sha256: String,
 }
 
+/// The installation selects the runner. Nothing in a logical method
+/// request can opt into a more privileged mechanism.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Mechanism {
+    #[serde(rename = "restricted-wasm/1")]
+    RestrictedWasm,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Pins {
+    pub contract: String,
+    pub mechanism: Mechanism,
     pub method: String,
     pub roles: BTreeMap<Role, String>,
     pub checker_key: bool,
@@ -34,7 +46,8 @@ pub struct Pins {
 impl Pins {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            id(&self.method)
+            self.contract == "method/1"
+                && id(&self.method)
                 && self.roles.len() == ROLES.len()
                 && self.roles.values().all(|sha| sha.len() == 64
                     && sha
@@ -54,7 +67,7 @@ impl Installation {
     pub fn load(path: &Path) -> Result<Self> {
         let profile: Profile = wire::decode(&evidence::bytes(path)?)?;
         ensure!(
-            profile.schema == "installation/1",
+            profile.schema == "installation/2",
             "unsupported installation"
         );
         let root = path.parent().context("no installation root")?;
@@ -65,6 +78,8 @@ impl Installation {
             roles.insert(role, entry.sha256);
         }
         let pins = Pins {
+            contract: profile.contract,
+            mechanism: profile.mechanism,
             method: profile.method,
             roles,
             checker_key: profile.checker_key,
@@ -86,7 +101,9 @@ impl Installation {
         for role in ROLES {
             let code = self.code(role)?;
             if reviewed.insert(&self.pins.roles[&role]) {
-                supervision::inspect(&code, &self.pins.method)?;
+                match self.pins.mechanism {
+                    Mechanism::RestrictedWasm => supervision::inspect(&code, &self.pins.method)?,
+                }
             }
         }
         Ok(())
@@ -97,6 +114,8 @@ impl Installation {
             "invocation mismatch"
         );
         let code = self.code(r.binding.role)?;
-        supervision::launch(&code, r)
+        match self.pins.mechanism {
+            Mechanism::RestrictedWasm => supervision::launch(&code, r),
+        }
     }
 }

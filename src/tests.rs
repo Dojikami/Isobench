@@ -8,6 +8,8 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     let mut db = Store::open(tmp.path(), true).unwrap();
     let method = String::from("synthetic.1");
     let pins = Pins {
+        contract: "method/1".into(),
+        mechanism: installation::Mechanism::RestrictedWasm,
         method: method.clone(),
         roles: ROLES.into_iter().map(|r| (r, "e".repeat(64))).collect(),
         checker_key: false,
@@ -25,7 +27,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
         controller: "d".repeat(64),
     };
     let r = Record {
-        schema: "record/2".into(),
+        schema: "record/3".into(),
         run: id(),
         command: id(),
         fingerprint: digest(&definition).unwrap(),

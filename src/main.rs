@@ -140,7 +140,10 @@ fn finish(r: &Record, op: &str, output: Output) -> Result<Event> {
             assessment.validate(s, seal)?;
             Event::Assessed { assessment }
         }
-        Output::Checked(agrees) => Event::Checked { agrees },
+        Output::Checked(agrees) => Event::Checked {
+            agrees,
+            independence: record::Independence::NotEstablished,
+        },
         Output::Rejected => Event::Failure {
             reason: Failure::Rejected,
         },
@@ -197,7 +200,7 @@ fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
     if let Some(p) = profile {
         let install = Installation::load(p)?;
         ensure!(record.recheck(&install)?, "method verification disagreed");
-        result["semantic_recheck"] = json!("checked");
+        result["semantic_recheck"] = json!("agreed");
     }
     Ok(result)
 }
@@ -218,7 +221,7 @@ fn run(cli: Cli) -> Result<Value> {
                 .map(|r| (r, json!({"file":path,"sha256":sha})))
                 .collect();
             Ok(
-                json!({"schema":"installation/1","method":method,"roles":roles,"checker_key":checker_key}),
+                json!({"schema":"installation/2","contract":"method/1","mechanism":installation::Mechanism::RestrictedWasm,"method":method,"roles":roles,"checker_key":checker_key}),
             )
         }
         Command::Plan(inputs) => {
@@ -249,7 +252,7 @@ fn run(cli: Cli) -> Result<Value> {
                 return old.summary(old.verify()?);
             }
             let r = Record {
-                schema: "record/2".into(),
+                schema: "record/3".into(),
                 run: id(),
                 command,
                 definition,

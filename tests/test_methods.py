@@ -134,14 +134,16 @@ class Methods(unittest.TestCase):
         self.assertEqual(seal, result["record_sha"])
         self.assertEqual(rec["semantic_recheck"], "unverified")
         self.cli("check", folder, "--expect", "0"*64, plain=True, ok=False)
-        self.assertEqual(self.cli("check", folder, "--expect", seal)["semantic_recheck"], "checked")
+        self.assertEqual(self.cli("check", folder, "--expect", seal)["semantic_recheck"], "agreed")
         return folder, seal
 
     def test_copy_and_wrong_bytes(self):
         for data, state in [([0, 255], "pass"), ([255, 0], "fail")]:
             r = self.start(fixture([task("copy", {"bin": data})]), keys(copy=[[0, 255]]))
             self.assertEqual(r["assessment"], [["copy", state]])
-            self.assertEqual(r["stage"], "verified")
+            self.assertEqual(r["stage"], "agreed")
+            self.assertTrue(r["same_assessor_checker_binary"])
+            self.assertEqual(r["implementation_independence"], "not_established")
             self.assertEqual(self.cli("report", r["run"])["view"]["data"]["counts"], [1, 1])
             self.export(r)
 
@@ -190,7 +192,7 @@ class Methods(unittest.TestCase):
         for fault, state in [("target", "failed"), ("misgrade", "disputed"), ("forge", "failed"), ("spin", "failed")]:
             result = self.start(fixture([task("x", {"a": [0]})], fault=fault), keys(x=[[0]]))
             self.assertEqual(result["stage"], state, fault)
-            self.assertNotEqual(result["recorded_semantics"], "checked")
+            self.assertNotEqual(result["recorded_semantics"], "agreed")
 
     def test_checker_and_reader_unavailable(self):
         copy = self.root / "selected.wasm"
@@ -247,7 +249,7 @@ class Methods(unittest.TestCase):
         self.start(p, keys(), *cmd, ok=False)
         self.start(p, k, "--expect", "0"*64, ok=False)
         done = self.cli("resume", result["run"])
-        self.assertEqual(done["stage"], "verified")
+        self.assertEqual(done["stage"], "agreed")
         self.assertEqual(self.cli("resume", result["run"]), done)
         self.cli("export", result["run"], self.root / "unsafe", ok=False)
         cancelled = self.start(p, k, "--steps", "0")
@@ -271,7 +273,7 @@ class Methods(unittest.TestCase):
             for t, answers in zip(p["tasks"], replies):
                 t["input"]["replies"] = answers
             result = self.start(p, k)
-            self.assertEqual(result["stage"], "verified")
+            self.assertEqual(result["stage"], "agreed")
             folder, seal = self.export(result)
             self.assertEqual(audit(folder, seal)["events"], calls)
         p["tasks"][0]["input"]["replies"].append("extra")
@@ -280,9 +282,13 @@ class Methods(unittest.TestCase):
     def test_table_replay_and_resealed_intermediate_change(self):
         p, k = self.reference("tables")
         result = self.start(p, k)
-        self.assertEqual(result["stage"], "verified")
+        self.assertEqual(result["stage"], "agreed")
         folder, seal = self.export(result)
-        self.assertEqual(audit(folder, seal)["events"], 3)
+        receipt = audit(folder, seal)
+        self.assertEqual(receipt["events"], 3)
+        self.assertEqual(receipt["verification"], "independent_reference_replay")
+        self.assertEqual(receipt["record_sha"], seal)
+        self.assertEqual(self.cli("show", result["run"])["implementation_independence"], "not_established")
         file = folder / "record.json"
         record = json.loads(file.read_bytes())
         record["log"][1]["submission"]["events"][0]["data"]["feedback"][1] = []

@@ -1,7 +1,10 @@
 # Install a workload method
 
-The public boundary consists of versioned JSON messages and an import-free
-WebAssembly interface. The controller depends on [wire](../wire/src/lib.rs)
+The logical contract consists of versioned JSON messages. Task definitions,
+requests and replies are independent of the execution mechanism. The only
+runner available here is `restricted-wasm/1`. Its byte interface is specific to
+that runner. A future native or VM runner could carry the same logical messages
+under its own approved isolation policy. Neither runner is implemented. The controller depends on [wire](../wire/src/lib.rs)
 and [supervision](../supervision/src/lib.rs). Methods depend on the messages
 and their own libraries. Start with the [standalone fixture](../tests/fixture/src/lib.rs)
 or a [reference implementation](../methods/classification/src/lib.rs).
@@ -16,7 +19,7 @@ or a [reference implementation](../methods/classification/src/lib.rs).
    exports the byte interface for a function taking `&Request` and returning
    `anyhow::Result<Output>`. A handler error becomes a generic rejection.
 3. Review code and dependencies. Use `bind METHOD MODULE` to emit an
-   `installation/1` JSON file. Set each of the five role entries to an
+   `installation/2` JSON file. Set each of the five role entries to an
    approved file and its SHA-256. Relative paths resolve beside this file.
    Keep the binding under operator control and outside experiment inputs.
    Each invocation rechecks the exact bytes before loading them. Moving an
@@ -25,7 +28,7 @@ or a [reference implementation](../methods/classification/src/lib.rs).
    deliberately altered evidence. Record the supported scope. A module hash
    establishes identity only.
 
-### WebAssembly interface
+### Restricted WebAssembly interface
 
 Use one exported 32-bit `memory` and three exported functions. No host import,
 including WASI, is permitted. The host runs a fresh instance on every call.

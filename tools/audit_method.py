@@ -117,7 +117,7 @@ def audit(folder, seal):
     r = json.loads(data, object_pairs_hook=unique)
     d = r["definition"]
     p = d["plan"]
-    need(r["schema"] == "record/2" and p["schema"] == "workload/2" and digest(d) == r["fingerprint"])
+    need(r["schema"] == "record/3" and p["schema"] == "workload/2" and digest(d) == r["fingerprint"])
     need(d["pins"]["method"] == p["method"] and d["pins"]["checker_key"] is True)
     work, sealed, judge, assessed, check, checked = r["log"]
     need([e["event"] for e in r["log"]] == ["start", "seal", "start", "assessed", "start", "checked"])
@@ -145,8 +145,11 @@ def audit(folder, seal):
         findings.append(dict(task=label, verdict="pass" if passed else "fail", detail=detail))
     same(sub, expected, "execution mismatch")
     same(a, dict(target=target, findings=findings), "evaluation mismatch")
-    need(checked["agrees"] is True)
-    return dict(method=p["method"], tasks=len(findings), events=len(expected["events"]), semantic_recheck="checked")
+    need(checked == {"event": "checked", "agrees": True, "independence": "not_established"})
+    need(checked["agrees"] is True and d["pins"]["contract"] == "method/1")
+    return dict(method=p["method"], tasks=len(findings), events=len(expected["events"]), semantic_recheck="agreed",
+                verification="independent_reference_replay", record_sha=seal,
+                scope="execution_and_assessment", auditor="python-reference/1")
 
 
 if __name__ == "__main__":

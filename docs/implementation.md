@@ -36,6 +36,16 @@ The arrows between stages denote data transfers through the controller.
 There is no shared mutable workspace between roles. See the
 [method contract](methods.md) for rights, limits and wire shapes.
 
+### Agreement and implementation independence
+
+In `record/3`, a checked event records agreement or disagreement and explicitly
+marks implementation independence as `not_established`. The installation pins
+the logical contract separately from the mechanism. Even distinct binaries
+could share the same algorithm or defect. The Python auditor implements the
+two reference calculations separately and emits a receipt tied to the record
+digest. Its scope excludes installation, deployment and sensor behavior. It
+never changes the run's recorded decision.
+
 ## State and failure handling
 
 The controller locks a private directory, requires schema 6 and uses SQLite
