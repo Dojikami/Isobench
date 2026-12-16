@@ -14,10 +14,25 @@ struct Work {
     evaluation: ActivityId,
 }
 fn work(db: &Connection, run: &str) -> Result<Option<Work>> {
-    let row:Option<(String,String,String)>=db.query_row(
-        "SELECT x.experiment,x.activity,v.activity FROM executions x JOIN evaluations v ON v.source_run=x.id WHERE x.id=?",
-        [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    row.map(|(e, w, v)| {
+    // An execution with an unsupported template must never fall through to
+    // standalone execution. Only this pair can authorize local role calls.
+    let row = db.query_row(
+        "SELECT x.experiment,x.activity,v.activity,
+            w.kind='workload' AND w.required AND w.deliverable='published_submission'
+            AND a.kind='evaluation' AND a.required AND a.deliverable='checked_assessment_or_documented_gap'
+            AND NOT EXISTS(SELECT 1 FROM dependencies WHERE activity=w.id)
+            AND EXISTS(SELECT 1 FROM dependencies WHERE activity=a.id AND predecessor=w.id)
+            AND NOT EXISTS(SELECT 1 FROM dependencies WHERE activity=a.id AND predecessor<>w.id)
+         FROM executions x
+         LEFT JOIN activities w ON w.id=x.activity
+         LEFT JOIN evaluations v ON v.source_run=x.id
+         LEFT JOIN activities a ON a.id=v.activity WHERE x.id=?",
+        [run], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,
+                      r.get::<_,Option<String>>(2)?, r.get::<_,Option<bool>>(3)?))
+    ).optional()?;
+    row.map(|(e, w, v, supported)| {
+        ensure!(supported == Some(true), "unsupported_activity_template");
+        let v = v.context("missing evaluation")?;
         Ok(Work {
             experiment: e.parse().map_err(anyhow::Error::msg)?,
             work: w.parse().map_err(anyhow::Error::msg)?,
@@ -111,16 +126,7 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
     };
     if matches!(event, Event::Start { .. }) {
         if role != Role::Executor {
-            let satisfied: bool = tx.query_row(
-                "SELECT COUNT(*)>0 AND MIN(a.state='completed') FROM dependencies d
-                JOIN activities a ON a.id=d.predecessor WHERE d.activity=?",
-                [a.as_str()],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                satisfied && state(tx, &w.work)? == "completed",
-                "publication_required"
-            );
+            ensure!(state(tx, &w.work)? == "completed", "publication_required");
         }
         if role == Role::Checker {
             ensure!(state(tx, a)? == "finalizing", "missing assessment");
@@ -396,4 +402,151 @@ pub fn drive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn activity(
+        db: &Connection,
+        experiment: &str,
+        id: &str,
+        kind: &str,
+    ) -> rusqlite::Result<usize> {
+        db.execute(
+            "INSERT INTO activities(id,experiment,kind,funding,required,deliverable)
+             VALUES(?,?,?,'review',1,'document')",
+            params![id, experiment, kind],
+        )
+    }
+
+    #[test]
+    fn activity_graph_is_independent_of_the_local_pair() {
+        let (tmp, mut store, e, r) = super::super::tests::pending();
+        let tx = store.db.transaction_with_behavior(Immediate).unwrap();
+        let local = work(&tx, &r.run).unwrap().unwrap();
+        let (left, right, report, review) = (id(), id(), id(), id());
+        for (key, kind) in [
+            (&left, "analysis.1"),
+            (&right, "analysis.1"),
+            (&report, "report"),
+            (&review, "review"),
+        ] {
+            activity(&tx, e.as_str(), key, kind).unwrap();
+        }
+        for kind in ["", ".hidden", "bad kind", "a\0b", &"a".repeat(97)] {
+            assert!(activity(&tx, e.as_str(), &id(), kind).is_err());
+        }
+        let edge = |a: &str, b: &str| {
+            tx.execute(
+                "INSERT INTO dependencies VALUES(?,?,?)",
+                params![e.as_str(), a, b],
+            )
+        };
+        edge(&left, local.evaluation.as_str()).unwrap();
+        edge(&right, local.evaluation.as_str()).unwrap();
+        edge(&report, &left).unwrap();
+        edge(&report, &right).unwrap();
+        edge(&review, &report).unwrap();
+        assert!(edge(&review, &review).is_err());
+        assert!(edge(&report, &left).is_err());
+        assert!(
+            edge(&left, &review)
+                .unwrap_err()
+                .to_string()
+                .contains("dependency cycle")
+        );
+        assert!(
+            tx.execute(
+                "UPDATE dependencies SET predecessor=? WHERE activity=?",
+                params![review, left]
+            )
+            .is_err()
+        );
+        let other = id();
+        tx.execute(
+            "INSERT INTO experiments VALUES(?,'active',1,'second',NULL)",
+            [&other],
+        )
+        .unwrap();
+        let foreign = id();
+        activity(&tx, &other, &foreign, "analysis.1").unwrap();
+        assert!(edge(&left, &foreign).is_err());
+        assert!(edge(&foreign, &left).is_err());
+        store.history.commit(tx, "fixture.graph").unwrap();
+        drop(store);
+
+        let store = Store::open(tmp.path(), false).unwrap();
+        let view = query::inspect(&store, &e, false).unwrap();
+        assert_eq!(view["activities"].as_array().unwrap().len(), 6);
+        assert_eq!(view["dependencies"].as_array().unwrap().len(), 6);
+        assert_eq!(view["open_deliverables"].as_array().unwrap().len(), 6);
+        assert_eq!(view["operations"], json!([]));
+        assert!(work(&store.db, &r.run).unwrap().is_some());
+    }
+
+    #[test]
+    fn unsupported_templates_cannot_authorize_dispatch_or_fall_back() {
+        let (_tmp, mut store, e, r) = super::super::tests::pending();
+        for change in [
+            "kind",
+            "missing_edge",
+            "extra_input",
+            "work_input",
+            "missing_evaluation",
+        ] {
+            let tx = store.db.transaction_with_behavior(Immediate).unwrap();
+            let pair = work(&tx, &r.run).unwrap().unwrap();
+            let input = id();
+            activity(&tx, e.as_str(), &input, "analysis.1").unwrap();
+            match change {
+                "kind" => tx.execute(
+                    "UPDATE activities SET kind='analysis.1' WHERE id=?",
+                    [pair.work.as_str()],
+                ),
+                "missing_edge" => tx.execute("DELETE FROM dependencies", []),
+                "missing_evaluation" => tx.execute("DELETE FROM evaluations", []),
+                _ => {
+                    let target = if change == "extra_input" {
+                        pair.evaluation
+                    } else {
+                        pair.work
+                    };
+                    tx.execute(
+                        "INSERT INTO dependencies VALUES(?,?,?)",
+                        params![e.as_str(), target.as_str(), input],
+                    )
+                }
+            }
+            .unwrap();
+            assert!(
+                standalone(&tx, &r.run)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported_activity_template")
+            );
+            let mut record = r.clone();
+            let operation = id();
+            let role = Role::Executor;
+            let request_sha = digest(&record.request(role, &operation).unwrap()).unwrap();
+            record.log.push(Event::Start {
+                role,
+                operation,
+                request_sha,
+            });
+            assert!(
+                transition(&tx, &record, store.history.owner())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported_activity_template")
+            );
+            assert_eq!(
+                tx.query_row("SELECT COUNT(*) FROM assignments", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
 }

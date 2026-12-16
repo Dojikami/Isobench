@@ -41,7 +41,8 @@ CREATE TABLE planned_runs(
 ) STRICT;
 CREATE TABLE activities(
  id TEXT PRIMARY KEY, experiment TEXT NOT NULL REFERENCES experiments,
- kind TEXT NOT NULL CHECK(kind IN ('workload','evaluation')),
+ kind TEXT NOT NULL CHECK(length(CAST(kind AS BLOB)) BETWEEN 1 AND 96
+   AND instr(kind,char(0))=0 AND kind NOT GLOB '*[^A-Za-z0-9_.-]*' AND kind NOT LIKE '.%'),
  funding TEXT NOT NULL, required INTEGER NOT NULL CHECK(required IN (0,1)),
  deliverable TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','running','finalizing','completed','cancelled','failed','timed_out')),
@@ -53,11 +54,20 @@ CREATE TABLE dependencies(
  FOREIGN KEY(activity,experiment) REFERENCES activities(id,experiment),
  FOREIGN KEY(predecessor,experiment) REFERENCES activities(id,experiment)
 ) STRICT;
--- Only an evaluation can depend on workload execution in this contract.
-CREATE TRIGGER typed_dependency BEFORE INSERT ON dependencies
-WHEN (SELECT kind FROM activities WHERE id=NEW.activity)<>'evaluation' OR
-     (SELECT kind FROM activities WHERE id=NEW.predecessor)<>'workload'
-BEGIN SELECT RAISE(ABORT,'invalid dependency'); END;
+-- The graph belongs to the experiment. Execution templates constrain their
+-- own supported subgraphs. Edges are inserted whole, never retargeted.
+CREATE TRIGGER acyclic_dependency BEFORE INSERT ON dependencies
+WHEN EXISTS (
+  WITH RECURSIVE ancestors(id) AS (
+    SELECT NEW.predecessor
+    UNION
+    SELECT d.predecessor FROM dependencies d JOIN ancestors a ON d.activity=a.id
+  )
+  SELECT 1 FROM ancestors WHERE id=NEW.activity
+)
+BEGIN SELECT RAISE(ABORT,'dependency cycle'); END;
+CREATE TRIGGER immutable_dependency BEFORE UPDATE ON dependencies
+BEGIN SELECT RAISE(ABORT,'immutable dependency'); END;
 CREATE TABLE executions(
  id TEXT PRIMARY KEY, experiment TEXT NOT NULL, planned TEXT NOT NULL,
  predecessor TEXT UNIQUE, activity TEXT NOT NULL UNIQUE,
