@@ -1,0 +1,187 @@
+# Experiment lifecycle
+
+Use an experiment to track all planned repetitions, actual executions,
+required deliverables and findings. The direct `run` command still handles
+one isolated method invocation outside an experiment.
+
+## Start and inspect
+
+Build the [controller and reference modules](../README.md#build). Use a fresh,
+private directory for schema 8. The example uses a POSIX shell. On Windows
+use the release executable with the `.exe` suffix, set the environment
+variables for the current session and save the installation as UTF-8 without
+a byte order mark. Protect the entire directory, including recovery files.
+
+```sh
+private=$(mktemp -d)
+app=target/release/isobench
+export ISOBENCH_HOME="$private/state"
+export ISOBENCH_CHECKPOINTS="$private/checkpoints"
+roles="$private/roles.json"
+"$app" bind classification.1 target/wasm32-unknown-unknown/release/method_classification.wasm --checker-key > "$roles"
+"$app" catalog register examples/catalog/definitions.json
+"$app" --profile "$roles" plan examples/catalog/preview.json --key examples/labels/key.json
+```
+
+Check the [configuration layers and exclusions](catalog.md). Replace
+`PREVIEW` with the returned `fingerprint`. Use the same installation for
+the remainder of the experiment. A complete `workload/2` file also works
+with no catalog and creates one planned repetition.
+
+```sh
+"$app" --profile "$roles" experiment start examples/catalog/preview.json --key examples/labels/key.json --expect PREVIEW
+"$app" experiment list
+```
+
+The receipt contains `command_id`, a command fingerprint and `references`.
+Use `references.experiment` for `EXP` below. The example creates six pending
+runs. Start records the plan, repetitions, required workload and evaluation
+activities, tasks, dependencies and receipt in a single decision. The
+controller dispatches work only on resume.
+
+```sh
+"$app" experiment show EXP
+"$app" --profile "$roles" experiment resume EXP --steps 1
+"$app" experiment obligations EXP
+"$app" --profile "$roles" experiment resume EXP
+"$app" experiment show EXP
+```
+
+The first step normally leaves one run completed and its workload activity
+finalizing. Resume processes eligible runs in creation order. An ordinary
+successful run takes four steps for execution, publication, assessment and
+checker agreement. The default is 32 steps per command, with a maximum of
+256. Repeat with a **new command ID** while required deliverables remain.
+There is no background scheduler. A resume receipt acknowledges acceptance.
+Use `experiment show` for current outcomes and outstanding work.
+
+Inspect a particular `run` from the summary using `show RUN` or
+`--profile "$roles" report RUN` once the method record exists.
+[Export and verify](../README.md#run-an-example) a published handoff as
+before. A single-run export omits the surrounding investigation, its
+findings, obligations and recovery history.
+
+## Interpret the records
+
+| Record | Meaning |
+| --- | --- |
+| Planned run | One experiment, plan revision, combination and repetition. Excluded rows have no runs. |
+| Run | One actual execution. A retry has a new ID, the same planned run and a predecessor. Execution completion is independent of task verdicts. |
+| Task attempt | A produced item establishes one attempt under this bounded handoff. A skip, blocked item or missing evidence cannot establish another attempt. Selection follows successful publication. |
+| Activity | A required deliverable, funding reference and lifecycle. A workload must publish its submission. Its dependent evaluation must record a checked assessment or a documented evidence gap. |
+| Assignment | The local supervisor's scope for one activity and ownership sequence. This release has one local supervisor and no transfers. |
+| Operation | One role invocation with an initiator, request digest, assignment, execution and reconciliation state, and zero or more task references. A batch call still has one ID. |
+
+A run can be `completed` while its workload activity is `finalizing`.
+If publication then fails, that activity becomes `failed`. Evaluation records
+an inconclusive result with a gap. The controller never supplies invented
+task verdicts. A failed evaluator or checker leaves the method unverified.
+`agreed` means semantic agreement only. The Python reference auditor
+independently checks the two reference calculations, outside the controller.
+
+## Retry, cancel or conclude
+
+Run these commands only when they match the intended decision.
+
+- `experiment retry EXP RUN` creates a pending successor once the predecessor's
+  required activities and operations have closed. Each run has at most one
+  direct successor. Resume again to execute it.
+- `experiment cancel EXP` closes outstanding activities and pending runs.
+  It preserves terminal states, published evidence, attempts and charges.
+  The single writer processes cancellation between commands. It cannot
+  preempt an invocation already holding the writer lock. For close control,
+  use short resume batches.
+- `experiment conclude EXP --findings "Your findings and limitations"`
+  requires nonblank findings and terminal required activities. It records
+  findings and the concluded state together. Include evidence gaps and
+  limitations of any incomplete accounting. Cancelled or concluded
+  experiments cannot be resumed or retried.
+
+Use `--work-funding` and `--evaluation-funding` at start to select separate
+reference labels. Defaults are `local-work` and `local-evaluation`.
+They identify intended funding only. There is no budget reservation,
+authority delegation, service billing or settlement enforcement here.
+
+A trusted local operator can record a reported outstanding charge using
+`experiment charge EXP OPERATION --source ID --unit UNIT --amount COUNT`.
+Use a unique report ID and a positive decimal integer in the stated unit.
+`experiment obligations EXP` lists open charges, unresolved operations and
+required deliverables. Record an external reconciliation with
+`experiment settle EXP OBLIGATION --evidence SHA256`. This records the
+operator's reference without moving money or verifying the external
+settlement. Late changes update the revision and accounting view and leave
+recorded findings intact.
+
+## Recover command outcomes
+
+The controller binds the installation to the effective local OS account
+and the protected installation lock. Keep paths and the checkpoint location
+stable. Each mutation under `experiment` accepts `--command-id` with 32
+lowercase hexadecimal characters. Otherwise the CLI generates a random
+128-bit ID, prints it to stderr and saves a private hint in `requests/`.
+A hint alone cannot prove acceptance. Use `command get ID` to retrieve
+the receipt after a lost response.
+
+The controller looks up the authenticated caller and command ID before
+loading the installed method or resolving the catalog. An identical
+redelivery returns the original references without repeating execution.
+Changed inputs under the same ID produce `command_conflict`. Use the same
+input contents, protected key, options and ID for redelivery. A new resume
+after a known interruption uses a fresh command ID. An issued local
+operation with no surviving reply is recorded as interrupted. The
+import-free runner has no external service effects to reconcile.
+
+For a local client, `command submit` accepts one four-byte big-endian length
+and one UTF-8 JSON object on stdin. It returns one framed JSON response.
+For example, a client can encode the following request after replacing both
+illustrative IDs with its own command ID and an actual experiment ID.
+
+```json
+{
+  "command_id": "1234567890abcdef1234567890abcdef",
+  "request": {
+    "schema": "experiment.resume/1",
+    "experiment": "abcdef1234567890abcdef1234567890",
+    "steps": 1
+  }
+}
+```
+
+See the [wire types](../wire/src/commands.rs) for all requests.
+The maximum frame is 1 MiB. Canonical SHA-256 fingerprints use UTF-16
+object key order and a restricted JSON number domain of exact integers
+from −9007199254740991 through 9007199254740991. Encode exact decimal values
+and wider counters as strings where accepted. Depth is limited to 48.
+Unknown versions, fields, duplicate keys and delegation are rejected.
+The client cannot supply a caller identity, executable path or credential
+binding through the protocol.
+
+## Verify the installation
+
+Run `integrity` to verify the current database against its recovery entries
+and checkpoints. Use `integrity --snapshot NEW_FILE` to create and verify
+a consistent SQLite backup in a separate private location. Keep the
+returned checkpoint, original controller, role files and evidence separately.
+A database snapshot alone cannot restore the installation.
+
+Each decision includes the caller, sequence, preceding digest, decision and
+ordered row changes, including before and after digests and recovery values.
+The controller archives the entry in `recovery/` and writes a separate,
+create-only, read-only checkpoint before success or dependent dispatch.
+Recovery entries can include **protected evaluation inputs**. Restrict
+access to them just as for the database.
+
+The default checkpoint directory is `checkpoints/` under the private home.
+For independent administration, set `ISOBENCH_CHECKPOINTS` before the first
+write to a dedicated empty local directory outside the database restore
+path. Use OS controls that allow creation and reading and prevent alteration
+or deletion of existing checkpoints. The example separates the paths under
+one account. Read-only files alone cannot defend against an administrator
+who can replace both stores.
+
+If the lock, binding, history, checkpoint or database disagrees, the
+controller withholds further work. An `outcome_unknown` response may mean
+a commit survived without its archive or checkpoint. Preserve the stores
+and compare with independent records before recovery. Never clear a
+checkpoint or resubmit under a new ID to bypass uncertainty. This release
+has no automated restoration, ownership transfer or remote recovery.

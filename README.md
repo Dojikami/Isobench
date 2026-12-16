@@ -5,17 +5,18 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**0.7 adds the [definition registry and configuration planner](docs/catalog.md).**
-Register versioned definitions, inspect dependencies, preview a matrix and
-run a selected combination. The registry stores logical contracts. The
-installation binds code to a supported execution mechanism.
+**0.8 adds the [experiment lifecycle](docs/experiments.md).** Freeze a
+[registered matrix](docs/catalog.md) or direct workload, run pending
+repetitions, inspect delivery and evaluation, and record findings. Receipts
+bind decisions to the local account. Recovery entries and separate integrity
+checkpoints cover database changes.
 
 **Execution remains offline.** The reference methods
 perform deterministic classification and replay supplied responses, including
 Table/1 transformations. They make no model calls. Use a **new private
-controller directory**. Use the [M6 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-6)
-for the previous store and agreement records. For live adapters, automated
-matrix execution, studies, ablations and the original CLI, see the [M5 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-5).
+controller directory**. Use the [M7 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-7)
+for the previous controller store. For the earlier service adapters, studies,
+ablations and original CLI, see the [M5 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-5).
 Keep earlier evidence and its original interpretation using the
 [historical readback guide](docs/history.md).
 
@@ -33,6 +34,8 @@ cargo build --release --locked --target wasm32-unknown-unknown -p method-classif
 
 ## Choose a workflow
 
+- [Start and inspect an experiment](docs/experiments.md#start-and-inspect)
+  to track every included repetition, retries, evidence gaps and charges.
 - [Preview a registered configuration](docs/catalog.md#preview-and-run-a-registered-workload)
   to inspect field origins, excluded combinations, capabilities and repetitions.
 - Use the direct example below for a complete workload with no catalog.
@@ -77,7 +80,7 @@ An export includes protected inputs. Keep its expected digest separately.
 | Operation | Behavior |
 | --- | --- |
 | `plan FILE --key KEY` | Inspect the definition and role bindings. Pass the fingerprint to `run --expect` to detect drift. |
-| `run FILE --key KEY` | Supply a unique 32-character lowercase hex `--command-id` for safe replay. Reusing it with different inputs fails. Use `--steps 0`, `1` or `2` to pause before work, after sealing or after assessment. |
+| `run FILE --key KEY` | Supply a unique 32-character lowercase hex `--command-id` for safe replay. Reusing it with changed arguments, including steps, fails. Use `--steps 0`, `1` or `2` to pause before work, after sealing or after assessment. |
 | `list` and `show RUN` | Locate runs and outstanding operations, then verify the recorded history. |
 | `resume RUN` and `cancel RUN` | Resume with the original build and bindings or cancel pending work. Only one writer operates at a time. A missing result after dispatch becomes an interrupted operation. |
 | `report RUN` | Obtain an optional method view. A reader failure leaves authoritative results intact. |
@@ -91,6 +94,11 @@ different binary establishes implementation independence. The Python audit
 produces a separate receipt for independent replay of the reference
 calculations. A task can still fail or be inconclusive. The recorded conclusion, current
 `semantic_recheck`, byte integrity and deployment qualification are separate.
+
+For an experiment, use `experiment resume EXP` and `experiment cancel EXP`.
+The standalone commands cannot advance experiment work. Inspect
+`experiment obligations EXP` before recording findings. Use `integrity`
+to check the installation and see the [recovery limits](docs/experiments.md#verify-the-installation).
 
 ## Development
 

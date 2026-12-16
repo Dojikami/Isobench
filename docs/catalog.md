@@ -39,8 +39,9 @@ Use [report, export and check](../README.md#run-an-example) as for a direct
 run. The run's `selection.preview_sha` identifies the whole preview. Its
 `fingerprint` identifies the selected execution definition. Specify each
 coordinate with more than one possible value. Repeating the same coordinate
-with a new command ID creates another run. There is no batch scheduler,
-experiment lifecycle or reservation in this release.
+with a new command ID creates another standalone run. To manage all planned
+repetitions together, use the [experiment lifecycle](experiments.md).
+Preview reserves nothing and cannot activate a service.
 
 ## Define a revision
 

@@ -4,7 +4,7 @@ Keep each implementation checkpoint coherent. Commit the behavior, regression te
 
 ## Verify a checkpoint
 
-Run the [development checks](README.md#development) and build both reference modules and the release controller. Run the direct example and the registered matrix example with a fresh private home. Export the selected results and check them with the CLI and independent reference auditor. Keep checker agreement, independent replay and deployment qualification separate. Verify historical seals with their original offline readers. Use copies for migration and recovery checks. Keep integration evidence private.
+Run the [development checks](README.md#development) and build both reference modules and the release controller. Run the direct example, the registered matrix example and the [experiment lifecycle](docs/experiments.md) with a fresh private home. Export the selected results and check them with the CLI and independent reference auditor. Keep checker agreement, independent replay and deployment qualification separate. Verify historical seals with their original offline readers. Use copies for migration and recovery checks. Keep integration evidence private.
 
 ## Verify changes proportionately
 

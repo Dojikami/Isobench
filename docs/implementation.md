@@ -86,12 +86,63 @@ writer finish recovery before retrying. Never remove journals by hand.
 
 ## State and failure handling
 
-The controller locks a private directory, requires schema 7 and uses SQLite
-WAL, FULL synchronization, foreign keys and short immediate transactions.
-Each admission binds a command ID to a fingerprint of the plan, protected
-input, pinned roles, checker grant and controller binary. A repeated command
-with a conflicting fingerprint fails. Generated IDs are random 128-bit
-values. An operator can supply a command ID before dispatch.
+The controller locks a private directory, requires schema 8 and uses SQLite
+WAL, FULL synchronization, foreign keys and immediate write transactions.
+The [local identity binding](../src/identity.rs) uses the process token's
+user SID on Windows and the effective UID on Unix. A single account owns the
+installation. The command fingerprint covers the submitted inputs and
+options. The preview and execution fingerprints also cover resolved data
+and the installed implementation. The [command handler](../src/experiment.rs)
+checks for a receipt before planning and again inside the decision.
+Generated IDs are random 128-bit values.
+
+### Why separate execution from publication
+
+```text
+command -> authenticated receipt lookup -> frozen plan and pending work
+                                              |
+                     planned repetition -> original run -> retry run
+                                              |
+                              workload activity and task records
+                                              |
+                        assignment -> operation -> sealed handoff
+                                              |
+                               run completed, work finalizing
+                                              |
+                          published submission or evidence gap
+                                              |
+                       dependent evaluation, separate funding
+                                              |
+                           terminal activities + findings
+                                              |
+                                      conclusion
+
+charge references -> original operation -> open or settled, even after conclusion
+```
+
+The [decision code](../src/experiment/decision.rs) and
+[constraints](../src/schema.sql) commit the plan, all original runs,
+tasks, required activities, dependencies and receipt together. The plan
+is stored once. Execution reconstructs the selected coordinate from this
+frozen copy. Each retry is linked to a single terminal predecessor.
+
+[Execution](../src/experiment/execution.rs) separates the sealed local
+handoff from publication. An executor reply ends the run and starts
+finalization. Publication creates a separate submission file and checks
+its digest before the activity completes. Missing required evidence yields
+a documented gap. Verification and export recheck the published bytes.
+The [inspection queries](../src/experiment/query.rs) preserve the difference
+between current obligations and the recorded findings.
+
+[Integrity checks](../src/integrity.rs) use an ordered recovery entry per
+decision and a separate checkpoint before dependent work. For the small
+single-writer deployment the controller computes deltas by scanning the
+application tables inside the write transaction and verifies history at
+open. This favors a simple reconstruction check over throughput. Large
+histories and matrices can increase lock duration substantially. Recovery
+batches are capped at 64 MiB. There is no compaction or online failover.
+
+### Local operation protocol
 
 The controller records the start of each work, assessment and verification
 operation before invoking the child. A unique index limits outstanding
@@ -120,8 +171,10 @@ decision. Use a new run for a fresh execution.
 
 | Scope | Evidence | Remaining limit |
 | --- | --- | --- |
+| Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
+| Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no mid-call preemption, remote recovery or automatic accounting |
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and pending journal refusal | One local controller, trusted storage and operator, no distributed catalog |
-| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One selected coordinate per run. No experiment scheduling or reservation |
+| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. No resource reservation |
 | Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | Service definitions are data only. No native or VM runner, provider execution, agent integration or live enforcement |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
@@ -148,6 +201,6 @@ trusted computing base. Pin approved binaries and treat all author-supplied
 data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
-ablation and program records. The M7 store does not upgrade or resume them.
+ablation and program records. The M8 store does not upgrade or resume them.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

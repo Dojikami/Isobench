@@ -1,6 +1,6 @@
 # Read historical records offline
 
-The six previous release tags preserve their source, dependency locks, tests,
+The seven previous release tags preserve their source, dependency locks, tests,
 commands and method semantics. Keep each original manifest, external seal,
 deployment record, provenance and the matching trusted executable and dependencies
 in private storage. Keep the earlier decision even if a later method disagrees.
@@ -14,6 +14,23 @@ A missing input stays missing.
 | milestone-4 | Rotated controls, matched cases and ablation reports |
 | milestone-5 | Table/1 actions, hidden trials, paired outcomes and draft reports |
 | milestone-6 | Direct offline methods with `installation/1`, schema 6 and `record/2`. The historical `verified` stage records checker agreement. |
+| milestone-7 | Catalog, selected coordinates and frozen configuration under schema 7. Method records use `record/3`. |
+
+## Moving from 0.7 to 0.8
+
+Keep the [M7 release](https://github.com/Dojikami/Isobench/tree/milestone-7)
+for its original installation, command semantics and unfinished work.
+M8 reads compatible exported `record/3` files. It refuses the schema 7
+controller directory. Preserve the old binaries, definitions, evidence and
+bindings before creating a new private home and checkpoint directory.
+
+Register the original validated definitions in dependency order. Generate a
+fresh preview and check the installation identity. Command fingerprints
+now cover the entire request, including step limits. Do not reuse old command
+IDs to recreate unfinished work. A historical standalone run is never
+silently converted into a new experiment. Read the
+[checkpoint and snapshot requirements](experiments.md#verify-the-installation)
+before relying on a new installation.
 
 ## Moving from 0.6 to 0.7
 
