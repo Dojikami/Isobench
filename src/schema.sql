@@ -22,6 +22,96 @@ CREATE TRIGGER immutable_definition BEFORE UPDATE ON definitions
 BEGIN SELECT RAISE(ABORT,'immutable definition'); END;
 CREATE TRIGGER preserve_definition BEFORE DELETE ON definitions
 BEGIN SELECT RAISE(ABORT,'immutable definition'); END;
+CREATE TABLE experiments(
+ id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('active','cancelled','concluded')),
+ revision INTEGER NOT NULL, objective TEXT NOT NULL, findings TEXT,
+ CHECK((state='concluded')=(findings IS NOT NULL))
+) STRICT;
+CREATE TABLE plans(
+ experiment TEXT NOT NULL REFERENCES experiments, revision INTEGER NOT NULL,
+ preview TEXT NOT NULL, frozen BLOB NOT NULL,
+ work_funding TEXT NOT NULL, evaluation_funding TEXT NOT NULL,
+ PRIMARY KEY(experiment, revision)
+) STRICT;
+CREATE TABLE planned_runs(
+ id TEXT PRIMARY KEY, experiment TEXT NOT NULL, revision INTEGER NOT NULL,
+ combination INTEGER NOT NULL, repetition INTEGER NOT NULL,
+ FOREIGN KEY(experiment,revision) REFERENCES plans,
+ UNIQUE(experiment,revision,combination,repetition), UNIQUE(id,experiment)
+) STRICT;
+CREATE TABLE activities(
+ id TEXT PRIMARY KEY, experiment TEXT NOT NULL REFERENCES experiments,
+ kind TEXT NOT NULL CHECK(kind IN ('workload','evaluation')),
+ funding TEXT NOT NULL, required INTEGER NOT NULL CHECK(required IN (0,1)),
+ deliverable TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','running','finalizing','completed','cancelled','failed','timed_out')),
+ reason TEXT, evidence TEXT, UNIQUE(id,experiment)
+) STRICT;
+CREATE TABLE dependencies(
+ experiment TEXT NOT NULL, activity TEXT NOT NULL, predecessor TEXT NOT NULL,
+ PRIMARY KEY(activity,predecessor), CHECK(activity<>predecessor),
+ FOREIGN KEY(activity,experiment) REFERENCES activities(id,experiment),
+ FOREIGN KEY(predecessor,experiment) REFERENCES activities(id,experiment)
+) STRICT;
+-- Only an evaluation can depend on workload execution in this contract.
+CREATE TRIGGER typed_dependency BEFORE INSERT ON dependencies
+WHEN (SELECT kind FROM activities WHERE id=NEW.activity)<>'evaluation' OR
+     (SELECT kind FROM activities WHERE id=NEW.predecessor)<>'workload'
+BEGIN SELECT RAISE(ABORT,'invalid dependency'); END;
+CREATE TABLE executions(
+ id TEXT PRIMARY KEY, experiment TEXT NOT NULL, planned TEXT NOT NULL,
+ predecessor TEXT UNIQUE, activity TEXT NOT NULL UNIQUE,
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','running','completed','failed','cancelled','timed_out')),
+ UNIQUE(id,planned), CHECK(id<>predecessor), UNIQUE(id,experiment),
+ FOREIGN KEY(planned,experiment) REFERENCES planned_runs(id,experiment),
+ FOREIGN KEY(predecessor,planned) REFERENCES executions(id,planned),
+ FOREIGN KEY(activity,experiment) REFERENCES activities(id,experiment)
+) STRICT;
+CREATE UNIQUE INDEX original_run ON executions(planned) WHERE predecessor IS NULL;
+CREATE TABLE evaluations(
+ id TEXT PRIMARY KEY, experiment TEXT NOT NULL, source_run TEXT NOT NULL UNIQUE,
+ activity TEXT NOT NULL UNIQUE, target TEXT, outcome TEXT, gap TEXT,
+ FOREIGN KEY(source_run,experiment) REFERENCES executions(id,experiment),
+ FOREIGN KEY(activity,experiment) REFERENCES activities(id,experiment)
+) STRICT;
+CREATE TABLE planned_tasks(
+ run TEXT NOT NULL REFERENCES executions, task TEXT NOT NULL,
+ disposition TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(run,task)
+) STRICT;
+CREATE TABLE assignments(
+ id TEXT PRIMARY KEY, activity TEXT NOT NULL REFERENCES activities, supervisor TEXT NOT NULL,
+ scope TEXT NOT NULL, ownership INTEGER NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL,
+ reason TEXT, UNIQUE(id,activity)
+) STRICT;
+CREATE TABLE operations(
+ id TEXT PRIMARY KEY, activity TEXT NOT NULL, assignment TEXT NOT NULL UNIQUE,
+ actor TEXT NOT NULL, action TEXT NOT NULL, run TEXT NOT NULL REFERENCES executions,
+ request_sha TEXT NOT NULL, state TEXT NOT NULL, reconciliation TEXT NOT NULL,
+ FOREIGN KEY(assignment,activity) REFERENCES assignments(id,activity), UNIQUE(id,run)
+) STRICT;
+CREATE UNIQUE INDEX single_operation ON operations(state) WHERE state='running';
+CREATE TABLE operation_tasks(
+ operation TEXT NOT NULL, run TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(operation,run,task),
+ FOREIGN KEY(operation,run) REFERENCES operations(id,run),
+ FOREIGN KEY(run,task) REFERENCES planned_tasks
+) STRICT;
+CREATE TABLE attempts(
+ run TEXT NOT NULL, task TEXT NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL,
+ selected INTEGER NOT NULL CHECK(selected IN (0,1)), PRIMARY KEY(run,task,number),
+ UNIQUE(run,task,source), FOREIGN KEY(source,run,task) REFERENCES operation_tasks
+) STRICT;
+CREATE TABLE obligations(
+ id TEXT PRIMARY KEY, operation TEXT NOT NULL REFERENCES operations, source TEXT NOT NULL UNIQUE,
+ amount TEXT NOT NULL, unit TEXT NOT NULL, revision INTEGER NOT NULL, updated TEXT NOT NULL,
+ evidence TEXT
+) STRICT;
+CREATE TABLE receipts(
+ caller TEXT NOT NULL, command TEXT NOT NULL, fingerprint TEXT NOT NULL,
+ response BLOB NOT NULL, PRIMARY KEY(caller,command)
+) STRICT;
+CREATE INDEX execution_order ON executions(experiment);
+CREATE INDEX activity_owner ON activities(experiment,state);
+CREATE INDEX operation_owner ON operations(activity);
 CREATE TABLE history(
   seq INTEGER PRIMARY KEY,
   entry BLOB NOT NULL,

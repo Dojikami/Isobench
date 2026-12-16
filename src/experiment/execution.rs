@@ -1,0 +1,377 @@
+//! Execution state is independent of publication, assessment and accounting.
+use super::*;
+use crate::record::{Event, Failure, Record, Stage};
+use rusqlite::{Transaction, params};
+use wire::{
+    Role,
+    commands::{ActivityId, AssignmentId},
+    digest,
+};
+
+struct Work {
+    experiment: ExperimentId,
+    work: ActivityId,
+    evaluation: ActivityId,
+}
+fn work(db: &Connection, run: &str) -> Result<Option<Work>> {
+    let row:Option<(String,String,String)>=db.query_row(
+        "SELECT x.experiment,x.activity,v.activity FROM executions x JOIN evaluations v ON v.source_run=x.id WHERE x.id=?",
+        [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    row.map(|(e, w, v)| {
+        Ok(Work {
+            experiment: e.parse().map_err(anyhow::Error::msg)?,
+            work: w.parse().map_err(anyhow::Error::msg)?,
+            evaluation: v.parse().map_err(anyhow::Error::msg)?,
+        })
+    })
+    .transpose()
+}
+
+pub fn standalone(db: &Connection, run: &str) -> Result<()> {
+    ensure!(work(db, run)?.is_none(), "use experiment resume or cancel");
+    Ok(())
+}
+pub fn exportable(db: &Connection, run: &str) -> Result<()> {
+    if let Some(w) = work(db, run)? {
+        ensure!(
+            state(db, &w.work)? == "completed",
+            "submission not published"
+        );
+    }
+    Ok(())
+}
+fn state(db: &Connection, id: &ActivityId) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT state FROM activities WHERE id=?",
+        [id.as_str()],
+        |r| r.get(0),
+    )?)
+}
+fn advance(
+    tx: &Connection,
+    a: &ActivityId,
+    next: &str,
+    reason: Option<&str>,
+    evidence: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE activities SET state=?,reason=?,evidence=?,revision=revision+1
+        WHERE id=? AND state IN ('pending','running','finalizing')",
+            params![next, reason, evidence, a.as_str()]
+        )? == 1,
+        "closed_activity"
+    );
+    Ok(())
+}
+
+// This hook runs inside the same transaction as the authoritative record pointer.
+pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> {
+    let Some(w) = work(tx, &r.run)? else {
+        return Ok(());
+    };
+    decision::active(tx, &w.experiment)?;
+    let event = r.log.last().context("missing event")?;
+    let (role, op, request) = r
+        .log
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Start {
+                role,
+                operation,
+                request_sha,
+            } => Some((*role, operation, request_sha)),
+            _ => None,
+        })
+        .context("missing operation")?;
+    let a = if role == Role::Executor {
+        &w.work
+    } else {
+        &w.evaluation
+    };
+    let action = match role {
+        Role::Executor => "execute",
+        Role::Assessor => "assess",
+        Role::Checker => "check",
+        _ => bail!("bad operation"),
+    };
+    if matches!(event, Event::Start { .. }) {
+        if role != Role::Executor {
+            ensure!(state(tx, &w.work)? == "completed", "publication_required");
+        }
+        if role == Role::Checker {
+            ensure!(state(tx, a)? == "finalizing", "missing assessment");
+        } else {
+            ensure!(state(tx, a)? == "pending", "activity_started");
+            advance(tx, a, "running", None, None)?;
+        }
+        if role == Role::Executor {
+            ensure!(
+                tx.execute(
+                    "UPDATE executions SET state='running' WHERE id=? AND state='pending'",
+                    [&r.run]
+                )? == 1,
+                "run_started"
+            );
+        }
+        let assignment: AssignmentId = fresh();
+        tx.execute(
+            "INSERT INTO assignments VALUES(?,?,'local-restricted',?,1,'issued',1,NULL)",
+            params![assignment.as_str(), a.as_str(), action],
+        )?;
+        tx.execute(
+            "INSERT INTO operations VALUES(?,?,?,?,?,?,?,'running','pending')",
+            params![
+                op,
+                a.as_str(),
+                assignment.as_str(),
+                caller,
+                action,
+                r.run,
+                request
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
+            params![op, r.run],
+        )?;
+    } else {
+        let (status, reason) = match event {
+            Event::Failure {
+                reason: Failure::Deadline,
+            } => ("timed_out", "deadline"),
+            Event::Failure {
+                reason: Failure::Interrupted,
+            } => ("failed", "interrupted"),
+            Event::Failure { .. } => ("failed", "role_failed"),
+            _ => ("completed", "reply_recorded"),
+        };
+        // The import-free guest has no service effects or external funds.
+        // Interrupted computation remains failed and is never redispatched.
+        ensure!(tx.execute("UPDATE operations SET state=?, reconciliation='resolved' WHERE id=? AND state='running'",params![status,op])?==1,"operation_closed");
+        tx.execute("UPDATE assignments SET state='closed',revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![reason,op])?;
+        if role == Role::Executor {
+            ensure!(
+                tx.execute(
+                    "UPDATE executions SET state=? WHERE id=? AND state='running'",
+                    params![status, r.run]
+                )? == 1,
+                "terminal_run"
+            );
+        }
+        match event {
+            Event::Seal { submission, .. } => {
+                advance(tx, a, "finalizing", None, None)?;
+                for item in &submission.items {
+                    let disposition = serde_json::to_value(item.state)?;
+                    ensure!(
+                        tx.execute(
+                            "UPDATE planned_tasks SET disposition=? WHERE run=? AND task=?",
+                            params![disposition.as_str(), r.run, item.task]
+                        )? == 1,
+                        "unknown_task"
+                    );
+                    // The current handoff proves one attempt only for a produced item.
+                    if item.state == wire::State::Produced {
+                        tx.execute(
+                            "INSERT INTO attempts VALUES(?,?,1,?,0)",
+                            params![r.run, item.task, op],
+                        )?;
+                    }
+                }
+            }
+            Event::Assessed { assessment } => {
+                advance(tx, a, "finalizing", None, Some(&digest(assessment)?))?;
+            }
+            Event::Checked { agrees, .. } => {
+                let assessment = r.assessment().context("missing assessment")?;
+                let outcome = if !agrees {
+                    "disputed"
+                } else if assessment.findings.is_empty()
+                    || assessment
+                        .findings
+                        .iter()
+                        .all(|f| f.verdict == wire::Verdict::Inconclusive)
+                {
+                    "inconclusive"
+                } else {
+                    "assessed"
+                };
+                advance(
+                    tx,
+                    a,
+                    if *agrees { "completed" } else { "failed" },
+                    (!agrees).then_some("disagreement"),
+                    Some(&digest(assessment)?),
+                )?;
+                tx.execute(
+                    "UPDATE evaluations SET outcome=? WHERE source_run=?",
+                    params![outcome, r.run],
+                )?;
+            }
+            Event::Failure { .. } => {
+                advance(tx, a, status, Some(reason), None)?;
+                if role == Role::Executor {
+                    tx.execute(
+                        "UPDATE planned_tasks SET disposition='unknown' WHERE run=?",
+                        [&r.run],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE evaluations SET outcome='unverified',gap=? WHERE source_run=?",
+                        params![reason, r.run],
+                    )?;
+                }
+            }
+            _ => bail!("unsupported operation transition"),
+        }
+    }
+    decision::bump(tx, &w.experiment)
+}
+
+fn frozen(db: &Connection, e: &ExperimentId) -> Result<Definition> {
+    let data: Vec<u8> = db.query_row(
+        "SELECT frozen FROM plans WHERE experiment=? AND revision=1",
+        [e.as_str()],
+        |r| r.get(0),
+    )?;
+    let d: Definition = wire::decode(&data)?;
+    d.validate()?;
+    Ok(d)
+}
+pub fn validate(store: &Store, e: &ExperimentId, install: &Installation) -> Result<()> {
+    let d = frozen(&store.db, e)?;
+    ensure!(
+        d.pins == install.pins && d.controller == crate::build()?,
+        "installation_changed"
+    );
+    if let Some(selection) = &d.selection {
+        selection.current(install, &d)?;
+    }
+    install.preflight()
+}
+pub fn reconcile(store: &mut Store, e: &ExperimentId) -> Result<()> {
+    let busy:Option<String>=store.db.query_row("SELECT r.id FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=? AND r.busy=1",[e.as_str()],|r|r.get(0)).optional()?;
+    if let Some(run) = busy {
+        let mut r = store.load(&run)?;
+        store.recover(&mut r)?;
+    }
+    Ok(())
+}
+
+fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
+    let (sub, seal) = r.submission().context("no sealed submission")?;
+    let path = store
+        .root
+        .join("published")
+        .join(&r.run)
+        .join("submission.json");
+    let expected = digest(sub)?;
+    // A create-only file can survive a crash immediately before its pointer commit.
+    let result = (|| -> Result<()> {
+        if !path.try_exists()? {
+            evidence::save(&path, sub)?;
+        }
+        let copy: wire::Submission = evidence::checked(&path, &expected)?;
+        ensure!(&copy == sub, "publication_mismatch");
+        Ok(())
+    })();
+    let tx = store.db.transaction_with_behavior(Immediate)?;
+    if result.is_ok() {
+        advance(&tx, &w.work, "completed", None, Some(&expected))?;
+        tx.execute("UPDATE attempts SET selected=1 WHERE run=?", [&r.run])?;
+        tx.execute(
+            "UPDATE evaluations SET target=? WHERE source_run=?",
+            params![seal, r.run],
+        )?;
+    } else {
+        advance(&tx, &w.work, "failed", Some("publication_failed"), None)?;
+    }
+    decision::bump(&tx, &w.experiment)?;
+    store.history.commit(tx, "workload.publication")
+}
+
+fn gap(store: &mut Store, w: &Work, run: &str, reason: &str) -> Result<()> {
+    let tx = store.db.transaction_with_behavior(Immediate)?;
+    advance(&tx, &w.evaluation, "completed", Some(reason), None)?;
+    tx.execute(
+        "UPDATE evaluations SET outcome='inconclusive',gap=? WHERE source_run=?",
+        params![reason, run],
+    )?;
+    decision::bump(&tx, &w.experiment)?;
+    store.history.commit(tx, "evaluation.evidence_gap")
+}
+
+fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<bool> {
+    let next:Option<(String,u16,u16)>=store.db.query_row(
+        "SELECT x.id,p.combination,p.repetition FROM executions x JOIN planned_runs p ON p.id=x.planned
+         JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity
+         WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid LIMIT 1",
+        [e.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let Some((run, c, n)) = next else {
+        return Ok(false);
+    };
+    let w = work(&store.db, &run)?.context("unknown_run")?;
+    if !store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)",
+        [&run],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let definition = frozen(&store.db, e)?.at(c.into(), n.into())?;
+        let r = Record {
+            schema: "record/3".into(),
+            run: run.clone(),
+            command: run.clone(),
+            fingerprint: digest(&definition)?,
+            definition,
+            log: vec![],
+        };
+        store.create(&r)?;
+    }
+    let mut r = store.load(&run)?;
+    store.recover(&mut r)?;
+    match state(&store.db, &w.work)?.as_str() {
+        "finalizing" => publish(store, &w, &r)?,
+        "failed" | "timed_out" => gap(store, &w, &run, "submission_unavailable")?,
+        "completed" => {
+            let (sub, _) = r.submission().context("missing submission")?;
+            let path = store
+                .root
+                .join("published")
+                .join(&run)
+                .join("submission.json");
+            let expected: String = store.db.query_row(
+                "SELECT evidence FROM activities WHERE id=?",
+                [w.work.as_str()],
+                |r| r.get(0),
+            )?;
+            if !evidence::checked::<wire::Submission>(&path, &expected).is_ok_and(|v| &v == sub) {
+                gap(store, &w, &run, "evidence_unavailable")?;
+            } else if r.verify()?.next().is_some() {
+                crate::drive(store, r, install, Some(1))?;
+            }
+        }
+        "pending" => {
+            ensure!(r.verify()? == Stage::Pending, "execution_mismatch");
+            crate::drive(store, r, install, Some(1))?;
+        }
+        _ => bail!("reconciliation_required"),
+    }
+    Ok(true)
+}
+pub fn drive(
+    store: &mut Store,
+    e: &ExperimentId,
+    install: &Installation,
+    steps: u16,
+) -> Result<()> {
+    validate(store, e, install)?;
+    reconcile(store, e)?;
+    for _ in 0..steps {
+        if !step(store, e, install)? {
+            break;
+        }
+    }
+    Ok(())
+}

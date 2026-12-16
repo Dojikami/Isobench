@@ -1,5 +1,6 @@
 mod catalog;
 mod evidence;
+mod experiment;
 mod identity;
 mod installation;
 mod integrity;
@@ -49,6 +50,19 @@ struct Inputs {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage a frozen investigation and its activities.
+    Experiment {
+        #[arg(long, global = true)]
+        command_id: Option<wire::commands::CommandId>,
+        #[command(subcommand)]
+        action: experiment::Cli,
+    },
+    /// Retrieve a command receipt or submit one locally framed command.
+    #[command(name = "command")]
+    Receipt {
+        #[command(subcommand)]
+        action: experiment::Receipt,
+    },
     /// Verify every recovery entry, checkpoint and database row. Optionally save a new SQLite snapshot.
     Integrity {
         #[arg(long)]
@@ -186,6 +200,9 @@ fn drive(
             Ok(output) => finish(&r, &operation, output).unwrap_or(Event::Failure {
                 reason: Failure::InvalidReply,
             }),
+            Err(err) if err.is::<supervision::Deadline>() => Event::Failure {
+                reason: Failure::Deadline,
+            },
             Err(_) => Event::Failure {
                 reason: Failure::Unavailable,
             },
@@ -215,6 +232,17 @@ fn run(cli: Cli) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let store = |write| Store::open(cli.home.as_deref().context("supply --home")?, write);
     match cli.action {
+        Command::Experiment { action, command_id } => action.execute(
+            cli.home.as_deref().context("supply --home")?,
+            cli.profile.as_deref(),
+            command_id,
+        ),
+        Command::Receipt {
+            action: experiment::Receipt::Get { command_id },
+        } => experiment::get(cli.home.as_deref().context("supply --home")?, &command_id),
+        Command::Receipt {
+            action: experiment::Receipt::Submit,
+        } => unreachable!(),
         Command::Integrity { snapshot } => {
             let db = store(false)?;
             if let Some(dest) = snapshot {
@@ -292,11 +320,13 @@ fn run(cli: Cli) -> Result<Value> {
         }
         Command::Resume { run, steps } => {
             let mut db = store(true)?;
+            experiment::execution::standalone(&db.db, &run)?;
             let r = db.load(&run)?;
             drive(&mut db, r, &install()?, steps)
         }
         Command::Cancel { run } => {
             let mut db = store(true)?;
+            experiment::execution::standalone(&db.db, &run)?;
             let mut r = db.load(&run)?;
             db.recover(&mut r)?;
             ensure!(r.verify()?.next().is_some(), "no pending action");
@@ -325,7 +355,9 @@ fn run(cli: Cli) -> Result<Value> {
             include_protected,
         } => {
             ensure!(include_protected, "export requires --include-protected");
-            let r = store(false)?.load(&run)?;
+            let db = store(false)?;
+            experiment::execution::exportable(&db.db, &run)?;
+            let r = db.load(&run)?;
             ensure!(!r.verify()?.running(), "operation unresolved");
             let mut b = fs::DirBuilder::new();
             b.recursive(false);
@@ -344,6 +376,17 @@ fn run(cli: Cli) -> Result<Value> {
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(
+        cli.action,
+        Command::Receipt {
+            action: experiment::Receipt::Submit
+        }
+    ) {
+        return experiment::submit(
+            cli.home.as_deref().context("supply --home")?,
+            cli.profile.as_deref(),
+        );
+    }
     if matches!(cli.action, Command::Role) {
         return supervision::child();
     }

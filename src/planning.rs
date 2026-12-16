@@ -223,6 +223,21 @@ pub fn prepare(
         serde_json::to_vec(&key)?.len() <= 128 * 1024,
         "key too large"
     );
+    prepare_input(input, key, home, None, install, select)
+}
+
+pub fn prepare_input(
+    input: Value,
+    key: Value,
+    home: Option<&Path>,
+    store: Option<&Store>,
+    install: &Installation,
+    select: Option<(Option<usize>, Option<usize>)>,
+) -> Result<Prepared> {
+    ensure!(
+        serde_json::to_vec(&key)?.len() <= 128 * 1024,
+        "key too large"
+    );
     let controller = crate::build()?;
     let pins = install.pins.clone();
     let desc = Description::for_installation(&pins, &controller)?;
@@ -252,12 +267,15 @@ pub fn prepare(
         });
     }
     ensure!(
-        input["schema"] == "resolve/1" && bytes.len() <= 128 * 1024,
+        input["schema"] == "resolve/1" && serde_json::to_vec(&input)?.len() <= 128 * 1024,
         "unsupported or oversized resolution request"
     );
     let request: Spec = serde_json::from_value(input)?;
-    let definitions =
-        Store::catalog(home.context("supply --home for registry")?)?.resolve(&request.roots())?;
+    let definitions = match store {
+        Some(s) => s.resolve(&request.roots())?,
+        None => Store::catalog(home.context("supply --home for registry")?)?
+            .resolve(&request.roots())?,
+    };
     let mut resolution = Resolution {
         request,
         definitions,
@@ -334,4 +352,29 @@ pub fn prepare(
         preview,
         definition,
     })
+}
+
+impl Definition {
+    pub fn coordinates(&self) -> Vec<(usize, usize)> {
+        match &self.selection {
+            None => vec![(1, 1)],
+            Some(s) => s
+                .resolution
+                .combinations
+                .iter()
+                .flat_map(|r| r.repetitions.iter().map(move |n| (r.combination, *n)))
+                .collect(),
+        }
+    }
+    pub fn at(mut self, combination: usize, repetition: usize) -> Result<Self> {
+        if let Some(s) = &mut self.selection {
+            s.combination = combination;
+            s.repetition = repetition;
+            self.plan.config = serde_json::to_value(&s.selected()?.settings)?;
+        } else {
+            ensure!((combination, repetition) == (1, 1), "unknown coordinate");
+        }
+        self.validate()?;
+        Ok(self)
+    }
 }

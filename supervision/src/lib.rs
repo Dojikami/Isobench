@@ -12,6 +12,14 @@ use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 use wire::{MESSAGE, Output, Reply, Request};
 
 const MODULE_MAX: usize = 4 * 1024 * 1024;
+#[derive(Debug)]
+pub struct Deadline;
+impl std::fmt::Display for Deadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("role deadline reached")
+    }
+}
+impl std::error::Error for Deadline {}
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn interpret(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
@@ -120,7 +128,7 @@ fn exchange(code: &[u8], body: &[u8]) -> Result<Vec<u8>> {
         if start.elapsed() >= TIMEOUT {
             child.kill()?;
             child.wait()?;
-            anyhow::bail!("role deadline reached");
+            return Err(Deadline.into());
         }
         thread::sleep(Duration::from_millis(4));
     };

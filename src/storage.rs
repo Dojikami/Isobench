@@ -207,7 +207,16 @@ impl Store {
     }
     pub fn create(&mut self, record: &Record) -> Result<()> {
         ensure!(record.verify()? == Stage::Pending, "expected pending work");
-        let sha = evidence::save(&self.path(&record.run, 0), record)?;
+        let path = self.path(&record.run, 0);
+        let sha = if path.try_exists()? {
+            ensure!(
+                evidence::bytes(&path)? == serde_json::to_vec(record)?,
+                "initial snapshot mismatch"
+            );
+            digest(record)?
+        } else {
+            evidence::save(&path, record)?
+        };
         let tx = self.db.transaction_with_behavior(Immediate)?;
         tx.execute(
             "INSERT INTO runs VALUES(?,?,0,?,0)",
@@ -265,6 +274,7 @@ impl Store {
             "INSERT INTO revisions VALUES(?,?,?)",
             params![record.run, n as i64, sha],
         )?;
+        crate::experiment::execution::transition(&tx, record, self.history.owner())?;
         self.history.commit(tx, "run.transition")?;
         Ok(())
     }
