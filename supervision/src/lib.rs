@@ -69,30 +69,66 @@ pub fn child() -> Result<()> {
     ensure!(n <= MODULE_MAX, "oversized method");
     let mut code = vec![0; n];
     src.read_exact(&mut code)?;
+    let mut size = [0; 4];
+    src.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    ensure!(size <= 4096, "oversized exchange");
+    let mut envelope = vec![0; size];
+    src.read_exact(&mut envelope)?;
     let mut input = vec![];
     src.take(MESSAGE as u64 + 1).read_to_end(&mut input)?;
     ensure!(input.len() <= MESSAGE, "oversized request");
+    if !envelope.is_empty() {
+        wire::authority::Exchange::receive(
+            &envelope,
+            env::args().nth(2).as_deref(),
+            &code,
+            &input,
+            now()?,
+        )?;
+    } else {
+        ensure!(env::args().nth(2).is_none(), "missing exchange");
+    }
     let bytes = interpret(&code, &input)?;
     io::stdout().lock().write_all(&bytes)?;
     Ok(())
 }
 
+fn now() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
+/// The parent pins the envelope on a private one-child channel. Neither
+/// the envelope nor controller authority is visible inside the module.
+pub fn launch_bound(
+    code: &[u8],
+    req: &Request,
+    scope: &wire::authority::Exchange,
+) -> Result<Output> {
+    scope.verify(code, req, now()?)?;
+    let data = exchange(code, &serde_json::to_vec(req)?, &serde_json::to_vec(scope)?)?;
+    req.verify(wire::decode(&data)?)
+}
+
 /// Run only bytes loaded and digest-checked from the operator binding.
 pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
-    let data = exchange(code, &serde_json::to_vec(req)?)?;
+    let data = exchange(code, &serde_json::to_vec(req)?, &[])?;
     let reply: Reply = wire::decode(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
     req.verify(reply)
 }
 /// Check the interface in a disposable process before supplying any role data.
 pub fn inspect(code: &[u8], method: &str) -> Result<()> {
     ensure!(
-        exchange(code, &[])? == method.as_bytes(),
+        exchange(code, &[], &[])? == method.as_bytes(),
         "module revision mismatch"
     );
     Ok(())
 }
 
-fn exchange(code: &[u8], body: &[u8]) -> Result<Vec<u8>> {
+fn exchange(code: &[u8], body: &[u8], scope: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         code.len() <= MODULE_MAX && body.len() <= MESSAGE,
         "role limits exceeded"
@@ -101,10 +137,15 @@ fn exchange(code: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     let mut src = tempfile::tempfile_in(dir.path())?;
     src.write_all(&(code.len() as u32).to_be_bytes())?;
     src.write_all(code)?;
+    src.write_all(&(scope.len() as u32).to_be_bytes())?;
+    src.write_all(scope)?;
     src.write_all(body)?;
     src.rewind()?;
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("__role").env_clear().current_dir(dir.path());
+    if !scope.is_empty() {
+        cmd.arg(wire::hash(scope));
+    }
     #[cfg(windows)]
     if let Some(root) = env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
