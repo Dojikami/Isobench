@@ -324,6 +324,7 @@ class Methods(unittest.TestCase):
         docs = [
             entry("observer", "method", operation=dict(name="fixture.1", contract="method/1", input="workload/2"),
                   fields={"events": dict(type="list", default=events),
+                          "rate": dict(type="decimal", default="0.7"),
                           "window": dict(type="integer", unit="ms", default=dict(value=1, unit="ms"))}),
             entry("observe", "workload", method="observer@1", objective="Check event transfer", tasks=[],
                   metrics={"delta": "integer"}, criteria={"difference": 7}, collection={"events": True},
@@ -336,6 +337,11 @@ class Methods(unittest.TestCase):
         row = self.cli("plan", *args)["combinations"][0]
         self.assertEqual(row["settings"]["window"], {"value": 3, "unit": "ms"})
         self.assertEqual(row["origins"]["window"], "profile")
+        self.assertEqual(row["settings"]["rate"], "0.7")
+        for value in [0.7, "0.70", "-0", 2**53]:
+            save(args[0], dict(req, overrides={"rate":value}))
+            for command in [("plan",), ("run",), ("experiment","start")]:
+                self.cli(*command, *args, ok=False)
         req["overrides"] = {"window": dict(value=4, unit="ms")}
         save(args[0], req)
         preview = self.cli("plan", *args)
@@ -343,3 +349,19 @@ class Methods(unittest.TestCase):
         run = self.cli("run", *args, "--expect", preview["fingerprint"])
         self.assertEqual(run["assessment"], [[None, "pass"]])
         self.export(run)
+        self.complete_experiment(args, preview, 0)
+
+    def complete_experiment(self, args, preview, tasks):
+        start = self.cli("experiment", "start", *args, "--expect", preview["fingerprint"])
+        e = start["references"]["experiment"]
+        self.cli("experiment", "resume", e)
+        view = self.cli("experiment", "show", e)
+        self.assertEqual(len(view["tasks"]), tasks)
+        self.assertFalse(view["open_deliverables"])
+        self.assertEqual(view["runs"][0]["outcome"], "assessed")
+        self.assertEqual(len(view["operations"]), 3)
+
+    def test_table_experiment(self):
+        plan, key = self.reference("tables")
+        args = [save(self.root / "plan", plan), "--key", save(self.root / "answers", key)]
+        self.complete_experiment(args, self.cli("plan", *args), len(plan["tasks"]))

@@ -19,7 +19,9 @@ impl CatalogCommand {
         match self {
             Self::Register { file } => {
                 let data = evidence::bytes(&file)?;
-                crate::governance::validate_definition(&decode(&data)?)?;
+                let raw = decode(&data)?;
+                wire::commands::canonical(&raw)?;
+                crate::governance::validate_definition(&raw)?;
                 let defs: Vec<Definition> =
                     if data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
                         decode(&data)?
@@ -34,7 +36,7 @@ impl CatalogCommand {
                     );
                     def.references()?;
                 }
-                let mut store = Store::open(home, true)?.acting(actor)?;
+                let mut store = Store::for_write(home, actor.is_none())?.acting(actor)?;
                 store.permit("catalog_write", "*")?;
                 let tx = store
                     .db

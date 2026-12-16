@@ -2,7 +2,7 @@
 //! references. An accepted resume is never a second request for execution.
 mod decision;
 pub mod execution;
-mod query;
+pub mod query;
 use crate::{
     Inputs, Installation, evidence, planning,
     record::Definition,
@@ -64,7 +64,8 @@ pub enum Cli {
         unit: String,
         #[arg(long)]
         amount: String,
-        #[arg(long)]
+        /// Globally unique charge report identifier.
+        #[arg(long = "report-id", alias = "source")]
         source: String,
     },
     /// Record the digest of an external reconciliation receipt.
@@ -328,7 +329,8 @@ fn deliver(
     sha: &str,
     generated: bool,
 ) -> Result<Value> {
-    let mut store = Store::open(home, true)?.acting(cmd.on_behalf_of.as_deref())?;
+    let create = matches!(cmd.request, Action::Start { .. }) && cmd.on_behalf_of.is_none();
+    let mut store = Store::for_write(home, create)?.acting(cmd.on_behalf_of.as_deref())?;
     if generated {
         // This client-side hint is neither a receipt nor proof of acceptance.
         let path = store

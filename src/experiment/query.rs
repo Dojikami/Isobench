@@ -29,6 +29,52 @@ fn rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+// The method log describes evidence, never an experiment's lifecycle.
+// A planned execution may not have materialized its first method event yet.
+pub fn summary(store: &Store, run: &str) -> Result<Value> {
+    let mut value =
+        if store
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)", [run], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            let record = store.load(run)?;
+            record.summary(record.verify()?)?
+        } else {
+            json!({"run":run})
+        };
+    project(store, run, &mut value)?;
+    ensure!(!value["stage"].is_null(), "run_missing");
+    Ok(value)
+}
+pub fn project(store: &Store, run: &str, value: &mut Value) -> Result<()> {
+    if let Some(view) = rows(
+        &store.db,
+        "SELECT x.experiment,x.origin AS command,x.state AS run_state,
+                w.state AS workload_state,a.state AS evaluation_state,v.outcome,v.gap
+         FROM executions x JOIN activities w ON x.activity=w.id
+         JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity WHERE x.id=?",
+        run,
+    )?
+    .pop()
+    {
+        value["method_stage"] = value["stage"].take();
+        value["stage"] =
+            if view["workload_state"] == "cancelled" || view["evaluation_state"] == "cancelled" {
+                json!("cancelled")
+            } else if !view["gap"].is_null() {
+                json!("evidence_gap")
+            } else if value["method_stage"].is_null() {
+                view["run_state"].clone()
+            } else {
+                value["method_stage"].clone()
+            };
+        value["lifecycle"] = view;
+    }
+    Ok(())
+}
+
 pub fn list(db: &Connection) -> Result<Value> {
     Ok(
         json!({"experiments":rows(db,"SELECT id, state, CAST(revision AS TEXT) AS revision, objective FROM experiments WHERE id<>? ORDER BY rowid DESC","")?}),

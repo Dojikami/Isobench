@@ -79,6 +79,9 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
+        /// Explicitly upgrade a verified schema 9 installation in place.
+        #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
+        upgrade: bool,
     },
     /// Show static operation declarations without testing health.
     Describe,
@@ -256,6 +259,7 @@ fn run(cli: Cli) -> Result<Value> {
                 | Command::Bind { .. }
                 | Command::Probe { .. }
                 | Command::Describe
+                | Command::Integrity { upgrade: true, .. }
                 | Command::Integrity {
                     finish_publication: true,
                     ..
@@ -287,7 +291,11 @@ fn run(cli: Cli) -> Result<Value> {
         Command::Integrity {
             snapshot,
             finish_publication,
+            upgrade,
         } => {
+            if upgrade {
+                return Store::upgrade(cli.home.as_deref().context("supply --home")?);
+            }
             if finish_publication {
                 return Store::finish_publication(cli.home.as_deref().context("supply --home")?);
             }
@@ -387,7 +395,7 @@ fn run(cli: Cli) -> Result<Value> {
             drop(existing);
             let definition = prepared.definition;
             let fingerprint = digest(&definition)?;
-            let mut db = store(true)?;
+            let mut db = Store::for_write(home, actor.is_none())?.acting(actor)?;
             if let Some(v) = replay(&db)? {
                 return Ok(v);
             }
@@ -408,7 +416,8 @@ fn run(cli: Cli) -> Result<Value> {
             drive(&mut db, r, &install, steps)
         }
         Command::Resume { run, steps } => {
-            let mut db = store(true)?;
+            let mut db = Store::for_write(cli.home.as_deref().context("supply --home")?, false)?
+                .acting(actor)?;
             db.permit("resume", &db.run_scope(&run)?)?;
             db.permit("read", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
@@ -416,7 +425,8 @@ fn run(cli: Cli) -> Result<Value> {
             drive(&mut db, r, &install()?, steps)
         }
         Command::Cancel { run } => {
-            let mut db = store(true)?;
+            let mut db = Store::for_write(cli.home.as_deref().context("supply --home")?, false)?
+                .acting(actor)?;
             db.permit("read", &db.run_scope(&run)?)?;
             db.permit("cancel", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
@@ -441,8 +451,7 @@ fn run(cli: Cli) -> Result<Value> {
         Command::Show { run } => {
             let db = store(false)?;
             db.permit("read", &db.run_scope(&run)?)?;
-            let r = db.load(&run)?;
-            r.summary(r.verify()?)
+            experiment::query::summary(&db, &run)
         }
         Command::Report { run } => {
             let db = store(false)?;
@@ -450,7 +459,7 @@ fn run(cli: Cli) -> Result<Value> {
             let r = db.load(&run)?;
             let i = install()?;
             ensure!(i.pins == r.definition.pins, "report reader changed");
-            let mut result = r.summary(r.verify()?)?;
+            let mut result = experiment::query::summary(&db, &run)?;
             result["view"] = match i.invoke(&r.request(Role::Reader, "view")?) {
                 Ok(Output::View(view)) => json!({"available":true,"data":view}),
                 _ => json!({"available":false}),
@@ -479,7 +488,9 @@ fn run(cli: Cli) -> Result<Value> {
             }
             b.create(&dir)?;
             let sha = evidence::save(&dir.join("record.json"), &r)?;
-            check(&dir, &sha, None)
+            let mut result = check(&dir, &sha, None)?;
+            experiment::query::project(&db, &run, &mut result)?;
+            Ok(result)
         }
         Command::Check { dir, expect } => check(&dir, &expect, cli.profile.as_deref()),
         Command::Role { .. } => unreachable!(),

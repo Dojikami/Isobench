@@ -54,6 +54,33 @@ class Lifecycle(unittest.TestCase):
     def resume(self, *more):
         return self.experiment("resume", self.e, *more)
 
+    def test_missing_targets_do_not_initialize(self):
+        for args in [("cancel", "e"*32), ("resume", "f"*32), ("experiment", "cancel", "a"*32),
+                     ("experiment", "resume", "b"*32), ("governance", "apply", "missing.json")]:
+            self.cli(*args, error="installation_not_found")
+            self.assertFalse(self.home.exists())
+            self.assertFalse(self.guard.exists())
+
+    def test_cancel_preserves_run_and_method_evidence(self):
+        for steps, method in enumerate([None, "sealed", "sealed", "assessed", "agreed"]):
+            self.start()
+            self.assertEqual(self.cli("show", self.run_id)["stage"], "pending")
+            if steps:
+                self.resume("--steps", str(steps))
+            self.experiment("cancel", self.e)
+            run = self.cli("show", self.run_id)
+            self.assertEqual(run["stage"], "agreed" if steps == 4 else "cancelled")
+            self.assertEqual(run["method_stage"], method)
+            self.assertEqual(run["lifecycle"]["run_state"], self.show()["runs"][0]["state"])
+            self.assertEqual(run["lifecycle"]["run_state"], "completed" if steps else "cancelled")
+            if steps:
+                self.assertEqual(self.cli("report", self.run_id)["stage"], run["stage"])
+            if steps >= 2:
+                result = self.cli("export", self.run_id, self.base / str(steps), "--include-protected")
+                self.assertEqual(result["lifecycle"], run["lifecycle"])
+                self.assertEqual(result["method_stage"], method)
+            self.assertFalse(self.show()["open_deliverables"])
+
     def test_lifecycle_and_late_charge(self):
         start = self.start("--work-funding", "compute", "--evaluation-funding", "review")
         self.assertEqual(self.cli("command", "get", start["command_id"]), start)

@@ -244,6 +244,8 @@ pub fn prepare_input(
         serde_json::to_vec(&key)?.len() <= 128 * 1024,
         "key too large"
     );
+    wire::commands::canonical(&input)?;
+    wire::commands::canonical(&key)?;
     crate::governance::validate_definition(&input)?;
     let controller = crate::build()?;
     let pins = install.pins.clone();
@@ -283,6 +285,8 @@ pub fn prepare_input(
         None => Store::catalog(home.context("supply --home for registry")?)?
             .resolve(&request.roots())?,
     };
+    // Legacy registered definitions must obey the same numeric domain.
+    wire::commands::canonical(&serde_json::to_value(&definitions)?)?;
     let mut resolution = Resolution {
         request,
         definitions,

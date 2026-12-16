@@ -159,6 +159,7 @@ pub fn apply(
             tx.execute("UPDATE executions SET state='cancelled' WHERE experiment=? AND state IN ('pending','running')",[e.as_str()])?;
             tx.execute("UPDATE activities SET revision=revision+1,state='cancelled',reason='owner_cancelled' WHERE experiment=? AND state IN ('pending','running','finalizing')",[e.as_str()])?;
             tx.execute("UPDATE planned_tasks SET disposition='cancelled' WHERE disposition='pending' AND run IN (SELECT id FROM executions WHERE experiment=?)",[e.as_str()])?;
+            tx.execute("UPDATE evaluations SET gap='owner_cancelled' WHERE experiment=? AND activity IN (SELECT id FROM activities WHERE state='cancelled')",[e.as_str()])?;
             Ok(json!({"experiment":e,"state":"cancelled"}))
         }
         Action::Conclude {

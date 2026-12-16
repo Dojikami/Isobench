@@ -342,10 +342,11 @@ fn list(db: &Connection) -> Result<Value> {
 }
 impl Cli {
     pub fn run(self, home: &Path, actor: Option<&str>) -> Result<Value> {
-        let mut store = Store::open(
-            home,
-            matches!(self, Self::Init | Self::Apply { .. } | Self::Check { .. }),
-        )?
+        let mut store = match self {
+            Self::Init => Store::for_write(home, actor.is_none())?,
+            Self::Apply { .. } | Self::Check { .. } => Store::for_write(home, false)?,
+            _ => Store::catalog(home)?,
+        }
         .acting(actor)?;
         if let Self::Apply { file, command_id } = self {
             let cmd = command_id.unwrap_or_else(id);

@@ -26,9 +26,24 @@ pub struct Field {
 enum Kind {
     Text,
     Integer,
+    Decimal,
     Boolean,
     List,
     Object,
+}
+
+// Exact decimal strings have a single spelling. Never round through f64.
+fn decimal(value: &str) -> bool {
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    !whole.is_empty()
+        && (whole == "0" || !whole.starts_with('0'))
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && (!unsigned.contains('.')
+            || (!fraction.is_empty()
+                && !fraction.ends_with('0')
+                && fraction.bytes().all(|b| b.is_ascii_digit())))
+        && value != "-0"
 }
 
 impl Field {
@@ -48,7 +63,8 @@ impl Field {
         let valid = match self.kind {
             Kind::Text => scalar.is_string(),
             Kind::Boolean => scalar.is_boolean(),
-            Kind::Integer => scalar.is_i64(),
+            Kind::Integer => scalar.as_i64().is_some_and(|i| i.unsigned_abs() < 1 << 53),
+            Kind::Decimal => scalar.as_str().is_some_and(decimal),
             Kind::List => scalar.is_array(),
             Kind::Object => scalar.is_object(),
         };
@@ -61,6 +77,18 @@ impl Field {
         Ok(())
     }
 }
+#[cfg(test)]
+#[test]
+fn exact_decimals_have_one_spelling() {
+    for valid in ["0", "1", "-1", "0.7", "-0.01", "99999999999999999999999.9"] {
+        assert!(decimal(valid));
+    }
+    for invalid in [
+        "", "-0", "00", "0.", ".5", "1.00", "03.01", "-0.0", "+1", "1e2", "NaN", "1.2.3", " 1",
+    ] {
+        assert!(!decimal(invalid));
+    }
+}
 pub fn validate(fields: &Fields) -> Result<()> {
     ensure!(fields.len() <= 64, "too many settings");
     for (name, f) in fields {
@@ -68,7 +96,7 @@ pub fn validate(fields: &Fields) -> Result<()> {
             id(name)
                 && f.unit
                     .as_ref()
-                    .is_none_or(|u| id(u) && f.kind == Kind::Integer),
+                    .is_none_or(|u| id(u) && matches!(f.kind, Kind::Integer | Kind::Decimal)),
             "invalid setting or unit"
         );
         choices(name, f, &f.options)?;

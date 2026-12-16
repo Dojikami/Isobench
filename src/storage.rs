@@ -1,12 +1,10 @@
-//! One writer. Every state has a create-only snapshot pinned by SQLite.
-//! A crash after publication can only attach the next legal transition.
+//! One writer. SQLite pins the cumulative method log. Store each event once.
 use crate::{
     evidence,
     integrity::{Access, History},
     record::{Event, Failure, Record, Stage, valid_id},
 };
 use anyhow::{Context, Result, ensure};
-#[cfg(test)]
 use rusqlite::OptionalExtension;
 use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 use std::{
@@ -16,7 +14,58 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 9;
+const SCHEMA: i64 = 901;
+
+// The same additive migration runs on an empty installation and on a
+// verified v9 store. Keep existing table layouts and historical row hashes.
+fn migrate(db: &Connection) -> Result<()> {
+    for (table, check) in [
+        ("assignments", "NEW.state IN ('issued','closed')"),
+        (
+            "operations",
+            "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state IN ('completed','failed','timed_out') AND NEW.reconciliation='resolved')",
+        ),
+        (
+            "planned_tasks",
+            "NEW.disposition IN ('pending','produced','unattempted','blocked','unknown','cancelled')",
+        ),
+        (
+            "evaluations",
+            "NEW.outcome IS NULL OR NEW.outcome IN ('assessed','inconclusive','disputed','unverified')",
+        ),
+    ] {
+        ensure!(
+            !db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} AS NEW WHERE NOT ({check}))"),
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "invalid {table} state"
+        );
+        for event in ["INSERT", "UPDATE"] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER validate_{table}_{event} BEFORE {event} ON {table}
+                WHEN NOT ({check}) BEGIN SELECT RAISE(ABORT,'invalid {table} state'); END;"
+            ))?;
+        }
+    }
+    db.pragma_update(None, "user_version", SCHEMA)?;
+    Ok(())
+}
+
+fn version(db: &Connection) -> Result<i64> {
+    let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let migrated: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='validate_operations_INSERT')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        matches!(v, 0 | 9 | SCHEMA) && (v == SCHEMA) == migrated,
+        "incompatible controller schema"
+    );
+    Ok(v)
+}
 
 pub fn id() -> String {
     let mut bytes = [0; 16];
@@ -63,8 +112,7 @@ impl Store {
             format!("file:{uri}?immutable=1"),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version == SCHEMA, "incompatible catalog");
+        ensure!(version(&db)? != 0, "incompatible catalog");
         let root = root.canonicalize()?;
         let history = History::open(&db, &root, Access::Verify(&lock))
             .context("outcome_unknown: integrity check failed")?;
@@ -79,17 +127,28 @@ impl Store {
         if !write {
             return Self::catalog(root);
         }
-        Self::writer(root, false)
+        Self::for_write(root, true)
+    }
+    pub fn for_write(root: &Path, create: bool) -> Result<Self> {
+        ensure!(
+            create || root.join("controller.sqlite").try_exists()?,
+            "installation_not_found"
+        );
+        Self::writer(root, false, false)
     }
     pub fn finish_publication(root: &Path) -> Result<serde_json::Value> {
-        let store = Self::writer(root, true)?;
+        let store = Self::writer(root, true, false)?;
         store.permit("administer", "*")?;
         Ok(store.history.status())
     }
-    fn writer(root: &Path, finish: bool) -> Result<Self> {
+    pub fn upgrade(root: &Path) -> Result<serde_json::Value> {
+        let store = Self::writer(root, false, true)?;
+        Ok(store.history.status())
+    }
+    fn writer(root: &Path, finish: bool, upgrade: bool) -> Result<Self> {
         let path = root.join("controller.sqlite");
         let exists = path.try_exists()?;
-        ensure!(!finish || exists, "no installation to verify");
+        ensure!(!(finish || upgrade) || exists, "no installation to verify");
         ensure!(
             exists == root.join("writer.lock").try_exists()?,
             "outcome_unknown: installation lock or database missing"
@@ -127,11 +186,12 @@ impl Store {
             (db, lock)
         };
         db.busy_timeout(Duration::from_secs(3))?;
-        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = version(&db)?;
         ensure!(
-            version == SCHEMA || (!exists && version == 0),
-            "use a fresh 0.9 home. Historical stores need their pinned reader"
+            (!exists && version == 0) || version == SCHEMA || ((upgrade || finish) && version == 9),
+            "schema 9 requires integrity --upgrade before writes"
         );
+        ensure!(!upgrade || version == 9, "expected schema 9");
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -158,8 +218,21 @@ impl Store {
             History::open(&db, &root, access).context("outcome_unknown: integrity check failed")?;
         if version == 0 {
             let tx = db.transaction_with_behavior(Immediate)?;
+            migrate(&tx)?;
             crate::governance::bootstrap(&tx, history.owner())?;
             history.commit(tx, "initialize")?;
+        } else if upgrade {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            crate::governance::authorize(&tx, &history, "administer", "*")?;
+            ensure!(
+                !tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE busy)", [], |r| r
+                    .get::<_, bool>(
+                    0
+                ))?,
+                "reconcile with the pinned controller first"
+            );
+            migrate(&tx)?;
+            history.commit(tx, "schema.upgrade 9 901")?;
         }
         Ok(Self {
             root,
@@ -194,10 +267,7 @@ impl Store {
         self.db.backup("main", path, None)?;
         file.sync_all()?;
         let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        ensure!(
-            copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == SCHEMA,
-            "backup schema"
-        );
+        ensure!(version(&copy)? == version(&self.db)?, "backup schema");
         let history = History::open(&copy, &self.root, Access::Snapshot)?;
         ensure!(
             history.status() == self.history.status(),
@@ -214,7 +284,7 @@ impl Store {
     pub fn list(&self) -> Result<Vec<serde_json::Value>> {
         let mut stmt = self
             .db
-            .prepare("SELECT id,command,busy FROM runs ORDER BY rowid DESC")?;
+            .prepare("SELECT id,command,busy FROM runs UNION ALL SELECT id,origin,0 FROM executions WHERE id NOT IN (SELECT id FROM runs)")?;
         let rows=stmt.query_map([],|r|Ok(serde_json::json!({"run":r.get::<_,String>(0)?,"command":r.get::<_,String>(1)?,"unsettled":r.get::<_,bool>(2)?})))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -227,6 +297,40 @@ impl Store {
             })
             .optional()?)
     }
+    fn event_path(&self, run: &str, n: usize, sha: &str) -> PathBuf {
+        let path = self.path(run, n);
+        // Only a result for an already committed operation may be picked up
+        // after interruption. An uncommitted start or cancellation is inert.
+        if n % 2 == 1 {
+            path.with_file_name(format!("{n}-{sha}.json"))
+        } else {
+            path
+        }
+    }
+    fn initial(&self, run: &str, command: &str) -> Result<Record> {
+        let row = self.db.query_row(
+            "SELECT p.frozen,b.combination,b.repetition,x.origin FROM executions x
+             JOIN planned_runs b ON b.id=x.planned JOIN plans p ON p.experiment=b.experiment AND p.revision=b.revision
+             WHERE x.id=?", [run], |r| Ok((r.get::<_,Vec<u8>>(0)?, r.get::<_,u16>(1)?,r.get::<_,u16>(2)?,r.get::<_,String>(3)?))
+        ).optional()?;
+        if let Some((data, c, n, origin)) = row {
+            ensure!(origin == command, "origin mismatch");
+            let definition =
+                wire::decode::<crate::record::Definition>(&data)?.at(c.into(), n.into())?;
+            Ok(Record {
+                schema: "record/3".into(),
+                run: run.into(),
+                command: command.into(),
+                fingerprint: digest(&definition)?,
+                definition,
+                log: vec![],
+            })
+        } else {
+            Ok(serde_json::from_slice(&evidence::bytes(
+                &self.path(run, 0),
+            )?)?)
+        }
+    }
     pub fn load(&self, run: &str) -> Result<Record> {
         ensure!(valid_id(run), "invalid run id");
         let (command, n, sha, busy): (String, u32, String, bool) = self.db.query_row(
@@ -234,30 +338,56 @@ impl Store {
             [run],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let n = n as usize;
         ensure!(n <= 6, "invalid history length");
-        let record: Record = evidence::checked(&self.path(run, n), &sha)?;
-        ensure!(
-            record.run == run
-                && record.command == command
-                && record.log.len() == n
-                && record.verify()?.running() == busy,
-            "database mismatch"
-        );
-        let mut prefix = record.clone();
-        for idx in (0..=n).rev() {
-            let pin: String = self.db.query_row(
-                "SELECT sha FROM revisions WHERE run=? AND n=?",
-                params![run, idx as i64],
-                |r| r.get(0),
-            )?;
+        let mut record = self.initial(run, &command)?;
+        let base = self.path(run, 0);
+        if base.try_exists()? {
             ensure!(
-                pin == digest(&prefix)?
-                    && evidence::bytes(&self.path(run, idx))? == serde_json::to_vec(&prefix)?,
+                evidence::bytes(&base)? == serde_json::to_vec(&record)?,
                 "history mismatch"
             );
-            prefix.log.pop();
         }
+        let mut pins = self
+            .db
+            .prepare("SELECT n,sha FROM revisions WHERE run=? ORDER BY n")?;
+        let mut rows = pins.query([run])?;
+        for idx in 0..=n as usize {
+            let row = rows.next()?.context("missing revision")?;
+            let pin: String = row.get(1)?;
+            ensure!(
+                row.get::<_, u32>(0)? as usize == idx && crate::catalog::sha(&pin),
+                "invalid revision"
+            );
+            if idx == 0 {
+                ensure!(
+                    record.run == run && record.command == command && record.log.is_empty(),
+                    "database mismatch"
+                );
+            } else {
+                let path = self.event_path(run, idx, &pin);
+                let old = self.path(run, idx);
+                let bytes = evidence::bytes(if !path.try_exists()? { &old } else { &path })?;
+                if bytes.starts_with(br#"{"schema":"record/3","#) {
+                    // Read historical cumulative snapshots without rewriting them.
+                    let mut prior: Record = serde_json::from_slice(&bytes)?;
+                    let event = prior.log.pop().context("empty snapshot")?;
+                    ensure!(
+                        digest(&prior)? == digest(&record)? && wire::hash(&bytes) == pin,
+                        "history mismatch"
+                    );
+                    record.log.push(event);
+                } else {
+                    let event: Event = serde_json::from_slice(&bytes)?;
+                    ensure!(bytes == serde_json::to_vec(&event)?, "noncanonical event");
+                    record.log.push(event);
+                }
+            }
+            ensure!(digest(&record)? == pin, "history mismatch");
+        }
+        ensure!(
+            rows.next()?.is_none() && digest(&record)? == sha && record.verify()?.running() == busy,
+            "database mismatch"
+        );
         Ok(record)
     }
     pub fn create(&mut self, record: &Record) -> Result<()> {
@@ -269,15 +399,14 @@ impl Store {
         command_sha: Option<&str>,
     ) -> Result<()> {
         ensure!(record.verify()? == Stage::Pending, "expected pending work");
-        let path = self.path(&record.run, 0);
-        let sha = if path.try_exists()? {
+        let sha = if self.run_scope(&record.run)? == record.run {
+            evidence::save(&self.path(&record.run, 0), record)?
+        } else {
             ensure!(
-                evidence::bytes(&path)? == serde_json::to_vec(record)?,
-                "initial snapshot mismatch"
+                digest(&self.initial(&record.run, &record.command)?)? == digest(record)?,
+                "plan mismatch"
             );
             digest(record)?
-        } else {
-            evidence::save(&path, record)?
         };
         let tx = self.db.transaction_with_behavior(Immediate)?;
         tx.execute(
@@ -329,8 +458,8 @@ impl Store {
         record.log.push(event);
         let next = record.verify()?;
         let n = record.log.len();
-        let path = self.path(&record.run, n);
         let sha = digest(record)?;
+        let path = self.event_path(&record.run, n, &sha);
         let tx = self.db.transaction_with_behavior(Immediate)?;
         crate::experiment::execution::transition(&tx, record, self.history.actor())?;
         if let Some(Event::Start {
@@ -348,13 +477,11 @@ impl Store {
                 request_sha,
             )?;
         }
+        let bytes = serde_json::to_vec(record.log.last().context("missing event")?)?;
         if path.try_exists()? {
-            ensure!(
-                evidence::bytes(&path)? == serde_json::to_vec(record)?,
-                "unreconciled snapshot"
-            );
+            ensure!(evidence::bytes(&path)? == bytes, "unreconciled event");
         } else {
-            ensure!(evidence::save(&path, record)? == sha, "publication failed");
+            evidence::publish(&path, &bytes)?;
         }
         ensure!(
             tx.execute(
@@ -378,41 +505,12 @@ impl Store {
         Ok(())
     }
     pub fn recover(&mut self, record: &mut Record) -> Result<()> {
-        let stage = record.verify()?;
-        let path = self.path(&record.run, record.log.len() + 1);
-        if !stage.running() {
-            // This snapshot can only predate a start commit or cancellation.
-            // No role could have been dispatched with an uncommitted start.
-            if path.try_exists()? {
-                let mut pending: Record = serde_json::from_slice(&evidence::bytes(&path)?)?;
-                pending.verify()?;
-                let event = pending.log.pop().context("empty pending transition")?;
-                ensure!(
-                    digest(&pending)? == digest(record)?,
-                    "pending snapshot mismatch"
-                );
-                self.advance(record, event)?;
-                if record.verify()?.running() {
-                    self.advance(
-                        record,
-                        Event::Failure {
-                            reason: Failure::Interrupted,
-                        },
-                    )?;
-                }
-            }
+        if !record.verify()?.running() {
             return Ok(());
         }
-        // No imports or external effects. A missing result stays interrupted.
+        let path = self.path(&record.run, record.log.len() + 1);
         let event = if path.try_exists()? {
-            let mut saved: Record = serde_json::from_slice(&evidence::bytes(&path)?)?;
-            saved.verify()?;
-            let event = saved.log.pop().context("missing event")?;
-            ensure!(
-                digest(&saved)? == digest(record)?,
-                "recovery prefix mismatch"
-            );
-            event
+            serde_json::from_slice(&evidence::bytes(&path)?)?
         } else {
             Event::Failure {
                 reason: Failure::Interrupted,

@@ -122,7 +122,7 @@ fn recover_published_handoff_once_then_interrupt_assessment() {
     saved.log.push(sealed(&r, &op));
     evidence::save(
         &tmp.path().join("records").join(&r.run).join("2.json"),
-        &saved,
+        saved.log.last().unwrap(),
     )
     .unwrap();
     drop(db);

@@ -50,6 +50,16 @@ class Catalog(unittest.TestCase):
         return {p.relative_to(self.home): (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
                 for p in self.home.rglob("*") if p.is_file() and p.parent != self.home / "checkpoints/access"}
 
+    def test_exact_configuration_domain(self):
+        fields = self.defs[0]["body"]["fields"]
+        fields["rate"] = dict(type="decimal", default="0.7", options=["0.7", "1"])
+        for value in [0.7, {"nested": [2**53]}]:
+            fields["rate"]["default"] = value
+            self.register(self.defs, error="decimal strings")
+        fields["rate"]["default"] = "0.7"
+        self.register(self.defs)
+        self.assertEqual(self.cli("catalog", "inspect", "labels@1")["revision"], "labels@1")
+
     def test_catalog_queries_are_read_only(self):
         self.home = self.root / "with # and %23"
         self.register(self.defs)
