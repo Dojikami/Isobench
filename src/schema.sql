@@ -22,5 +22,10 @@ CREATE TRIGGER immutable_definition BEFORE UPDATE ON definitions
 BEGIN SELECT RAISE(ABORT,'immutable definition'); END;
 CREATE TRIGGER preserve_definition BEFORE DELETE ON definitions
 BEGIN SELECT RAISE(ABORT,'immutable definition'); END;
-PRAGMA user_version=7;
+CREATE TABLE history(
+  seq INTEGER PRIMARY KEY,
+  entry BLOB NOT NULL,
+  sha TEXT NOT NULL UNIQUE
+) STRICT;
+PRAGMA user_version=8;
 COMMIT;

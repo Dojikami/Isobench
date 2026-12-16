@@ -1,6 +1,8 @@
 mod catalog;
 mod evidence;
+mod identity;
 mod installation;
+mod integrity;
 mod planning;
 mod provision;
 mod record;
@@ -47,6 +49,11 @@ struct Inputs {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Verify every recovery entry, checkpoint and database row. Optionally save a new SQLite snapshot.
+    Integrity {
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
     /// Show static operation declarations without testing health.
     Describe,
     /// Refresh the local preflight observation or check an existing reading.
@@ -208,6 +215,14 @@ fn run(cli: Cli) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let store = |write| Store::open(cli.home.as_deref().context("supply --home")?, write);
     match cli.action {
+        Command::Integrity { snapshot } => {
+            let db = store(false)?;
+            if let Some(dest) = snapshot {
+                db.snapshot(&dest)
+            } else {
+                Ok(db.history.status())
+            }
+        }
         Command::Describe => Ok(serde_json::to_value(
             provision::Description::for_installation(&install()?.pins, &build()?)?,
         )?),

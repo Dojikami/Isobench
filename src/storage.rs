@@ -19,9 +19,10 @@ pub fn id() -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
 pub struct Store {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(super) history: crate::integrity::History,
     pub(crate) db: Connection,
-    _lock: Option<File>,
+    _lock: File,
 }
 impl Store {
     // A normal read-only SQLite open can still create WAL sidecars. Catalog
@@ -29,6 +30,11 @@ impl Store {
     // mode. Never ignore uncheckpointed data after a crash.
     pub fn catalog(root: &Path) -> Result<Self> {
         use rusqlite::OpenFlags;
+        ensure!(
+            fs::symlink_metadata(root.join("writer.lock"))?.is_file()
+                && fs::symlink_metadata(root.join("controller.sqlite"))?.is_file(),
+            "invalid installation"
+        );
         let lock = File::open(root.join("writer.lock")).context("catalog not initialized")?;
         lock.try_lock_shared().context("catalog writer active")?;
         for name in ["controller.sqlite-wal", "controller.sqlite-journal"] {
@@ -53,15 +59,31 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version == 7, "incompatible catalog");
+        ensure!(version == 8, "incompatible catalog");
+        let root = root.canonicalize()?;
+        let history = crate::integrity::History::open(&db, &root, false)
+            .context("outcome_unknown: integrity check failed")?;
         Ok(Self {
-            root: root.canonicalize()?,
-            _lock: Some(lock),
+            root,
+            history,
+            _lock: lock,
             db,
         })
     }
     pub fn open(root: &Path, write: bool) -> Result<Self> {
         let path = root.join("controller.sqlite");
+        let exists = path.try_exists()?;
+        ensure!(
+            exists == root.join("writer.lock").try_exists()?,
+            "outcome_unknown: installation lock or database missing"
+        );
+        if exists {
+            ensure!(
+                fs::symlink_metadata(&path)?.is_file()
+                    && fs::symlink_metadata(root.join("writer.lock"))?.is_file(),
+                "invalid installation paths"
+            );
+        }
         let (db, lock) = if write {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
@@ -72,45 +94,62 @@ impl Store {
             }
             builder.create(root)?;
             let lock = File::options()
-                .create(true)
+                .create_new(!exists)
                 .truncate(false)
                 .write(true)
                 .open(root.join("writer.lock"))?;
             lock.try_lock()
                 .context("another writer holds this installation")?;
-            (Connection::open(path)?, Some(lock))
+            (Connection::open(path)?, lock)
         } else {
-            (
-                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
-                None,
-            )
+            return Self::catalog(root);
         };
         db.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version == 7 || (write && version == 0),
-            "use a fresh M7 home. Historical stores need their pinned reader"
+            version == 8 || (!exists && version == 0),
+            "use a fresh M8 home. Historical stores need their pinned reader"
         );
         db.pragma_update(None, "foreign_keys", true)?;
-        if write {
-            db.pragma_update(None, "journal_mode", "WAL")?;
-            db.pragma_update(None, "synchronous", "FULL")?;
-            let settings:(String,i64,bool)=db.query_row("SELECT journal_mode,synchronous,foreign_keys FROM pragma_journal_mode,pragma_synchronous,pragma_foreign_keys",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            ensure!(
-                settings == ("wal".into(), 2, true),
-                "required SQLite settings unavailable"
-            );
-            if version == 0 {
-                db.execute_batch(include_str!("schema.sql"))?;
-            }
-        } else {
-            db.execute_batch("BEGIN DEFERRED")?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        let settings:(String,i64,bool)=db.query_row("SELECT journal_mode,synchronous,foreign_keys FROM pragma_journal_mode,pragma_synchronous,pragma_foreign_keys",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        ensure!(
+            settings == ("wal".into(), 2, true),
+            "required SQLite settings unavailable"
+        );
+        if version == 0 {
+            db.execute_batch(include_str!("schema.sql"))?;
+        }
+        let root = root.canonicalize()?;
+        let mut db = db;
+        let mut history = crate::integrity::History::open(&db, &root, version == 0)
+            .context("outcome_unknown: integrity check failed")?;
+        if version == 0 {
+            history.commit(db.transaction_with_behavior(Immediate)?, "initialize")?;
         }
         Ok(Self {
-            root: root.canonicalize()?,
+            root,
+            history,
             db,
             _lock: lock,
         })
+    }
+    pub fn snapshot(&self, path: &Path) -> Result<serde_json::Value> {
+        let file = File::options().write(true).create_new(true).open(path)?;
+        self.db.backup("main", path, None)?;
+        file.sync_all()?;
+        let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        ensure!(
+            copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 8,
+            "backup schema"
+        );
+        let history = crate::integrity::History::open(&copy, &self.root, false)?;
+        ensure!(
+            history.status() == self.history.status(),
+            "backup divergence"
+        );
+        Ok(history.status())
     }
     fn path(&self, run: &str, n: usize) -> PathBuf {
         self.root
@@ -178,7 +217,7 @@ impl Store {
             "INSERT INTO revisions VALUES(?,0,?)",
             params![record.run, sha],
         )?;
-        tx.commit()?;
+        self.history.commit(tx, "run.create")?;
         Ok(())
     }
     pub fn advance(&mut self, record: &mut Record, event: Event) -> Result<()> {
@@ -226,7 +265,7 @@ impl Store {
             "INSERT INTO revisions VALUES(?,?,?)",
             params![record.run, n as i64, sha],
         )?;
-        tx.commit()?;
+        self.history.commit(tx, "run.transition")?;
         Ok(())
     }
     pub fn recover(&mut self, record: &mut Record) -> Result<()> {

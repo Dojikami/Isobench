@@ -86,7 +86,7 @@ impl CatalogCommand {
                     }
                     registered.insert(key, sha);
                 }
-                tx.commit()?;
+                store.history.commit(tx, "catalog.register")?;
                 Ok(json!({"registered":registered}))
             }
             Self::Inspect { revision } => {

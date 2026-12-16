@@ -157,3 +157,29 @@ fn old_state_and_tampered_history_are_refused() {
     drop(conn);
     assert!(Store::open(tmp.path(), true).is_err());
 }
+
+#[test]
+fn restore_gap_is_not_a_new_installation() {
+    let (tmp, mut db, mut r) = setup();
+    let copy = tmp.path().join("initial.sqlite");
+    assert_eq!(db.snapshot(&copy).unwrap(), db.history.status());
+    assert!(db.snapshot(&copy).is_err());
+    db.advance(&mut r, Event::Cancelled).unwrap();
+    drop(db);
+    fs::copy(copy, tmp.path().join("controller.sqlite")).unwrap();
+    assert!(Store::open(tmp.path(), true).is_err());
+}
+#[test]
+fn edited_row_and_missing_checkpoint_block_reads_and_writes() {
+    let (tmp, db, _) = setup();
+    drop(db);
+    let d = rusqlite::Connection::open(tmp.path().join("controller.sqlite")).unwrap();
+    d.execute("UPDATE runs SET command='other'", []).unwrap();
+    drop(d);
+    assert!(Store::open(tmp.path(), true).is_err());
+    let (tmp, db, _) = setup();
+    drop(db);
+    fs::remove_file(tmp.path().join("checkpoints/00000000000000000001.json")).unwrap();
+    assert!(Store::open(tmp.path(), false).is_err());
+    assert!(Store::open(tmp.path(), true).is_err());
+}

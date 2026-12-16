@@ -9,6 +9,10 @@ use wire::{LIMIT, hash};
 
 // Stage on the destination volume. Existing evidence is never replaced.
 pub fn publish(path: &Path, data: &[u8]) -> Result<String> {
+    ensure!(data.len() as u64 <= LIMIT, "oversized evidence");
+    publish_large(path, data)
+}
+pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<String> {
     let sha = hash(data);
     let parent = path.parent().context("no evidence directory")?;
     fs::create_dir_all(parent)?;
@@ -18,7 +22,7 @@ pub fn publish(path: &Path, data: &[u8]) -> Result<String> {
     tmp.persist_noclobber(path)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    ensure!(bytes(path)? == data, "publication readback failed");
+    ensure!(fs::read(path)? == data, "publication readback failed");
     Ok(sha)
 }
 pub fn save(path: &Path, value: &impl Serialize) -> Result<String> {
