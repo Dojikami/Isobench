@@ -1,0 +1,333 @@
+//! Pure resolution over a closed graph. Online preparation additionally checks
+//! installed bytes and invokes only the isolated method validator.
+mod matrix;
+use crate::{
+    Inputs,
+    catalog::{
+        self, Body, Graph, Requirements, Workload,
+        config::{Restrictions, Values},
+    },
+    evidence,
+    installation::Installation,
+    provision::{Description, Qualification},
+    record::Definition,
+    storage::Store,
+};
+use anyhow::{Context, Result, bail, ensure};
+use matrix::{Axis, Exclusion, Row};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+use wire::{Output, Plan, Request, Role, digest};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    schema: String,
+    source: String,
+    profile: String,
+    #[serde(default)]
+    overrides: Values,
+    #[serde(default)]
+    axes: Vec<Axis>,
+    #[serde(default)]
+    exclude: Vec<Exclusion>,
+    #[serde(default = "once")]
+    repetitions: usize,
+}
+fn once() -> usize {
+    1
+}
+impl Spec {
+    fn roots(&self) -> [String; 2] {
+        [self.source.clone(), self.profile.clone()]
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolution {
+    request: Spec,
+    definitions: Graph,
+    combinations: Vec<Row>,
+    reviews: Vec<Qualification>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    resolution: Resolution,
+    combination: usize,
+    repetition: usize,
+    preview_sha: String,
+}
+
+impl Resolution {
+    fn expand(&self, desc: &Description, key: &Value) -> Result<(Vec<Row>, &Workload)> {
+        let s = &self.request;
+        ensure!(s.schema == "resolve/1", "unknown resolution schema");
+        let graph = &self.definitions;
+        catalog::validate(graph, &s.roots())?;
+        let empty = (Values::new(), Restrictions::new(), Requirements::default());
+        let (w, defaults, limits, requires) = match catalog::body(graph, &s.source)? {
+            Body::Workload(w) => (w, &empty.0, &empty.1, &empty.2),
+            Body::Benchmark {
+                workload,
+                defaults,
+                constraints,
+                requires,
+            } => {
+                let Body::Workload(w) = catalog::body(graph, workload)? else {
+                    bail!("missing workload")
+                };
+                (w, defaults, constraints, requires)
+            }
+            _ => bail!("source must be a benchmark or workload"),
+        };
+        let Body::Profile(profile) = catalog::body(graph, &s.profile)? else {
+            bail!("expected profile")
+        };
+        let (operation, fields) = catalog::method(graph, &w.method)?;
+        ensure!(
+            profile.method == w.method,
+            "incompatible profile {}, requires method {} for operation {}, provides {}",
+            s.profile,
+            w.method,
+            operation.name,
+            profile.method
+        );
+        desc.supports(operation)?;
+        if let Some(component) = profile.components.first() {
+            match catalog::body(graph, component)? {
+                Body::Model { .. } => bail!("missing model provision for {component}"),
+                Body::Engine { operations, .. } | Body::Tool { operations, .. } => {
+                    for op in operations {
+                        desc.supports(op)?;
+                    }
+                    bail!("no installed service binding for {component}");
+                }
+                _ => bail!("invalid component"),
+            }
+        }
+        // Only this evidence policy is implemented by the current handoff.
+        ensure!(
+            w.preservation == "sealed",
+            "unsupported attempt preservation policy"
+        );
+        let mut rows = matrix::expand(
+            s,
+            fields,
+            defaults,
+            &profile.settings,
+            [limits, &profile.constraints],
+        )?;
+        let context = digest(&("configuration/1", desc, s, graph, digest(key)?))?;
+        for row in &mut rows {
+            row.configuration = digest(&(&context, &row.settings))?;
+            if row.excluded.is_empty() {
+                for needed in [&w.requires, requires, &profile.requires] {
+                    desc.require(needed, &row.configuration, &self.reviews)?;
+                }
+            }
+        }
+        Ok((rows, w))
+    }
+    fn fingerprint(&self, desc: &Description, key: &Value) -> Result<String> {
+        digest(&("preview/1", desc, self, digest(key)?))
+    }
+    fn check_reviews(&self, desc: &Description) -> Result<()> {
+        ensure!(self.reviews.len() <= 32, "too many reviews");
+        for r in &self.reviews {
+            r.check(desc)?;
+            ensure!(self.includes(r), "review outside preview");
+        }
+        Ok(())
+    }
+    fn includes(&self, r: &Qualification) -> bool {
+        self.combinations
+            .iter()
+            .any(|row| row.excluded.is_empty() && row.configuration == r.configuration)
+    }
+}
+
+impl Selection {
+    pub fn verify(&self, d: &Definition) -> Result<()> {
+        let desc = Description::for_installation(&d.pins, &d.controller)?;
+        let p = &self.resolution;
+        p.check_reviews(&desc)?;
+        let (rows, w) = p.expand(&desc, &d.key)?;
+        ensure!(
+            rows == p.combinations && self.preview_sha == p.fingerprint(&desc, &d.key)?,
+            "resolution drift"
+        );
+        let row = self.selected()?;
+        ensure!(
+            w.plan(
+                catalog::method(&p.definitions, &w.method)?.0,
+                row.settings.clone()
+            )? == d.plan,
+            "selected workload mismatch"
+        );
+        Ok(())
+    }
+    fn selected(&self) -> Result<&Row> {
+        self.resolution
+            .combinations
+            .iter()
+            .find(|r| r.combination == self.combination && r.repetitions.contains(&self.repetition))
+            .context("excluded or unknown combination or repetition")
+    }
+    pub fn current(&self, install: &Installation, d: &Definition) -> Result<()> {
+        let desc = Description::for_installation(&install.pins, &d.controller)?;
+        let now: Vec<_> = install
+            .reviews(&desc)?
+            .into_iter()
+            .filter(|r| self.resolution.includes(r))
+            .collect();
+        ensure!(now == self.resolution.reviews, "qualification changed");
+        Ok(())
+    }
+    pub fn summary(&self) -> Value {
+        json!({"preview_sha":self.preview_sha,"combination":self.combination,"repetition":self.repetition,
+            "source":self.resolution.request.source,"profile":self.resolution.request.profile})
+    }
+}
+
+pub struct Prepared {
+    pub preview: Value,
+    pub definition: Definition,
+}
+
+fn validate(install: &Installation, p: &Plan) -> Result<()> {
+    p.validate()?;
+    let request = Request::new(Role::Validator, &p.method, "preview", "validate", p)?;
+    ensure!(
+        install.invoke(&request)? == Output::Valid,
+        "method rejected definition"
+    );
+    Ok(())
+}
+pub fn prepare(
+    inputs: Inputs,
+    home: Option<&Path>,
+    install: &Installation,
+    select: Option<(Option<usize>, Option<usize>)>,
+) -> Result<Prepared> {
+    let bytes = evidence::bytes(&inputs.file)?;
+    let input: Value = wire::decode(&bytes)?;
+    let key = if let Some(f) = inputs.key {
+        wire::decode(&evidence::bytes(&f)?)?
+    } else {
+        Value::Null
+    };
+    ensure!(
+        serde_json::to_vec(&key)?.len() <= 128 * 1024,
+        "key too large"
+    );
+    let controller = crate::build()?;
+    let pins = install.pins.clone();
+    let desc = Description::for_installation(&pins, &controller)?;
+    if input["schema"] == "workload/2" {
+        ensure!(
+            select.is_none_or(|s| s == (None, None)),
+            "direct workload has no matrix"
+        );
+        let plan: Plan = serde_json::from_value(input)?;
+        let d = Definition {
+            plan,
+            key,
+            pins,
+            controller,
+            selection: None,
+        };
+        d.validate()?;
+        install.preflight()?;
+        validate(install, &d.plan)?;
+        let preview = json!({"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":digest(&d)?,
+            "deployment":"unqualified","qualification":"unverified","description":desc});
+        return Ok(Prepared {
+            definition: d,
+            preview,
+        });
+    }
+    ensure!(
+        input["schema"] == "resolve/1" && bytes.len() <= 128 * 1024,
+        "unsupported or oversized resolution request"
+    );
+    let request: Spec = serde_json::from_value(input)?;
+    let definitions =
+        Store::catalog(home.context("supply --home for registry")?)?.resolve(&request.roots())?;
+    let mut resolution = Resolution {
+        request,
+        definitions,
+        combinations: vec![],
+        reviews: install.reviews(&desc)?,
+    };
+    let (rows, w) = resolution.expand(&desc, &key)?;
+    install.preflight()?;
+    let op = catalog::method(&resolution.definitions, &w.method)?.0;
+    let active: Vec<_> = rows.iter().filter(|r| r.excluded.is_empty()).collect();
+    for row in &active {
+        validate(install, &w.plan(op, row.settings.clone())?)
+            .with_context(|| format!("combination {} failed validation", row.combination))?;
+    }
+    let first = active[0];
+    let (combination, repetition) = match select {
+        None => (first.combination, 1),
+        Some((combination, repetition)) => {
+            ensure!(
+                active.len() == 1 || combination.is_some(),
+                "select --combination"
+            );
+            ensure!(
+                first.repetitions.len() == 1 || repetition.is_some(),
+                "select --repetition"
+            );
+            (
+                combination.unwrap_or(first.combination),
+                repetition.unwrap_or(1),
+            )
+        }
+    };
+    let row = active
+        .iter()
+        .find(|r| r.combination == combination && r.repetitions.contains(&repetition))
+        .context("excluded or unknown combination or repetition")?;
+    let plan = w.plan(op, row.settings.clone())?;
+    resolution.combinations = rows;
+    resolution.reviews = std::mem::take(&mut resolution.reviews)
+        .into_iter()
+        .filter(|r| resolution.includes(r))
+        .collect();
+    resolution.check_reviews(&desc)?;
+    let fingerprint = resolution.fingerprint(&desc, &key)?;
+    let revisions = resolution
+        .definitions
+        .iter()
+        .map(|(k, e)| Ok((k, digest(e)?)))
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    let preview = json!({"schema":"preview/1","fingerprint":fingerprint,"deployment":"unqualified",
+        "description":desc,"method":plan.method,"tasks":plan.tasks.len(),"revisions":revisions,
+        "request":resolution.request,"combinations":resolution.combinations,"reviews":resolution.reviews,
+        "qualification":if resolution.reviews.is_empty(){"unverified"}else{"scoped_evidence_only"}});
+    let selection = Selection {
+        resolution,
+        combination,
+        repetition,
+        preview_sha: fingerprint,
+    };
+    let definition = Definition {
+        plan,
+        key,
+        pins,
+        controller,
+        selection: Some(selection),
+    };
+    definition.validate()?;
+    ensure!(
+        serde_json::to_vec(&definition)?.len() <= 2 * 1024 * 1024,
+        "plan too large"
+    );
+    Ok(Prepared {
+        preview,
+        definition,
+    })
+}

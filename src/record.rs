@@ -12,11 +12,15 @@ pub struct Definition {
     pub key: Value,
     pub pins: Pins,
     pub controller: String,
+    pub selection: Option<crate::planning::Selection>,
 }
 impl Definition {
     pub fn validate(&self) -> Result<()> {
         self.pins.validate()?;
         self.plan.validate()?;
+        if let Some(s) = &self.selection {
+            s.verify(self)?;
+        }
         ensure!(
             self.pins.method == self.plan.method,
             "wrong installed method"
@@ -257,6 +261,7 @@ impl Record {
         };
         Ok(
             json!({"run":self.run,"command":self.command,"fingerprint":self.fingerprint,
+            "selection":self.definition.selection.as_ref().map(crate::planning::Selection::summary),
             "stage":stage,"failure":failure,"last_role":last_role,"integrity":"consistent","record_sha":digest(self)?,
             "execution":if self.submission().is_some(){"sealed"}else if failure.is_some(){"failed"}else{"no_submission"},
             "items":self.submission().map(|(s,_)|s.items.iter().map(|x|(&x.task,x.state)).collect::<Vec<_>>()),

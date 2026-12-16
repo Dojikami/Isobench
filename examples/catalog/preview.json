@@ -1,0 +1,50 @@
+{
+  "schema": "resolve/1",
+  "source": "example@1",
+  "profile": "offline@1",
+  "axes": [
+    {
+      "field": "policy",
+      "values": [
+        "nearest",
+        "majority"
+      ]
+    },
+    {
+      "field": "examples",
+      "values": [
+        [
+          {
+            "text": "reset a password",
+            "label": "access"
+          },
+          {
+            "text": "check an invoice",
+            "label": "billing"
+          }
+        ],
+        [
+          {
+            "text": "reset a password",
+            "label": "access"
+          }
+        ]
+      ]
+    }
+  ],
+  "exclude": [
+    {
+      "when": {
+        "examples": [
+          {
+            "text": "reset a password",
+            "label": "access"
+          }
+        ],
+        "policy": "majority"
+      },
+      "reason": "Omit single-example majority"
+    }
+  ],
+  "repetitions": 2
+}

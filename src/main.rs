@@ -1,6 +1,8 @@
 mod catalog;
 mod evidence;
 mod installation;
+mod planning;
+mod provision;
 mod record;
 mod storage;
 #[cfg(test)]
@@ -8,14 +10,18 @@ mod tests;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use installation::Installation;
-use record::{Definition, Event, Failure, Record, valid_id};
+#[cfg(test)]
+use record::Definition;
+use record::{Event, Failure, Record, valid_id};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 use storage::{Store, id};
-use wire::{Output, Plan, ROLES, Request, Role, digest, hash};
+#[cfg(test)]
+use wire::Plan;
+use wire::{Output, ROLES, Role, digest, hash};
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +47,13 @@ struct Inputs {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Show static operation declarations without testing health.
+    Describe,
+    /// Refresh the local preflight observation or check an existing reading.
+    Probe {
+        #[arg(long)]
+        check: Option<PathBuf>,
+    },
     /// Register and inspect immutable logical definitions.
     Catalog {
         #[command(subcommand)]
@@ -61,6 +74,11 @@ enum Command {
         inputs: Inputs,
         #[arg(long)]
         command_id: Option<String>,
+        /// One-based matrix coordinate, as shown by plan.
+        #[arg(long)]
+        combination: Option<usize>,
+        #[arg(long)]
+        repetition: Option<usize>,
         #[arg(long)]
         expect: Option<String>,
         #[arg(long)]
@@ -105,33 +123,6 @@ fn build() -> Result<String> {
     std::io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut sha)?;
     Ok(format!("{:x}", sha.finalize()))
 }
-fn prepare(i: Inputs, install: &Installation) -> Result<Definition> {
-    let plan: Plan = wire::decode(&evidence::bytes(&i.file)?)?;
-    let key = match i.key {
-        Some(file) => wire::decode(&evidence::bytes(&file)?)?,
-        None => Value::Null,
-    };
-    let d = Definition {
-        plan,
-        key,
-        pins: install.pins.clone(),
-        controller: build()?,
-    };
-    d.validate()?;
-    install.preflight()?;
-    let request = Request::new(
-        Role::Validator,
-        &d.plan.method,
-        "preview",
-        "validate",
-        &d.plan,
-    )?;
-    ensure!(
-        install.invoke(&request)? == Output::Valid,
-        "method rejected definition"
-    );
-    Ok(d)
-}
 fn finish(r: &Record, op: &str, output: Output) -> Result<Event> {
     Ok(match output {
         Output::Submission(submission) => {
@@ -166,6 +157,9 @@ fn drive(
         r.definition.pins == installation.pins && r.definition.controller == build()?,
         "installation changed"
     );
+    if let Some(selection) = &r.definition.selection {
+        selection.current(installation, &r.definition)?;
+    }
     db.recover(&mut r)?;
     for _ in 0..steps.unwrap_or(3) {
         let Some(role) = r.verify()?.next() else {
@@ -214,6 +208,13 @@ fn run(cli: Cli) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let store = |write| Store::open(cli.home.as_deref().context("supply --home")?, write);
     match cli.action {
+        Command::Describe => Ok(serde_json::to_value(
+            provision::Description::for_installation(&install()?.pins, &build()?)?,
+        )?),
+        Command::Probe { check } => Ok(serde_json::to_value(provision::Probe::query(
+            &install()?,
+            check.as_deref(),
+        )?)?),
         Command::Catalog { action } => action.run(cli.home.as_deref().context("supply --home")?),
         Command::Bind {
             method,
@@ -232,26 +233,31 @@ fn run(cli: Cli) -> Result<Value> {
             )
         }
         Command::Plan(inputs) => {
-            let d = prepare(inputs, &install()?)?;
-            Ok(
-                json!({"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":digest(&d)?,"deployment":"unqualified"}),
-            )
+            Ok(planning::prepare(inputs, cli.home.as_deref(), &install()?, None)?.preview)
         }
         Command::Run {
             inputs,
             command_id,
+            combination,
+            repetition,
             expect,
             steps,
         } => {
             let install = install()?;
             let command = command_id.unwrap_or_else(id);
             ensure!(valid_id(&command), "invalid command id");
-            let definition = prepare(inputs, &install)?;
-            let fingerprint = digest(&definition)?;
+            let prepared = planning::prepare(
+                inputs,
+                cli.home.as_deref(),
+                &install,
+                Some((combination, repetition)),
+            )?;
             ensure!(
-                expect.is_none_or(|s| s == fingerprint),
-                "changed fingerprint"
+                expect.is_none_or(|s| prepared.preview["fingerprint"] == s),
+                "plan_changed: changed fingerprint"
             );
+            let definition = prepared.definition;
+            let fingerprint = digest(&definition)?;
             let mut db = store(true)?;
             if let Some(run) = db.lookup(&command)? {
                 let old = db.load(&run)?;

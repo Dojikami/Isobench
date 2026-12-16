@@ -25,6 +25,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
         key: json!({"sentinel":"restricted-answer"}),
         pins,
         controller: "d".repeat(64),
+        selection: None,
     };
     let r = Record {
         schema: "record/3".into(),

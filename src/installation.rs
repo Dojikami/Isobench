@@ -1,6 +1,9 @@
 //! Code selection belongs to the operator. Plans, reports and portable records
 //! contain no paths to executable code.
-use crate::evidence;
+use crate::{
+    evidence,
+    provision::{Description, Link, Qualification},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +21,8 @@ struct Profile {
     method: String,
     checker_key: bool,
     roles: BTreeMap<Role, Module>,
+    #[serde(default)]
+    reviews: Vec<Link>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +67,8 @@ impl Pins {
 pub struct Installation {
     pub pins: Pins,
     modules: BTreeMap<Role, PathBuf>,
+    reviews: Vec<Link>,
+    root: PathBuf,
 }
 impl Installation {
     pub fn load(path: &Path) -> Result<Self> {
@@ -85,7 +92,19 @@ impl Installation {
             checker_key: profile.checker_key,
         };
         pins.validate()?;
-        Ok(Self { pins, modules })
+        ensure!(profile.reviews.len() <= 32, "too many qualification links");
+        Ok(Self {
+            pins,
+            modules,
+            reviews: profile.reviews,
+            root: root.to_owned(),
+        })
+    }
+    pub fn reviews(&self, desc: &Description) -> Result<Vec<Qualification>> {
+        self.reviews
+            .iter()
+            .map(|link| link.resolve(&self.root, desc))
+            .collect()
     }
 
     fn code(&self, role: Role) -> Result<Vec<u8>> {
