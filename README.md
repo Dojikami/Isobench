@@ -5,13 +5,20 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**0.9 adds [local governance](docs/governance.md).** Register actors,
+**0.9.1 consolidates controller state and recovery.** Inspect a running
+experiment through a confirmed SQLite snapshot. Use `show RUN` to see
+the workload, evaluation and method evidence together. See the
+[recovery instructions](docs/experiments.md#finish-an-interrupted-publication)
+before resolving any interrupted write.
+
+With [local governance](docs/governance.md), register actors,
 assign roles, delegate scoped permissions and trace decisions to the
 grants and policies behind them. The controller checks access again when
 you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
-Use a **fresh private home and checkpoint directory** for this version.
+For a new deployment use a **fresh private home and checkpoint directory**.
+For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#moving-from-09-to-091).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 

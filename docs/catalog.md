@@ -100,8 +100,13 @@ without a registry. It has no configuration layers or matrix.
    overrides in order. Later values replace the entire field, including lists
    and objects. Each effective field records its origin. The frozen graph
    preserves the earlier values even when overridden.
-2. Declare each field's `type` as `text`, `integer`, `boolean`, `list` or
-   `object`. Optional `options` restrict allowed values. For an integer
+2. Declare each field's `type` as `text`, `integer`, `decimal`, `boolean`, `list` or
+   `object`. Exact decimals use strings such as `"0.7"`, `"-0.01"` and
+   `"2"`. Write a leading zero below one. Omit positive signs, leading
+   zeros, fractional trailing zeros, negative zero and exponents. Both
+   numeric field types can declare units. Registration, preview and
+   execution reject fractional JSON numbers and integers of magnitude
+   2^53 or greater, including in nested values. Optional `options` restrict allowed values. For an integer
    with unit `ms`, supply a value such as `{"value":20,"unit":"ms"}`.
    Each field needs an effective value. Unknown fields, duplicate keys,
    incompatible units and missing choices fail preparation. The method

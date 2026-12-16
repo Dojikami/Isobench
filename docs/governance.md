@@ -1,6 +1,6 @@
 # Local actors and authority
 
-Version 0.9 makes the private controller responsible for checking authority
+Version 0.9.1 makes the private controller responsible for checking authority
 on each governed operation. Start with a **new private installation**. Keep
 the controller, profiles, inputs, checkpoint store and copy destinations
 under trusted operating system controls. Use an encrypted local volume for
@@ -157,8 +157,13 @@ policy if those assumptions cannot be met.
 checkpoint store's `access/` directory. Each decision names the authenticated
 source, intended installation and generation, previous database head, actor,
 action, outcome and time. Permission checks record grant and policy revisions.
-An allowed check can precede a failed or rolled-back command. Use the committed
-receipt and operation history to determine what happened. Read-only queries
+For new writes, the ordered `checks` array binds the checks on the writing
+connection since its previous transaction to its digest and preceding head, including separate
+delegation, reassessment and dispatch decisions. Audit rows show the
+linked transaction sequence and decision where available. A denial entry
+records the rejection. A null link can mean an independent query, replay,
+a transaction that never committed, or a historical check. A permitted
+check alone proves no effect. Use the committed receipt and operation history to determine what happened. Read-only queries
 also require writable audit storage. The controller verifies the decision
 references attached to database history. Completeness of the separate
 read audit depends on independently administered append-only storage.

@@ -19,7 +19,7 @@ as the operator would violate that boundary.
 operator profile -> module identities and per-role grants
                               |
 visible plan -> validator -> controller <-> SQLite decisions
-                              |        <-> create-only snapshots
+                              |        <-> create-only method events
                               |
                  fresh supervised instances
                               |
@@ -72,21 +72,24 @@ installation -> describe + reviewed coverage -> compatibility checks
 
 [Resolution](../src/planning.rs) is deterministic over a closed set of
 revisions. [Matrix expansion](../src/planning/matrix.rs) preserves order
-and exclusions. Each selected run stores the resolution so offline checking
-can recompute it without a registry. This trades space for portability and
-bounds the size of a plan. The Python reference audit checks execution and
-assessment. It does not independently implement the registry resolver.
+and exclusions. Standalone records and portable exports include the
+resolution. Experiment records reconstruct it from the frozen plan and
+selected coordinate, so successive events no longer repeat the definition.
+The Python auditor checks execution and assessment without implementing
+the registry resolver independently.
 
-The [catalog reader](../src/storage.rs) takes a shared guard against the
-controller writer and opens a local immutable SQLite snapshot. An ordinary
-read-only open can create WAL sidecar files. The snapshot is safe only
-under the single-writer contract and with no pending journal data. An
-active writer or nonempty journal blocks catalog queries. Let the original
-writer finish recovery before retrying. Never remove journals by hand.
+The [reader](../src/storage.rs) uses a read-only SQLite connection with a
+pinned WAL transaction. A short shared lock protects snapshot selection
+against publication. Experiment monitoring and receipt lookup release it
+after verification. The authorization checks and returned data use the
+same snapshot. Full readers, including backups, can delay publication.
+SQLite may maintain WAL sidecars. Never remove journals by hand.
 
 ## State and failure handling
 
-The controller locks a private directory, requires schema 9 and uses SQLite
+The controller serializes writers with `session.lock`. The separate
+`writer.lock` binds the installation and gates publication. The controller
+writes schema 901 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -132,7 +135,7 @@ on the dedicated output pipe with the original method binding. This trust
 model depends on the OS-protected local process and channel. A digest
 supplied on an untrusted connection would provide no sender authentication.
 
-The controller records query decisions separately from the immutable
+The controller records query decisions separately from the pinned
 SQLite snapshot. It refuses access if it cannot publish the decision.
 Database writes retain their sequenced recovery log. The access log can
 grow with every query and has no automatic retention service. See
@@ -208,15 +211,37 @@ expected files and a full match between recovered rows and current state.
 It accepts at most the last committed entry. No independent intent can
 establish that an absent SQLite decision committed.
 
-This adds a protected write and a local marker per decision. A crash with
-only an intent may require operator investigation. For the small
-single-writer deployment the controller computes deltas by scanning the
-application tables inside the write transaction and verifies history at
-open. This favors a simple reconstruction check over throughput. Large
-histories and matrices can increase lock duration substantially. Recovery
-batches are capped at 64 MiB. There is no compaction or online failover.
+The writer tracks touched tables with SQLite's update hook. Application
+tables use rowids. Initialization and upgrade scan all tables, including
+the schema. Other transactions compare touched tables against the
+verified row index and hash the complete updated index into the entry.
+A rollback can cause extra comparisons. Changes to table layout or to
+the insert, update and delete patterns need a replay test.
+
+Experiment monitoring and receipt lookup under schema 901 verify the
+owner, current checkpoint, tail archive, intent, head checks, sequence
+coverage, file inventory and all live rows against that digest. This
+detects a changed policy or receipt even without replaying older entries.
+Use `integrity` for full historical verification, including prior files
+and referenced authorization decisions. Writer open, upgrade, repair,
+backup and ordinary full readers also perform that verification.
+
+Read cost still grows with live state and inventory size. Recovery entries
+are limited to 64 MiB. Each permission check still writes a separate
+protected file. There is no compaction or online failover. To measure
+local controller costs from the repository root, run
+`python -I -B tools/measure_controller.py CONTROLLER MODULE` with a release
+controller and the classification Wasm module. It uses disposable stores,
+times complete CLI calls, runs a 24-run fixture in four batches and separately
+plans, starts and cancels a 640-run matrix without dispatching it.
 
 ### Local operation protocol
+
+Assignments in this local protocol move from `issued` to `closed` when
+the operation is reconciled. An issued assignment supports the local
+exchange only. There is no remote supervisor activation or closing handshake.
+Guest rejection reports a bounded failure category. The controller does
+not copy unrestricted guest diagnostics into reports.
 
 The controller records the start of each work, assessment and verification
 operation before invoking the child. A unique index limits outstanding
@@ -226,14 +251,20 @@ binding matches. It seals submitted bytes together with the run, work
 operation and definition fingerprint. The assessor receives only that fixed
 target. Verification reruns the method calculation using the selected checker.
 
-Each revision is a bounded snapshot. The controller stages, syncs and publishes
-the file without replacement before committing the revision pointer and digest.
-Reads check the prefix history against the recorded hashes. Recovery reconciles
-one pending snapshot against the last committed prefix. A matching published
-reply can finish the interrupted commit. An unresolved start without a reply
-records an interruption and never relaunches the operation. The child cannot
-initiate external effects. An abandoned child may finish computing within its
-fuel limit, without a channel to publish a result to a new controller.
+The method record is a bounded evidence log. Each SQLite revision pins
+the cumulative digest. Each new event has its own file. Readback reconstructs and verifies every prefix. Starts and
+standalone cancellations use digest-qualified filenames so an uncommitted
+event cannot authorize work. Only an already running operation may recover
+a matching staged result. A missing result becomes an interruption.
+No role is relaunched by recovery.
+
+For experiment runs, executions and activities own lifecycle state.
+`show RUN` also covers planned executions without an evidence record.
+`lifecycle` shows the distinct run, workload and evaluation states.
+`method_stage` reports the available evidence. Cancellation of outstanding
+work can leave completed execution and a sealed submission intact.
+The portable method record preserves just the original evidence. It
+cannot establish experiment cancellation, publication or accounting.
 
 The CLI can stop between operations. Cancellation requires the writer lock
 and leaves sealed evidence intact. A failed assessment cannot change an earlier
@@ -248,13 +279,13 @@ decision. Use a new run for a fresh execution.
 | Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or in-flight control |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no mid-call preemption, remote recovery or automatic accounting |
-| Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and pending journal refusal | One local controller, trusted storage and operator, no distributed catalog |
+| Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
 | Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. No resource reservation |
 | Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | Service definitions are data only. No native or VM runner, provider execution, agent integration or live enforcement |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
-| Role boundary | Disallowed imports, synthetic file, network and credential probes, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. This is no general native sandbox. |
+| Role boundary | Host import refusal, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. Guest file, network and environment stubs do not exercise OS containment. |
 | Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
 | Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, backup restore, remote takeover or hostile storage qualification |
 | Calculation | Both reference methods, direct and interactive paths, classification policies and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
@@ -277,6 +308,6 @@ trusted computing base. Pin approved binaries and treat all author-supplied
 data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
-ablation and program records. The M9 store does not upgrade or resume them.
+ablation and program records. The only in-place store upgrade starts at schema 9.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

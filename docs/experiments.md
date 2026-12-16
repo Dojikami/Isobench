@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 9. The example uses a POSIX shell. On Windows
+private directory for schema 901. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -104,8 +104,9 @@ service billing or settlement enforcement here. See [local governance](governanc
 for actor and role permissions.
 
 A trusted local operator can record a reported outstanding charge using
-`experiment charge EXP OPERATION --source ID --unit UNIT --amount COUNT`.
-Use a unique report ID and a positive decimal integer in the stated unit.
+`experiment charge EXP OPERATION --report-id ID --unit UNIT --amount COUNT`.
+Use a report ID unique across the installation and a positive decimal integer
+in the stated unit. The older `--source` spelling remains an alias.
 `experiment obligations EXP` lists open charges, unresolved operations and
 required deliverables. Record an external reconciliation with
 `experiment settle EXP OBLIGATION --evidence SHA256`. This records the
@@ -182,7 +183,10 @@ access to them just as for the database.
 The default checkpoint directory is `checkpoints/` under the private home.
 For independent administration, set `ISOBENCH_CHECKPOINTS` before the first
 write to a dedicated empty local directory outside the database restore
-path. Use OS controls that allow creation and reading and prevent alteration
+path. Allow staging and no-replace publication on the same filesystem
+(including a rename of an unpublished file on Windows or hard linking
+on Unix). A create-only directory that denies these operations is incompatible.
+Use OS controls that allow creation and reading and prevent alteration
 or deletion of existing intents, checkpoints and access decisions. The
 example separates the paths under
 one account. Read-only files alone cannot defend against an administrator
@@ -211,14 +215,36 @@ the experiment before deciding whether to resume.
 | Interruption point | Result on restart |
 | --- | --- |
 | Before the independent intent | SQLite rolls back uncommitted work. A previously complete installation can verify its prior head. An incomplete first installation has no trusted history. |
-| Intent or local marker written, commit absent | The independent store is ahead. A rollback could look the same. The controller stops even if the preceding history agrees. |
+| Intent or local marker written, commit absent | Automatic completion refuses this case. An operator may close the verified gap as described below. |
 | During commit | SQLite determines whether a committed row exists. An intent alone never authorizes replay. |
 | Committed, neither file published | With a matching marker, intent, full chain and database, create the missing archive and checkpoint. |
 | Archive present, final checkpoint absent | Verify the exact archive bytes, then create only the checkpoint. |
 | Both present, marker remains | Verify both files and clear the marker. An interruption during completion follows the same rules. |
 | Marker cleared, reply lost | Verify the complete installation and retrieve the original receipt. A missing confirmed file blocks use. |
 
-The table assumes complete, readable files at each boundary. A partial file,
+
+### Close an uncommitted intent
+
+If SQLite rolled back, first establish independently that no decision
+was confirmed or acted upon. Check the protected sequence against the
+original stores, failed command and prior receipt history. A rollback
+of local storage can look like an interrupted commit. If the cause is
+uncertain, preserve the stores and stop.
+
+For the single next intent, use its protected `digest` value as
+`integrity --abandon-intent DIGEST` under the local administrator.
+This requires an intact committed prefix, exactly one matching next pin,
+no successor archive or checkpoint, and a matching marker if one exists. This path cannot recover an interrupted
+first initialization without a confirmed prefix.
+It commits an audited empty entry at that sequence. It retains the
+original intent and binds the administrator's decision to its digest.
+It creates no business effect, receipt or dispatch. Verify the resulting
+head and check the original command ID before deciding whether to retry.
+If closure itself is interrupted after commit, use `--finish-publication`.
+
+Staging files with the reserved `.stage-` prefix and 16 alphanumeric
+characters are inert and may remain after an exit. Keep them for review.
+The table assumes complete, readable files at each published name. A partial file,
 unexpected directory entry, earlier gap, out-of-order checkpoint, changed
 row, unrecognized binding or mismatched digest blocks completion. No file
 is replaced. Keep all files for independent review on failure. Never delete

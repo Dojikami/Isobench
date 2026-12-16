@@ -1,6 +1,6 @@
 # Read historical records offline
 
-The nine previous release tags preserve their source, dependency locks, tests,
+The ten previous release tags preserve their source, dependency locks, tests,
 commands and method semantics. Keep each original manifest, external seal,
 deployment record, provenance and the matching trusted executable and dependencies
 in private storage. Keep the earlier decision even if a later method disagrees.
@@ -17,6 +17,31 @@ A missing input stays missing.
 | milestone-7 | Catalog, selected coordinates and frozen configuration under schema 7. Method records use `record/3`. |
 | milestone-8 | Version 0.8.0 experiment lifecycle and command receipts under schema 8, with post-commit archives and checkpoints. |
 | milestone-8.1 | Version 0.8.1 uses schema 801, independent pre-commit intents and verified publication completion. |
+| milestone-9 | Schema 9 adds local governance, role and policy checks and protected access decisions. The history entry can reference only the last actor check. |
+
+## Moving from 0.9 to 0.9.1
+
+Keep the [original 0.9 executable](https://github.com/Dojikami/Isobench/tree/milestone-9)
+and role binaries. Finish pending work under the pinned controller first.
+Version 0.9.1 can read a verified schema 9 home. It requires an explicit
+upgrade before ordinary writes. An upgrade cannot make a different
+controller match a frozen plan. Check pending work and reconcile issued
+operations before committing to the change.
+
+1. Stop writers and retain the original home, external checkpoints, evidence,
+   bindings and a verified `integrity --snapshot NEW_FILE` in private storage.
+2. From the original account and paths, run `integrity`, then
+   `integrity --upgrade`. Keep the reported checkpoint. Preserve the old
+   snapshot offline. Replacing the active database with it would be a rollback.
+3. Verify `integrity` and re-read known receipts. The upgrade installs
+   lifecycle guards and schema 901 in one audited transaction. Earlier
+   `recovery/2` entries, cumulative method snapshots and `record/3` exports
+   retain their hashes and interpretation. New entries use `recovery/3`.
+   Start new work under the current controller.
+
+The upgrade is one-way. The controller refuses unsupported versions.
+An interrupted upgrade uses the same publication procedure as a command.
+No migrations from pre-0.9 releases are supplied.
 
 ## Moving from 0.8.1 to 0.9
 
