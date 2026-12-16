@@ -53,6 +53,9 @@ fn migrate(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn current(db: &Connection) -> Result<bool> {
+    Ok(version(db)? == SCHEMA)
+}
 fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let migrated: bool = db.query_row(
@@ -72,6 +75,33 @@ pub fn id() -> String {
     getrandom::fill(&mut bytes).expect("OS random");
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
+pub(super) fn publication_lock(file: &File, shared: bool) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        let result = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            Err(e) => return Err(e).context("publication busy"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Write<'a> {
+    CreateOrOpen,
+    Existing,
+    Finish,
+    Upgrade,
+    Abandon(&'a str),
+}
+
 pub struct Store {
     pub(crate) root: PathBuf,
     pub(super) history: crate::integrity::History,
@@ -79,10 +109,15 @@ pub struct Store {
     _lock: File,
 }
 impl Store {
-    // A normal read-only SQLite open can still create WAL sidecars. Catalog
-    // queries take a shared guard against our sole writer before using immutable
-    // mode. Never ignore uncheckpointed data after a crash.
+    // A reader pins one WAL snapshot while publication is stable. It
+    // releases the gate before serving queries and never owns the writer.
     pub fn catalog(root: &Path) -> Result<Self> {
+        Self::reader(root, false)
+    }
+    pub fn inspect(root: &Path) -> Result<Self> {
+        Self::reader(root, true)
+    }
+    fn reader(root: &Path, inspect: bool) -> Result<Self> {
         use rusqlite::OpenFlags;
         ensure!(
             fs::symlink_metadata(root.join("writer.lock"))?.is_file()
@@ -90,32 +125,39 @@ impl Store {
             "invalid installation"
         );
         let lock = File::open(root.join("writer.lock")).context("catalog not initialized")?;
-        lock.try_lock_shared().context("catalog writer active")?;
+        publication_lock(&lock, true)?;
         for name in ["controller.sqlite-wal", "controller.sqlite-journal"] {
             let path = root.join(name);
-            ensure!(
-                !path.try_exists()? || fs::metadata(path)?.len() == 0,
-                "catalog requires writer recovery"
-            );
+            if path.try_exists()? {
+                let meta = fs::symlink_metadata(path)?;
+                ensure!(
+                    meta.is_file()
+                        && (meta.len() == 0 || (name.ends_with("-wal") && meta.len() >= 32)),
+                    "catalog requires writer recovery"
+                );
+            }
         }
-        let path = std::path::absolute(root.join("controller.sqlite"))?;
-        let uri = path
-            .to_str()
-            .context("catalog path requires UTF-8")?
-            .replace('%', "%25")
-            .replace('?', "%3f")
-            .replace('#', "%23");
-        #[cfg(windows)]
-        let uri = uri.replace('\\', "/");
-        ensure!(!uri.starts_with("//"), "use a local catalog path");
         let db = Connection::open_with_flags(
-            format!("file:{uri}?immutable=1"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            root.join("controller.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN")?;
         ensure!(version(&db)? != 0, "incompatible catalog");
         let root = root.canonicalize()?;
-        let history = History::open(&db, &root, Access::Verify(&lock))
-            .context("outcome_unknown: integrity check failed")?;
+        let history = History::open(
+            &db,
+            &root,
+            if inspect {
+                Access::Inspect(&lock)
+            } else {
+                Access::Verify(&lock)
+            },
+        )
+        .context("outcome_unknown: integrity check failed")?;
+        if inspect {
+            lock.unlock()?;
+        }
         Ok(Self {
             root,
             history,
@@ -123,6 +165,7 @@ impl Store {
             db,
         })
     }
+    #[cfg(test)]
     pub fn open(root: &Path, write: bool) -> Result<Self> {
         if !write {
             return Self::catalog(root);
@@ -130,25 +173,36 @@ impl Store {
         Self::for_write(root, true)
     }
     pub fn for_write(root: &Path, create: bool) -> Result<Self> {
-        ensure!(
-            create || root.join("controller.sqlite").try_exists()?,
-            "installation_not_found"
-        );
-        Self::writer(root, false, false)
+        Self::writer(
+            root,
+            if create {
+                Write::CreateOrOpen
+            } else {
+                Write::Existing
+            },
+        )
     }
     pub fn finish_publication(root: &Path) -> Result<serde_json::Value> {
-        let store = Self::writer(root, true, false)?;
+        let store = Self::writer(root, Write::Finish)?;
         store.permit("administer", "*")?;
         Ok(store.history.status())
     }
     pub fn upgrade(root: &Path) -> Result<serde_json::Value> {
-        let store = Self::writer(root, false, true)?;
+        let store = Self::writer(root, Write::Upgrade)?;
         Ok(store.history.status())
     }
-    fn writer(root: &Path, finish: bool, upgrade: bool) -> Result<Self> {
+    pub fn abandon(root: &Path, digest: &str) -> Result<serde_json::Value> {
+        let store = Self::writer(root, Write::Abandon(digest))?;
+        Ok(store.history.status())
+    }
+    fn writer(root: &Path, mode: Write<'_>) -> Result<Self> {
+        let maintenance = matches!(mode, Write::Finish | Write::Upgrade | Write::Abandon(_));
         let path = root.join("controller.sqlite");
         let exists = path.try_exists()?;
-        ensure!(!(finish || upgrade) || exists, "no installation to verify");
+        ensure!(
+            mode == Write::CreateOrOpen || exists,
+            "installation_not_found"
+        );
         ensure!(
             exists == root.join("writer.lock").try_exists()?,
             "outcome_unknown: installation lock or database missing"
@@ -160,7 +214,16 @@ impl Store {
                 "invalid installation paths"
             );
         }
-        let (db, lock) = {
+        let session = root.join("session.lock");
+        if exists && !session.try_exists()? {
+            let db =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            ensure!(
+                version(&db)? == 9 && maintenance,
+                "incompatible schema or missing writer lock, schema 9 requires integrity --upgrade"
+            );
+        }
+        let (db, lock, writer) = {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -169,29 +232,39 @@ impl Store {
                 builder.mode(0o700);
             }
             builder.create(root)?;
+            let writer = File::options()
+                .create(!exists || maintenance)
+                .truncate(false)
+                .write(true)
+                .read(true)
+                .open(&session)?;
+            writer
+                .try_lock()
+                .context("another writer holds this installation")?;
             let lock = File::options()
                 .read(true)
                 .create_new(!exists)
                 .truncate(false)
                 .write(true)
                 .open(root.join("writer.lock"))?;
-            lock.try_lock()
-                .context("another writer holds this installation")?;
+            if maintenance || !exists {
+                publication_lock(&lock, false)?;
+            }
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
             let db = if exists {
                 Connection::open_with_flags(path, flags)?
             } else {
                 Connection::open(path)?
             };
-            (db, lock)
+            (db, lock, writer)
         };
         db.busy_timeout(Duration::from_secs(3))?;
         let version = version(&db)?;
         ensure!(
-            (!exists && version == 0) || version == SCHEMA || ((upgrade || finish) && version == 9),
+            (!exists && version == 0) || version == SCHEMA || (maintenance && version == 9),
             "schema 9 requires integrity --upgrade before writes"
         );
-        ensure!(!upgrade || version == 9, "expected schema 9");
+        ensure!(mode != Write::Upgrade || version == 9, "expected schema 9");
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -209,19 +282,24 @@ impl Store {
         let mut db = db;
         let access = if version == 0 {
             Access::Initialize(&lock)
-        } else if finish {
+        } else if let Write::Abandon(digest) = mode {
+            Access::Abandon(&lock, digest)
+        } else if mode == Write::Finish {
             Access::Finish(&lock)
         } else {
             Access::Verify(&lock)
         };
         let mut history =
             History::open(&db, &root, access).context("outcome_unknown: integrity check failed")?;
+        if !exists || maintenance {
+            lock.unlock()?;
+        }
         if version == 0 {
             let tx = db.transaction_with_behavior(Immediate)?;
             migrate(&tx)?;
             crate::governance::bootstrap(&tx, history.owner())?;
             history.commit(tx, "initialize")?;
-        } else if upgrade {
+        } else if mode == Write::Upgrade {
             let tx = db.transaction_with_behavior(Immediate)?;
             crate::governance::authorize(&tx, &history, "administer", "*")?;
             ensure!(
@@ -233,12 +311,14 @@ impl Store {
             );
             migrate(&tx)?;
             history.commit(tx, "schema.upgrade 9 901")?;
+        } else if let Write::Abandon(digest) = mode {
+            history.abandon(db.transaction_with_behavior(Immediate)?, digest)?;
         }
         Ok(Self {
             root,
             history,
             db,
-            _lock: lock,
+            _lock: writer,
         })
     }
     pub fn snapshot(&self, path: &Path) -> Result<serde_json::Value> {

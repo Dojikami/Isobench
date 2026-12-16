@@ -82,6 +82,9 @@ enum Command {
         /// Explicitly upgrade a verified schema 9 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
+        /// Close one verified uncommitted intent by its independently checked digest.
+        #[arg(long, conflicts_with_all=["snapshot","finish_publication","upgrade"])]
+        abandon_intent: Option<String>,
     },
     /// Show static operation declarations without testing health.
     Describe,
@@ -250,8 +253,7 @@ fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
 fn run(cli: Cli) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let actor = cli.on_behalf_of.as_deref();
-    let store =
-        |write| Store::open(cli.home.as_deref().context("supply --home")?, write)?.acting(actor);
+    let store = || Store::catalog(cli.home.as_deref().context("supply --home")?)?.acting(actor);
     if actor.is_some()
         && matches!(
             cli.action,
@@ -259,6 +261,10 @@ fn run(cli: Cli) -> Result<Value> {
                 | Command::Bind { .. }
                 | Command::Probe { .. }
                 | Command::Describe
+                | Command::Integrity {
+                    abandon_intent: Some(_),
+                    ..
+                }
                 | Command::Integrity { upgrade: true, .. }
                 | Command::Integrity {
                     finish_publication: true,
@@ -292,14 +298,18 @@ fn run(cli: Cli) -> Result<Value> {
             snapshot,
             finish_publication,
             upgrade,
+            abandon_intent,
         } => {
+            if let Some(digest) = abandon_intent {
+                return Store::abandon(cli.home.as_deref().context("supply --home")?, &digest);
+            }
             if upgrade {
                 return Store::upgrade(cli.home.as_deref().context("supply --home")?);
             }
             if finish_publication {
                 return Store::finish_publication(cli.home.as_deref().context("supply --home")?);
             }
-            let db = store(false)?;
+            let db = store()?;
             if let Some(dest) = snapshot {
                 db.snapshot(&dest)
             } else {
@@ -369,7 +379,7 @@ fn run(cli: Cli) -> Result<Value> {
             };
             let home = cli.home.as_deref().context("supply --home")?;
             let existing = if home.join("controller.sqlite").try_exists()? {
-                let db = store(false)?;
+                let db = store()?;
                 if let Some(v) = replay(&db)? {
                     return Ok(v);
                 }
@@ -437,7 +447,7 @@ fn run(cli: Cli) -> Result<Value> {
             r.summary(r.verify()?)
         }
         Command::List => {
-            let db = store(false)?;
+            let db = store()?;
             db.permit("read", "*")?;
             let rows = db.list()?;
             for row in &rows {
@@ -449,12 +459,12 @@ fn run(cli: Cli) -> Result<Value> {
             Ok(json!({"runs":rows}))
         }
         Command::Show { run } => {
-            let db = store(false)?;
+            let db = store()?;
             db.permit("read", &db.run_scope(&run)?)?;
             experiment::query::summary(&db, &run)
         }
         Command::Report { run } => {
-            let db = store(false)?;
+            let db = store()?;
             db.permit("read", &db.run_scope(&run)?)?;
             let r = db.load(&run)?;
             let i = install()?;
@@ -472,7 +482,7 @@ fn run(cli: Cli) -> Result<Value> {
             include_protected,
         } => {
             ensure!(include_protected, "export requires --include-protected");
-            let db = store(false)?;
+            let db = store()?;
             let target = db.run_scope(&run)?;
             db.permit("read", &target)?;
             db.permit_copy("export", &target, &dir)?;

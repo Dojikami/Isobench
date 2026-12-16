@@ -93,7 +93,7 @@ impl Cli {
         actor: Option<&str>,
     ) -> Result<Value> {
         let query_store = |target: &str| -> Result<Store> {
-            let store = Store::open(home, false)?.acting(actor)?;
+            let store = Store::inspect(home)?.acting(actor)?;
             store.permit("read", target)?;
             Ok(store)
         };
@@ -227,7 +227,7 @@ pub(super) fn receipt(
     Ok(None)
 }
 pub fn get(home: &Path, cmd: &CommandId, actor: Option<&str>) -> Result<Value> {
-    let store = Store::open(home, false)?.acting(actor)?;
+    let store = Store::inspect(home)?.acting(actor)?;
     if let Some(result) = receipt(&store.db, &store.history, cmd, None)? {
         return Ok(result);
     }
@@ -587,6 +587,40 @@ mod tests {
             .acting(Some("worker"))
             .unwrap();
         assert!(store.exchange(&request, &"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn readers_hold_a_permitted_snapshot_while_one_writer_advances() {
+        let (tmp, mut writer, e, mut r) = pending();
+        let reader = Store::inspect(tmp.path()).unwrap();
+        reader.permit("read", e.as_str()).unwrap();
+        let before = query::inspect(&reader, &e, false).unwrap();
+        assert!(Store::open(tmp.path(), true).is_err());
+        let op = id();
+        let request_sha = digest(&r.request(Role::Executor, &op).unwrap()).unwrap();
+        writer
+            .advance(
+                &mut r,
+                Event::Start {
+                    role: Role::Executor,
+                    operation: op,
+                    request_sha,
+                },
+            )
+            .unwrap();
+        assert_eq!(query::inspect(&reader, &e, false).unwrap(), before);
+        let later = Store::inspect(tmp.path()).unwrap();
+        later.permit("read", e.as_str()).unwrap();
+        let during = query::inspect(&later, &e, false).unwrap();
+        assert_eq!(during["runs"][0]["state"], "running");
+        assert_eq!(during["unresolved_operations"].as_array().unwrap().len(), 1);
+        execution::reconcile(&mut writer, &e).unwrap();
+        assert_eq!(query::inspect(&later, &e, false).unwrap(), during);
+        let after = Store::open(tmp.path(), false).unwrap();
+        assert_eq!(
+            query::inspect(&after, &e, false).unwrap()["runs"][0]["state"],
+            "failed"
+        );
     }
 
     #[test]

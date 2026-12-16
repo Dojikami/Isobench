@@ -370,13 +370,27 @@ impl Cli {
             Self::List => list(&store.db),
             Self::Audit { actor } => {
                 let mut entries = vec![];
+                // Link checks only to effects recorded by the corresponding
+                // transaction. A read, replay or rollback creates no such link.
+                let mut links = std::collections::BTreeMap::new();
+                let mut stmt=store.db.prepare("SELECT h.seq, j.value,json_extract(CAST(h.entry AS TEXT),'$.decision') FROM history h,json_each(CAST(h.entry AS TEXT),'$.checks') j")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let sequence = row.get::<_, i64>(0)?.to_string();
+                    let decision: String = row.get(2)?;
+                    links.insert(
+                        row.get::<_, String>(1)?,
+                        json!({"sequence":sequence,"decision":decision}),
+                    );
+                }
                 for sha in store.history.access_ids()? {
                     let log = store.history.read_access(&sha)?;
                     if actor
                         .as_ref()
                         .is_none_or(|a| log["decision"]["actor"] == *a)
                     {
-                        entries.push(json!({"digest":sha,"record":log}));
+                        entries
+                            .push(json!({"digest":sha,"record":log,"transaction":links.get(&sha)}));
                     }
                 }
                 Ok(json!({"access":entries}))

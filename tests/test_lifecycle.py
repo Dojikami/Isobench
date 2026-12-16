@@ -81,6 +81,40 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(result["method_stage"], method)
             self.assertFalse(self.show()["open_deliverables"])
 
+    def test_state_guards_and_unknown_schema(self):
+        self.start()
+        self.resume()
+        db = sqlite3.connect(self.home / "controller.sqlite")
+        try:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (901,))
+            for mutation in ["assignments SET state='unknown'", "planned_tasks SET disposition='bad'",
+                             "operations SET reconciliation='pending'", "operations SET state='bad'",
+                             "evaluations SET outcome='unchecked'"]:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE " + mutation)
+            db.rollback()
+            db.execute("PRAGMA user_version=999")
+        finally:
+            db.close()
+        self.experiment("show", self.e, error="incompatible")
+        self.experiment("cancel", self.e, error="incompatible")
+        self.cli("integrity", "--upgrade", error="incompatible")
+
+    def test_monitor_checks_inventory_and_current_authority(self):
+        self.start()
+        self.resume("--steps", "1")
+        pin = sorted(self.guard.glob("*.intent"))[0]
+        other = self.guard / ("9"*20 + ".intent")
+        pin.rename(other)
+        self.experiment("show", self.e, error="outcome_unknown")
+        other.rename(pin)
+        self.show()
+        db = sqlite3.connect(self.home / "controller.sqlite")
+        db.execute("DELETE FROM actor_roles")
+        db.commit()
+        db.close()
+        self.experiment("show", self.e, error="outcome_unknown")
+
     def test_lifecycle_and_late_charge(self):
         start = self.start("--work-funding", "compute", "--evaluation-funding", "review")
         self.assertEqual(self.cli("command", "get", start["command_id"]), start)

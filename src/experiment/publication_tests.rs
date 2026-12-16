@@ -70,6 +70,9 @@ fn interrupted_decision() {
             "finish" => {
                 finish(root).unwrap();
             }
+            action if action.starts_with("abandon-") => {
+                Store::abandon(root, &action[8..]).unwrap();
+            }
             action if action.starts_with("issue-") => {
                 let mut store = Store::open(root, true).unwrap();
                 let mut record = store.load(&action[6..]).unwrap();
@@ -96,6 +99,7 @@ fn interrupted_decision() {
     for point in [
         "after_commit",
         "after_archive",
+        "staged_checkpoint",
         "after_checkpoint",
         "before_reply",
     ] {
@@ -112,6 +116,11 @@ fn interrupted_decision() {
             assert!(Store::open(root, false).is_err());
             assert!(Store::open(root, true).is_err());
         }
+        let pin: Value = serde_json::from_slice(
+            &fs::read(root.join(format!("checkpoints/{n:020}.intent"))).unwrap(),
+        )
+        .unwrap();
+        assert!(Store::abandon(root, pin["digest"].as_str().unwrap()).is_err());
         let status = finish(root).unwrap();
         assert_eq!(status["sequence"], n.to_string());
         assert_eq!(status, finish(root).unwrap());
@@ -168,11 +177,13 @@ fn first_committed_publication_and_repeated_interruption() {
 
 #[test]
 fn rollback_does_not_promote_an_intent() {
+    let (tmp, e, _) = fixture("staged_intent");
+    cancel(tmp.path(), &e).unwrap();
     let (tmp, e, n) = fixture("before_intent");
     assert_eq!(finish(tmp.path()).unwrap()["sequence"], (n - 1).to_string());
     cancel(tmp.path(), &e).unwrap();
     for point in ["after_intent", "before_commit"] {
-        let (tmp, _, n) = fixture(point);
+        let (tmp, e, n) = fixture(point);
         let root = tmp.path();
         assert!(finish(root).is_err());
         assert!(Store::open(root, true).is_err());
@@ -183,7 +194,73 @@ fn rollback_does_not_promote_an_intent() {
         assert_eq!(last, n - 1);
         assert!(!root.join(format!("checkpoints/{n:020}.json")).exists());
         assert!(!root.join(format!("recovery/{n:020}.json")).exists());
+        drop(db);
+        let pin = fs::read(root.join(format!("checkpoints/{n:020}.intent"))).unwrap();
+        let intent: Value = serde_json::from_slice(&pin).unwrap();
+        let abandon = |digest: &str| cli(root, &["integrity", "--abandon-intent", digest]);
+        assert!(abandon(&"a".repeat(64)).is_err());
+        let digest = intent["digest"].as_str().unwrap();
+        assert_eq!(abandon(digest).unwrap()["sequence"], n.to_string());
+        assert!(abandon(digest).is_err());
+        assert_eq!(
+            fs::read(root.join(format!("checkpoints/{n:020}.intent"))).unwrap(),
+            pin
+        );
+        let entry: Value =
+            serde_json::from_slice(&fs::read(root.join(format!("recovery/{n:020}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(entry["changes"], serde_json::json!([]));
+        assert_eq!(entry["abandoned"], digest);
+        assert!(cli(root, &["command", "get", &"1".repeat(32)]).is_err());
+        assert_eq!(
+            cli(root, &["experiment", "show", &e]).unwrap()["state"],
+            "active"
+        );
+        cancel(root, &e).unwrap();
+        finish(root).unwrap();
     }
+}
+
+#[test]
+fn deferred_constraint_failure_cannot_be_completed_as_a_success() {
+    let (tmp, mut store, experiment, r) = pending();
+    let root = tmp.path();
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "UPDATE executions SET origin='missing-receipt' WHERE id=?",
+        [&r.run],
+    )
+    .unwrap();
+    let err = store.history.commit(tx, "fixture.invalid").unwrap_err();
+    assert!(err.to_string().contains("outcome_unknown"));
+    assert!(format!("{err:#}").contains("FOREIGN KEY constraint failed"));
+    drop(store);
+    assert!(finish(root).is_err());
+    let marker: Value =
+        serde_json::from_slice(&fs::read(root.join("recovery/publishing")).unwrap()).unwrap();
+    Store::abandon(root, marker["digest"].as_str().unwrap()).unwrap();
+    let view = cli(root, &["experiment", "show", experiment.as_str()]).unwrap();
+    assert_eq!(view["runs"][0]["command_id"], r.command);
+    assert_eq!(view["state"], "active");
+    finish(root).unwrap();
+}
+
+#[test]
+fn interrupted_abandonment_and_ambiguous_tail() {
+    let (tmp, e, n) = fixture("before_commit");
+    let root = tmp.path();
+    let marker = root.join("recovery/publishing");
+    let intent: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    let digest = intent["digest"].as_str().unwrap();
+    fs::write(&marker, b"other").unwrap();
+    assert!(Store::abandon(root, digest).is_err());
+    fs::write(&marker, wire::commands::canonical(&intent).unwrap()).unwrap();
+    interrupt(root, &format!("abandon-{digest}"), "after_commit");
+    assert_eq!(finish(root).unwrap()["sequence"], n.to_string());
+    cancel(root, &e).unwrap();
 }
 
 #[test]

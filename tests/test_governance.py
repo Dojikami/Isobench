@@ -106,6 +106,9 @@ class Governance(unittest.TestCase):
         log = self.cli("governance", "audit", "--actor", "alice")["access"]
         self.assertTrue(all(row["record"]["source"] == self.principal for row in log))
         self.assertTrue(any(row["record"]["decision"]["allowed"] for row in log))
+        self.assertTrue(any(row["transaction"] and row["transaction"]["decision"].startswith("experiment.start") for row in log))
+        self.assertTrue(any(row["transaction"] is None and row["record"]["decision"]["action"] == "read" for row in log))
+        self.assertTrue(any(row["transaction"] and row["transaction"]["decision"].startswith("denied") for row in log))
         self.assertTrue(any(not row["record"]["decision"]["allowed"] for row in log))
 
     def test_standalone_receipt_and_access_integrity(self):
@@ -124,7 +127,10 @@ class Governance(unittest.TestCase):
         entries = [json.loads(p.read_bytes()) for p in (self.home / "recovery").glob("*.json")]
         entry = next(x for x in entries if x["decision"] == "run.create")
         self.assertEqual((entry["caller"], entry["actor"]), (self.principal, "direct"))
-        access = self.guard / "access" / (entry["authority"] + ".json")
+        checks = [self.guard / "access" / (sha + ".json") for sha in entry["checks"]]
+        self.assertEqual([json.loads(p.read_bytes())["decision"]["action"] for p in checks],
+                         ["start", "read", "start"])
+        access = checks[1]
         access.rename(self.root / "missing")
         self.cli("list", error="outcome_unknown")
         self.cli("integrity", "--finish-publication", error="outcome_unknown")
@@ -162,6 +168,11 @@ class Governance(unittest.TestCase):
         self.change(dict(schema="grant.issue/1", subject="two", issuer="one", action="read",
                          target=e, expires=self.until, parent=p), actor="three", error="invalid_change")
         child = self.grant("two", "read", e, parent=p, delegate=True, actor="one")
+        checks = self.cli("governance", "audit", "--actor", "one")["access"]
+        linked = [x["record"]["decision"] for x in checks if x["transaction"]
+                  and x["transaction"]["sequence"] == str(child["revision"])]
+        self.assertCountEqual([x["action"] for x in linked], ["read", "delegate"])
+        self.assertEqual(next(x for x in linked if x["action"]=="delegate")["parent"], p)
         self.grant("one", "read", e, parent=child["grant"], actor="two", error="delegation_cycle")
         leaf = self.grant("three", "read", e, parent=child["grant"], actor="two")
         self.grant("two", "read", e, parent=leaf["grant"], actor="three", error="issuer_denied")
@@ -278,6 +289,12 @@ class Governance(unittest.TestCase):
                        parameters_sha=hashlib.sha256(b"synthetic").hexdigest(), expires=int(time.time())+25)
             result = self.cli("governance", "check", self.save(req))
             self.assertTrue(result["controller_authorized"])
+            audit = self.cli("governance", "audit")["access"]
+            check = next(x for x in audit if x["digest"] == result["decision"])
+            self.assertEqual(check["transaction"]["decision"], "call.review")
+            matching = [x for x in audit if x["transaction"] == check["transaction"]]
+            self.assertCountEqual([x["record"]["decision"]["action"] for x in matching], ["execute","read",action])
+            self.assertIn(result["execution_decision"], [x["digest"] for x in matching])
             self.cli("governance", "check", self.save(dict(req, destination="other")), error="operation_conflict")
             self.assertFalse(self.cli("governance", "check", self.save(req))["forwarded"])
             self.assertFalse(any(result[k] for k in ["admitted", "operational", "forwarded"]))

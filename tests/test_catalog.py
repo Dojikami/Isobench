@@ -48,7 +48,8 @@ class Catalog(unittest.TestCase):
 
     def snapshot(self):
         return {p.relative_to(self.home): (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
-                for p in self.home.rglob("*") if p.is_file() and p.parent != self.home / "checkpoints/access"}
+                for p in self.home.rglob("*") if p.is_file() and p.parent != self.home / "checkpoints/access"
+                and p.name not in ("controller.sqlite-wal", "controller.sqlite-shm")}
 
     def test_exact_configuration_domain(self):
         fields = self.defs[0]["body"]["fields"]

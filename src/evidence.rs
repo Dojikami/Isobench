@@ -16,7 +16,10 @@ pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<String> {
     let sha = hash(data);
     let parent = path.parent().context("no evidence directory")?;
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".stage-")
+        .rand_bytes(16)
+        .tempfile_in(parent)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)?;
@@ -25,6 +28,56 @@ pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<String> {
     ensure!(fs::read(path)? == data, "publication readback failed");
     Ok(sha)
 }
+// Temporary names never confer authority. A process exit before the
+// no-replace operation may leave a regular staging file for offline cleanup.
+pub fn staging(item: &fs::DirEntry) -> Result<bool> {
+    Ok(item.file_type()?.is_file()
+        && item
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix(".stage-"))
+            .is_some_and(|tail| {
+                tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+            }))
+}
+
+pub fn protected(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().context("missing checkpoint directory")?;
+    let tmp = dir.join(format!(".stage-{}", &crate::storage::id()[..16]));
+    let mut file = File::create_new(&tmp)?;
+    file.write_all(data)?;
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(test)]
+    if path.extension().is_some_and(|ext| ext == "intent") {
+        crate::integrity::interrupt("staged_intent");
+    } else if path.file_stem().is_some_and(|s| s.len() == 20) {
+        crate::integrity::interrupt("staged_checkpoint");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (from, to) = (wide(&tmp), wide(path));
+        // SAFETY: both NUL-terminated buffers remain live through the call.
+        // No REPLACE_EXISTING flag. tempfile persist resets Windows readonly.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(&tmp, path)?;
+        fs::remove_file(tmp)?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 pub fn save(path: &Path, value: &impl Serialize) -> Result<String> {
     let data = serde_json::to_vec(value)?;
     ensure!(data.len() as u64 <= LIMIT, "oversized evidence");

@@ -15,14 +15,14 @@ supervision = { package = "isobench-supervision", path = "supervision" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
-rusqlite = { version = "0.38", features = ["bundled","backup"] }
+rusqlite = { version = "0.38", features = ["bundled","backup","hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version="0.61.2", features=["Win32_Security","Win32_System_Threading","Win32_Foundation"] }
+windows-sys = { version="0.61.2", features=["Win32_Security","Win32_System_Threading","Win32_Foundation","Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
