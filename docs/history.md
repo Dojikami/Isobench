@@ -1,6 +1,6 @@
 # Read historical records offline
 
-The seven previous release tags preserve their source, dependency locks, tests,
+The eight previous release tags preserve their source, dependency locks, tests,
 commands and method semantics. Keep each original manifest, external seal,
 deployment record, provenance and the matching trusted executable and dependencies
 in private storage. Keep the earlier decision even if a later method disagrees.
@@ -15,6 +15,23 @@ A missing input stays missing.
 | milestone-5 | Table/1 actions, hidden trials, paired outcomes and draft reports |
 | milestone-6 | Direct offline methods with `installation/1`, schema 6 and `record/2`. The historical `verified` stage records checker agreement. |
 | milestone-7 | Catalog, selected coordinates and frozen configuration under schema 7. Method records use `record/3`. |
+| milestone-8 | Version 0.8.0 experiment lifecycle and command receipts under schema 8, with post-commit archives and checkpoints. |
+
+## Moving from 0.8.0 to 0.8.1
+
+Preserve the [original M8 controller](https://github.com/Dojikami/Isobench/tree/milestone-8),
+its entire home, checkpoints, role bindings, evidence and external seals.
+Use it for prior stores and outstanding work. Version 0.8.1 requires a
+fresh schema 801 home and an empty checkpoint directory. The owner binding
+changes to `owner/2`. Existing method exports keep their `record/3`
+interpretation.
+
+The earlier writer left no independent digest for a transaction interrupted
+immediately after commit. Retrofitting such a digest from the database would
+assume the history that needs verification. The corrected controller refuses
+old stores and cannot finish their publications. Preserve any uncertain
+installation for independent review. Never reset its version or copy
+receipts into a new installation.
 
 ## Moving from 0.7 to 0.8
 

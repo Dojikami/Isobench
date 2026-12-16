@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 8. The example uses a POSIX shell. On Windows
+private directory for schema 801. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -166,8 +166,11 @@ A database snapshot alone cannot restore the installation.
 
 Each decision includes the caller, sequence, preceding digest, decision and
 ordered row changes, including before and after digests and recovery values.
-The controller archives the entry in `recovery/` and writes a separate,
-create-only, read-only checkpoint before success or dependent dispatch.
+Before SQLite commits, the controller saves a create-only digest in the
+checkpoint directory and a temporary marker in `recovery/publishing`.
+After commit it archives the entry in `recovery/`, writes the final
+checkpoint, verifies both and removes the marker. Only then can it report
+success or dispatch dependent work.
 Recovery entries can include **protected evaluation inputs**. Restrict
 access to them just as for the database.
 
@@ -175,13 +178,44 @@ The default checkpoint directory is `checkpoints/` under the private home.
 For independent administration, set `ISOBENCH_CHECKPOINTS` before the first
 write to a dedicated empty local directory outside the database restore
 path. Use OS controls that allow creation and reading and prevent alteration
-or deletion of existing checkpoints. The example separates the paths under
+or deletion of existing intents and checkpoints. The example separates the paths under
 one account. Read-only files alone cannot defend against an administrator
 who can replace both stores.
 
-If the lock, binding, history, checkpoint or database disagrees, the
-controller withholds further work. An `outcome_unknown` response may mean
-a commit survived without its archive or checkpoint. Preserve the stores
-and compare with independent records before recovery. Never clear a
-checkpoint or resubmit under a new ID to bypass uncertainty. This release
-has no automated restoration, ownership transfer or remote recovery.
+## Finish an interrupted publication
+
+After an unexpected process exit or `outcome_unknown`, keep the original
+installation, checkpoint path and account. Preserve the stores. Ordinary
+commands refuse unfinished publication. To check the installation and
+finish one independently pinned, committed entry, use the following commands.
+Replace `COMMAND_ID` with the ID of the interrupted command if it has a receipt.
+
+```sh
+"$app" integrity --finish-publication
+"$app" command get COMMAND_ID
+```
+
+The first command takes the exclusive writer lock. It can open an existing
+SQLite journal and verify the latest committed state. It never initializes
+a home, changes a decision, restores a database, takes ownership, invokes a
+role or retries a command. On a complete installation it returns the existing
+checkpoint. Use the original command ID to check the receipt and inspect
+the experiment before deciding whether to resume.
+
+| Interruption point | Result on restart |
+| --- | --- |
+| Before the independent intent | SQLite rolls back uncommitted work. A previously complete installation can verify its prior head. An incomplete first installation has no trusted history. |
+| Intent or local marker written, commit absent | The independent store is ahead. A rollback could look the same. The controller stops even if the preceding history agrees. |
+| During commit | SQLite determines whether a committed row exists. An intent alone never authorizes replay. |
+| Committed, neither file published | With a matching marker, intent, full chain and database, create the missing archive and checkpoint. |
+| Archive present, final checkpoint absent | Verify the exact archive bytes, then create only the checkpoint. |
+| Both present, marker remains | Verify both files and clear the marker. An interruption during completion follows the same rules. |
+| Marker cleared, reply lost | Verify the complete installation and retrieve the original receipt. A missing confirmed file blocks use. |
+
+The table assumes complete, readable files at each boundary. A partial file,
+unexpected directory entry, earlier gap, out-of-order checkpoint, changed
+row, unrecognized binding or mismatched digest blocks completion. No file
+is replaced. Keep all files for independent review on failure. Never delete
+an intent, marker, journal or checkpoint to force a restart. A surviving
+operation still requires normal reconciliation. No automatic restoration,
+controller replacement or remote recovery is available.

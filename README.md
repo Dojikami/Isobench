@@ -11,11 +11,15 @@ repetitions, inspect delivery and evaluation, and record findings. Receipts
 bind decisions to the local account. Recovery entries and separate integrity
 checkpoints cover database changes.
 
+**0.8.1** adds [verified completion of an interrupted publication](docs/experiments.md#finish-an-interrupted-publication)
+and separates the stored activity graph from the local execution template.
+Use a fresh home and checkpoint directory for this version.
+
 **Execution remains offline.** The reference methods
 perform deterministic classification and replay supplied responses, including
-Table/1 transformations. They make no model calls. Use a **new private
-controller directory**. Use the [M7 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-7)
-for the previous controller store. For the earlier service adapters, studies,
+Table/1 transformations. They make no model calls. Use the
+[original M8 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-8)
+for 0.8.0 stores. For the earlier service adapters, studies,
 ablations and original CLI, see the [M5 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-5).
 Keep earlier evidence and its original interpretation using the
 [historical readback guide](docs/history.md).

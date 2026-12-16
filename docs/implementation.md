@@ -86,7 +86,7 @@ writer finish recovery before retrying. Never remove journals by hand.
 
 ## State and failure handling
 
-The controller locks a private directory, requires schema 8 and uses SQLite
+The controller locks a private directory, requires schema 801 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -134,8 +134,39 @@ a documented gap. Verification and export recheck the published bytes.
 The [inspection queries](../src/experiment/query.rs) preserve the difference
 between current obligations and the recorded findings.
 
-[Integrity checks](../src/integrity.rs) use an ordered recovery entry per
-decision and a separate checkpoint before dependent work. For the small
+### Activity storage and execution
+
+[Storage](../src/schema.sql) accepts bounded activity kind identifiers and
+same-experiment dependency edges. Keys reject duplicate edges, a recursive
+ancestor check rejects cycles and an edge cannot be retargeted in place.
+This permits chains, branching and several predecessors without adding a new
+database constraint for each kind.
+
+The [local template](../src/experiment/decision.rs) creates one required
+workload and one required evaluation per run. The
+[executor](../src/experiment/execution.rs) checks both kinds, deliverables,
+required flags and the exact incoming edges before issuing assignments.
+Unsupported pairs cannot fall back to standalone execution. Additional
+activities can appear in inspection and gate conclusion. The CLI has no
+general graph submission or scheduling interface. The frozen plan, execution,
+evaluation and operation records still describe this run-based workflow.
+A new executable activity needs its own planning and dispatch semantics.
+
+### Publication after a decision
+
+[Integrity checks](../src/integrity.rs) verify a protected intent for each
+sequence. A `.intent` file pins the candidate checkpoint bytes before
+commit. The matching `.json` checkpoint confirms publication after commit.
+Both are create-only and retained. The local marker identifies unfinished
+work. Only the independent digest can corroborate the candidate outside
+SQLite. The [completion command](experiments.md#finish-an-interrupted-publication)
+requires the original lock and account, an intact prefix, exactly the
+expected files and a full match between recovered rows and current state.
+It accepts at most the last committed entry. No independent intent can
+establish that an absent SQLite decision committed.
+
+This adds a protected write and a local marker per decision. A crash with
+only an intent may require operator investigation. For the small
 single-writer deployment the controller computes deltas by scanning the
 application tables inside the write transaction and verifies history at
 open. This favors a simple reconstruction check over throughput. Large
@@ -180,7 +211,8 @@ decision. Use a new run for a fresh execution.
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
 | Role boundary | Disallowed imports, synthetic file, network and credential probes, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. This is no general native sandbox. |
-| Recovery and integrity | Controller restart at selected transitions, corrupted history, wrong target, stale bindings, duplicate commands and changed intermediate evidence with recomputed digests | No power-loss, backup restore, remote takeover or hostile storage qualification |
+| Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
+| Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, backup restore, remote takeover or hostile storage qualification |
 | Calculation | Both reference methods, direct and interactive paths, classification policies and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 
 These are local checks. Every run reports deployment qualification as
