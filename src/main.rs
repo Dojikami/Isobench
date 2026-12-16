@@ -384,7 +384,7 @@ fn run(cli: Cli) -> Result<Value> {
         } => {
             ensure!(include_protected, "export requires --include-protected");
             let db = store(false)?;
-            experiment::execution::exportable(&db.db, &run)?;
+            experiment::execution::exportable(&db, &run)?;
             let r = db.load(&run)?;
             ensure!(!r.verify()?.running(), "operation unresolved");
             let mut b = fs::DirBuilder::new();

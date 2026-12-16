@@ -31,6 +31,7 @@ def frozen():
              ROOT / "supervision/src/lib.rs", ROOT / "src/record.rs"]
     paths.extend([ROOT / "wire/src/decode.rs", ROOT / "src/installation.rs", ROOT / "src/main.rs"])
     paths.extend((ROOT / "src").rglob("*.rs"))
+    paths.extend((ROOT / "wire/src").rglob("*.rs"))
     return {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in set(paths)}
 
 

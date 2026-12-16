@@ -31,12 +31,25 @@ pub fn standalone(db: &Connection, run: &str) -> Result<()> {
     ensure!(work(db, run)?.is_none(), "use experiment resume or cancel");
     Ok(())
 }
-pub fn exportable(db: &Connection, run: &str) -> Result<()> {
+pub fn exportable(store: &Store, run: &str) -> Result<()> {
+    let db = &store.db;
     if let Some(w) = work(db, run)? {
         ensure!(
             state(db, &w.work)? == "completed",
             "submission not published"
         );
+        let expected: String = db.query_row(
+            "SELECT evidence FROM activities WHERE id=?",
+            [w.work.as_str()],
+            |r| r.get(0),
+        )?;
+        let path = store
+            .root
+            .join("published")
+            .join(run)
+            .join("submission.json");
+        let _: wire::Submission =
+            evidence::checked(&path, &expected).context("published submission unavailable")?;
     }
     Ok(())
 }
@@ -98,7 +111,16 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
     };
     if matches!(event, Event::Start { .. }) {
         if role != Role::Executor {
-            ensure!(state(tx, &w.work)? == "completed", "publication_required");
+            let satisfied: bool = tx.query_row(
+                "SELECT COUNT(*)>0 AND MIN(a.state='completed') FROM dependencies d
+                JOIN activities a ON a.id=d.predecessor WHERE d.activity=?",
+                [a.as_str()],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                satisfied && state(tx, &w.work)? == "completed",
+                "publication_required"
+            );
         }
         if role == Role::Checker {
             ensure!(state(tx, a)? == "finalizing", "missing assessment");

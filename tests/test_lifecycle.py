@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -56,6 +57,8 @@ class Lifecycle(unittest.TestCase):
     def test_lifecycle_and_late_charge(self):
         start = self.start("--work-funding", "compute", "--evaluation-funding", "review")
         self.assertEqual(self.cli("command", "get", start["command_id"]), start)
+        hint = self.home / "requests" / (start["command_id"] + ".json")
+        self.assertEqual(json.loads(hint.read_bytes())["fingerprint"], start["fingerprint"])
         self.experiment("conclude", self.e, "--findings", "early", error="required_activity_open")
         v = self.show()
         self.assertEqual([a["funding"] for a in v["activities"]], ["compute", "review"])
@@ -246,3 +249,33 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(all(a["state"] == "completed" for a in view["activities"]))
         self.assertEqual(view["open_deliverables"], [])
         self.experiment("conclude", self.e, "--findings", "All included coordinates exercised")
+
+    def test_lost_published_evidence_withholds_assessment_and_export(self):
+        self.start()
+        self.resume("--steps", "2")
+        (self.home / "published" / self.run_id / "submission.json").write_bytes(b"changed")
+        self.resume()
+        v = self.show()
+        self.assertEqual(v["runs"][0]["outcome"], "inconclusive")
+        self.assertEqual(v["runs"][0]["gap"], "evidence_unavailable")
+        self.assertEqual(v["activities"][0]["state"], "completed")
+        self.assertEqual([o["action"] for o in v["operations"]], ["execute"])
+        self.cli("export", self.run_id, self.base / "bad", "--include-protected",
+                 error="published submission unavailable")
+
+    def test_direct_receipt_cannot_be_reused_as_experiment(self):
+        command = "7" * 32
+        raw = ["run", *self.inputs, "--command-id", command, "--steps", "0"]
+        result = self.cli(*raw)
+        self.profile.rename(self.base / "moved")
+        self.assertEqual(self.cli(*raw), result)
+        self.assertEqual(self.cli("command", "get", command)["references"]["run"], result["run"])
+        self.experiment("start", *self.inputs, "--command-id", command, error="command_conflict")
+
+    def test_copied_checkpoint_directory_cannot_redirect_authority(self):
+        self.start()
+        other = self.base / "copy"
+        shutil.copytree(self.guard, other)
+        self.env["ISOBENCH_CHECKPOINTS"] = str(other)
+        self.experiment("resume", self.e, error="outcome_unknown")
+        self.assertFalse((self.home / "records").exists())

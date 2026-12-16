@@ -21,6 +21,7 @@ struct Binding {
     generation: String,
     owner: String,
     location: String,
+    checkpoint_store: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +199,13 @@ impl History {
                 generation: "1".into(),
                 owner: caller.id().into(),
                 location: location.clone(),
+                checkpoint_store: hash(
+                    guard
+                        .canonicalize()?
+                        .to_str()
+                        .context("invalid checkpoint path")?
+                        .as_bytes(),
+                ),
             };
             ensure!(
                 fs::symlink_metadata(&guard)?.is_dir() && fs::read_dir(&guard)?.next().is_none(),
@@ -218,6 +226,14 @@ impl History {
             binding.schema == "owner/1"
                 && binding.owner == caller.id()
                 && binding.location == location
+                && binding.checkpoint_store
+                    == hash(
+                        guard
+                            .canonicalize()?
+                            .to_str()
+                            .context("invalid checkpoint path")?
+                            .as_bytes()
+                    )
                 && binding.generation == "1",
             "owner or installation mismatch"
         );

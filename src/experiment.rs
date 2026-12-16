@@ -151,6 +151,7 @@ impl Cli {
                 evidence,
             },
         };
+        let generated = command_id.is_none();
         let cmd = Command {
             command_id: command_id.unwrap_or_else(fresh),
             on_behalf_of: None,
@@ -158,7 +159,7 @@ impl Cli {
         };
         let (cmd, sha) = commands::decode(&serde_json::to_vec(&cmd)?)?;
         eprintln!("command_id {}", cmd.command_id.as_str());
-        deliver(home, profile, cmd, &sha)
+        deliver(home, profile, cmd, &sha, generated)
     }
 }
 
@@ -249,8 +250,25 @@ fn accept(
     Ok((result, true))
 }
 
-fn deliver(home: &Path, profile: Option<&Path>, cmd: Command, sha: &str) -> Result<Value> {
+fn deliver(
+    home: &Path,
+    profile: Option<&Path>,
+    cmd: Command,
+    sha: &str,
+    generated: bool,
+) -> Result<Value> {
     let mut store = Store::open(home, true)?;
+    if generated {
+        // This client-side hint is neither a receipt nor proof of acceptance.
+        let path = store
+            .root
+            .join("requests")
+            .join(format!("{}.json", cmd.command_id.as_str()));
+        evidence::save(
+            &path,
+            &json!({"command_id":cmd.command_id,"fingerprint":sha}),
+        )?;
+    }
     let (result, new) = match accept(&mut store, profile, &cmd, sha) {
         Ok(v) => v,
         Err(err) => {
@@ -264,14 +282,17 @@ fn deliver(home: &Path, profile: Option<&Path>, cmd: Command, sha: &str) -> Resu
         }
     };
     if new && let Action::Resume { experiment, steps } = cmd.request {
-        let i = Installation::load(profile.context("installation_required")?)?;
-        execution::drive(&mut store, &experiment, &i, steps)?;
+        let mut run = || -> Result<()> {
+            let i = Installation::load(profile.context("installation_required")?)?;
+            execution::drive(&mut store, &experiment, &i, steps)
+        };
+        run().context("outcome_unknown: resume accepted, inspect the receipt and experiment")?;
     }
     Ok(result)
 }
 pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
     let result = commands::read(std::io::stdin().lock())
-        .and_then(|(cmd, sha)| deliver(home, profile, cmd, &sha));
+        .and_then(|(cmd, sha)| deliver(home, profile, cmd, &sha, false));
     let response = result.unwrap_or_else(|e| {
         let code = e.to_string();
         let public = if code.starts_with("outcome_unknown") {
