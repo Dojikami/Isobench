@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -33,7 +34,7 @@ class Catalog(unittest.TestCase):
         if error is not None:
             self.assertNotEqual(result.returncode, 0, (args, result.stdout))
             self.assertIn(error, result.stderr)
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0, (args, result.stderr))
         return json.loads(result.stdout)
 
@@ -331,3 +332,47 @@ class Catalog(unittest.TestCase):
         self.prepare(dict(self.request, axes=[dict(field="always", values=[False, True])]),
                      action="run", error="failed validation")
         self.assertFalse((self.home / "records").exists())
+
+    def test_mandatory_exact_review_and_resume(self):
+        self.install()
+        desc = self.cli("--profile", self.profile, "describe")
+        self.assertEqual(desc["mechanism"], "restricted-wasm/1")
+        cap = desc["capabilities"][0]
+        self.defs[2]["body"]["requires"] = {"capabilities": [cap]}
+        self.register(self.defs)
+        error = self.prepare(error="capability_unverified")
+        configuration = re.search(r"configuration ([0-9a-f]{64})", error)[1]
+        evidence = self.root / "example-observation"
+        evidence.write_bytes(b"local synthetic review fixture")
+        review = dict(schema="qualification/1", target=desc["target"], configuration=configuration,
+                      capability=cap, issuer="fixture", evidence_sha=hashlib.sha256(evidence.read_bytes()).hexdigest(),
+                      limitations="Coverage confined to this test")
+        self.binding["reviews"] = [dict(file=evidence.name, review=review)]
+        self.save(self.profile, self.binding)
+        p = self.prepare()
+        self.assertEqual(p["reviews"], [review])
+        self.prepare(dict(self.request, overrides={"policy": "majority"}), error="capability_unverified")
+        result = self.prepare(None, "--expect", p["fingerprint"], "--steps", "0", action="run")
+        self.save(self.profile, dict(self.binding, reviews=[]))
+        self.cli("--profile", self.profile, "resume", result["run"], error="qualification changed")
+        self.assertEqual(self.cli("show", result["run"])["stage"], "pending")
+        self.save(self.profile, self.binding)
+        done = self.cli("--profile", self.profile, "resume", result["run"])
+        self.assertEqual(done["stage"], "agreed")
+        self.assertEqual(done["deployment"], "unqualified")
+
+    def test_distinct_binary_does_not_prove_independence(self):
+        self.install()
+        self.register(self.defs)
+        original = self.prepare()
+        checker = self.binding["roles"]["checker"]
+        # Add an inert custom section to a byte-for-byte copy of the code.
+        module = self.root / "other.wasm"
+        module.write_bytes(Path(checker["file"]).read_bytes() + b"\x00\x02\x01z")
+        checker.update(file=module.name, sha256=hashlib.sha256(module.read_bytes()).hexdigest())
+        self.save(self.profile, self.binding)
+        self.prepare(None, "--expect", original["fingerprint"], action="run", error="plan_changed")
+        run = self.prepare(action="run")
+        self.assertFalse(run["same_assessor_checker_binary"])
+        self.assertEqual(run["recorded_semantics"], "agreed")
+        self.assertEqual(run["implementation_independence"], "not_established")

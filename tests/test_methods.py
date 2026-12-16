@@ -30,7 +30,8 @@ def frozen():
     paths = [BIN, ROOT / "src/schema.sql", ROOT / "wire/src/lib.rs",
              ROOT / "supervision/src/lib.rs", ROOT / "src/record.rs"]
     paths.extend([ROOT / "wire/src/decode.rs", ROOT / "src/installation.rs", ROOT / "src/main.rs"])
-    return {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in paths}
+    paths.extend((ROOT / "src").rglob("*.rs"))
+    return {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in set(paths)}
 
 
 def task(name, outputs, needs=()):
@@ -92,7 +93,7 @@ class Methods(unittest.TestCase):
     def tearDownClass(cls):
         if cls.pins != frozen():
             raise AssertionError("common build changed")
-        print("Unchanged build", cls.pins)
+        print("Unchanged files", len(cls.pins), "controller", cls.pins[str(BIN.relative_to(ROOT))])
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -311,3 +312,32 @@ class Methods(unittest.TestCase):
             r = self.start(p, k)
             self.assertEqual(r["assessment"], [["sort", expected]])
             audit(*self.export(r))
+
+    def test_register_standalone_observation_method(self):
+        def entry(name, kind, **body):
+            return dict(schema="definition/1", id=name + "@1",
+                        provenance=dict(source="standalone", revision="1"), body=dict(kind=kind, **body))
+
+        events = [dict(seq=i, task=None, data=n) for i, n in [(1, 2), (2, 9)]]
+        docs = [
+            entry("observer", "method", operation=dict(name="fixture.1", contract="method/1", input="workload/2"),
+                  fields={"events": dict(type="list", default=events),
+                          "window": dict(type="integer", unit="ms", default=dict(value=1, unit="ms"))}),
+            entry("observe", "workload", method="observer@1", objective="Check event transfer", tasks=[],
+                  metrics={"delta": "integer"}, criteria={"difference": 7}, collection={"events": True},
+                  preservation="sealed"),
+            entry("window", "benchmark", workload="observe@1", defaults={"window": dict(value=2, unit="ms")}),
+            entry("local", "profile", method="observer@1", settings={"window": dict(value=3, unit="ms")})]
+        self.cli("catalog", "register", save(self.root / "definitions", docs))
+        req = dict(schema="resolve/1", source="window@1", profile="local@1")
+        args = [save(self.root / "request", req), "--key", save(self.root / "answers", keys())]
+        row = self.cli("plan", *args)["combinations"][0]
+        self.assertEqual(row["settings"]["window"], {"value": 3, "unit": "ms"})
+        self.assertEqual(row["origins"]["window"], "profile")
+        req["overrides"] = {"window": dict(value=4, unit="ms")}
+        save(args[0], req)
+        preview = self.cli("plan", *args)
+        self.assertEqual(preview["combinations"][0]["settings"]["window"]["value"], 4)
+        run = self.cli("run", *args, "--expect", preview["fingerprint"])
+        self.assertEqual(run["assessment"], [[None, "pass"]])
+        self.export(run)

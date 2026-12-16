@@ -3,7 +3,7 @@
 use crate::{
     catalog::{Capability, Operation, Requirements, sha},
     evidence,
-    installation::{Installation, Pins},
+    installation::{Installation, Mechanism, Pins},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,20 +18,15 @@ use wire::{digest, hash, id};
 pub struct Description {
     schema: String,
     pub target: String,
+    mechanism: Mechanism,
     pub operations: Vec<Operation>,
     capabilities: Vec<Capability>,
 }
 impl Description {
     pub fn for_installation(pins: &Pins, controller: &str) -> Result<Self> {
-        Ok(Self {
-            schema: "describe/1".into(),
-            target: digest(&("installation-target/1", controller, pins))?,
-            operations: vec![Operation {
-                name: pins.method.clone(),
-                contract: pins.contract.clone(),
-                input: "workload/2".into(),
-            }],
-            capabilities: vec![Capability {
+        // New runners must explicitly declare their own supported guarantees.
+        let capabilities = match pins.mechanism {
+            Mechanism::RestrictedWasm => vec![Capability {
                 operation: pins.method.clone(),
                 name: "bounded-reply".into(),
                 scope: "invocation".into(),
@@ -41,6 +36,17 @@ impl Description {
                 ]
                 .into(),
             }],
+        };
+        Ok(Self {
+            schema: "describe/1".into(),
+            mechanism: pins.mechanism,
+            target: digest(&("installation-target/1", controller, pins))?,
+            operations: vec![Operation {
+                name: pins.method.clone(),
+                contract: pins.contract.clone(),
+                input: "workload/2".into(),
+            }],
+            capabilities,
         })
     }
     pub fn supports(&self, op: &Operation) -> Result<()> {

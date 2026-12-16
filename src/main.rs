@@ -253,7 +253,7 @@ fn run(cli: Cli) -> Result<Value> {
                 Some((combination, repetition)),
             )?;
             ensure!(
-                expect.is_none_or(|s| prepared.preview["fingerprint"] == s),
+                expect.is_none_or(|s| prepared.fingerprint == s),
                 "plan_changed: changed fingerprint"
             );
             let definition = prepared.definition;

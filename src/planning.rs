@@ -192,6 +192,7 @@ impl Selection {
 }
 
 pub struct Prepared {
+    pub fingerprint: String,
     pub preview: Value,
     pub definition: Definition,
 }
@@ -241,10 +242,12 @@ pub fn prepare(
         d.validate()?;
         install.preflight()?;
         validate(install, &d.plan)?;
-        let preview = json!({"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":digest(&d)?,
+        let fingerprint = digest(&d)?;
+        let preview = json!({"schema":"preview/1","method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":fingerprint,
             "deployment":"unqualified","qualification":"unverified","description":desc});
         return Ok(Prepared {
             definition: d,
+            fingerprint,
             preview,
         });
     }
@@ -312,7 +315,7 @@ pub fn prepare(
         resolution,
         combination,
         repetition,
-        preview_sha: fingerprint,
+        preview_sha: fingerprint.clone(),
     };
     let definition = Definition {
         plan,
@@ -327,6 +330,7 @@ pub fn prepare(
         "plan too large"
     );
     Ok(Prepared {
+        fingerprint,
         preview,
         definition,
     })
