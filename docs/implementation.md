@@ -7,7 +7,7 @@ artifact is judged. The controller owns identity, limits, transitions, coverage
 and integrity. It must be possible to change the method without introducing
 a new controller job variant, verdict rule, SQL column or export field.
 
-M6 uses a Rust controller, local SQLite, file evidence and a separate Rust
+Isobench uses a Rust controller, local SQLite, file evidence and a separate Rust
 host process for each role. The process runs an import-free WebAssembly module
 using a bounded interpreter. This supplies an enforceable interface even on a
 machine where an ordinary child process would share the operator's filesystem
@@ -46,9 +46,47 @@ two reference calculations separately and emits a receipt tied to the record
 digest. Its scope excludes installation, deployment and sensor behavior. It
 never changes the run's recorded decision.
 
+## Registry and provision decisions
+
+The [catalog](../src/catalog.rs) stores typed data in the controller
+database. A method's logical operation includes its contract and input
+versions. Executable paths belong to the [installation](../src/installation.rs).
+The current runner provides a [description](../src/provision.rs) tied to
+the controller and binding hashes. A future runner must separately establish
+isolation and declare its own capabilities. It can carry the same logical
+messages without changing a benchmark definition.
+
+```text
+catalog register -> SQLite definitions and dependency digests
+                                   |
+resolve/1 + protected input -> read-only snapshot -> configuration matrix
+                                   |                       |
+installation -> describe + reviewed coverage -> compatibility checks
+             -> probe (expires separately)                 |
+                                             isolated validation
+                                                          |
+                                   preview digest + selected coordinate
+                                                          |
+                                   run -> record/3 with frozen inputs
+```
+
+[Resolution](../src/planning.rs) is deterministic over a closed set of
+revisions. [Matrix expansion](../src/planning/matrix.rs) preserves order
+and exclusions. Each selected run stores the resolution so offline checking
+can recompute it without a registry. This trades space for portability and
+bounds the size of a plan. The Python reference audit checks execution and
+assessment. It does not independently implement the registry resolver.
+
+The [catalog reader](../src/storage.rs) takes a shared guard against the
+controller writer and opens a local immutable SQLite snapshot. An ordinary
+read-only open can create WAL sidecar files. The snapshot is safe only
+under the single-writer contract and with no pending journal data. An
+active writer or nonempty journal blocks catalog queries. Let the original
+writer finish recovery before retrying. Never remove journals by hand.
+
 ## State and failure handling
 
-The controller locks a private directory, requires schema 6 and uses SQLite
+The controller locks a private directory, requires schema 7 and uses SQLite
 WAL, FULL synchronization, foreign keys and short immediate transactions.
 Each admission binds a command ID to a fingerprint of the plan, protected
 input, pinned roles, checker grant and controller binary. A repeated command
@@ -82,6 +120,10 @@ decision. Use a new run for a fresh execution.
 
 | Scope | Evidence | Remaining limit |
 | --- | --- | --- |
+| Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and pending journal refusal | One local controller, trusted storage and operator, no distributed catalog |
+| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One selected coordinate per run. No experiment scheduling or reservation |
+| Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | Service definitions are data only. No native or VM runner, provider execution, agent integration or live enforcement |
+| Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
 | Role boundary | Disallowed imports, synthetic file, network and credential probes, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. This is no general native sandbox. |
@@ -105,7 +147,7 @@ installation or prove a module's honesty. The interpreter is part of the
 trusted computing base. Pin approved binaries and treat all author-supplied
 data, including report content, as untrusted.
 
-Use the [historical readback guide](history.md) for original study, panel,
-ablation and program records. The M6 store does not upgrade or resume them.
+Use the [historical readback guide](history.md) for earlier method, study, panel,
+ablation and program records. The M7 store does not upgrade or resume them.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

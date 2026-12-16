@@ -5,11 +5,17 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**0.6 is an offline release with a new interface.** The reference methods
+**0.7 adds the [definition registry and configuration planner](docs/catalog.md).**
+Register versioned definitions, inspect dependencies, preview a matrix and
+run a selected combination. The registry stores logical contracts. The
+installation binds code to a supported execution mechanism.
+
+**Execution remains offline.** The reference methods
 perform deterministic classification and replay supplied responses, including
 Table/1 transformations. They make no model calls. Use a **new private
-controller directory**. For live adapters, matrices, studies, ablations and
-the original CLI, see the [M5 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-5).
+controller directory**. Use the [M6 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-6)
+for the previous store and agreement records. For live adapters, automated
+matrix execution, studies, ablations and the original CLI, see the [M5 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-5).
 Keep earlier evidence and its original interpretation using the
 [historical readback guide](docs/history.md).
 
@@ -24,6 +30,12 @@ rustup target add wasm32-unknown-unknown
 cargo build --release --locked -p isobench
 cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table
 ```
+
+## Choose a workflow
+
+- [Preview a registered configuration](docs/catalog.md#preview-and-run-a-registered-workload)
+  to inspect field origins, excluded combinations, capabilities and repetitions.
+- Use the direct example below for a complete workload with no catalog.
 
 ## Run an example
 
@@ -76,8 +88,8 @@ resumption and method reports need `--profile`. Inspect the returned JSON even
 when the command succeeds. A persisted failure is a valid record.
 `stage: agreed` records semantic agreement. Neither a separate process nor a
 different binary establishes implementation independence. The Python audit
-produces a separate receipt for independent replay of the reference calculations. A task can
-still fail or be inconclusive. The recorded conclusion, current
+produces a separate receipt for independent replay of the reference
+calculations. A task can still fail or be inconclusive. The recorded conclusion, current
 `semantic_recheck`, byte integrity and deployment qualification are separate.
 
 ## Development
@@ -96,7 +108,8 @@ python -I -B -m unittest discover -s tests -v
 
 The suite compiles a standalone fixture against the shared messages and checks
 the frozen release binary, storage, permission boundaries, malformed replies,
-interruption and offline verification. It opens a test listener on loopback
+interruption and offline verification. Catalog tests cover atomic registration,
+read-only resolution, drift, scoped reviews and incompatible operations. It opens a test listener on loopback
 to detect unexpected access. No provider or VM is needed.
 
 Licensed under [Apache 2.0](LICENSE).

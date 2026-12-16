@@ -1,6 +1,6 @@
 # Read historical records offline
 
-The five original release tags preserve their source, dependency locks, tests,
+The six previous release tags preserve their source, dependency locks, tests,
 commands and method semantics. Keep each original manifest, external seal,
 deployment record, provenance and the matching trusted executable and dependencies
 in private storage. Keep the earlier decision even if a later method disagrees.
@@ -13,6 +13,25 @@ A missing input stays missing.
 | milestone-3 | Reader contexts, conditional arbitration and role costs |
 | milestone-4 | Rotated controls, matched cases and ablation reports |
 | milestone-5 | Table/1 actions, hidden trials, paired outcomes and draft reports |
+| milestone-6 | Direct offline methods with `installation/1`, schema 6 and `record/2`. The historical `verified` stage records checker agreement. |
+
+## Moving from 0.6 to 0.7
+
+Use a new private home. Preserve the original controller, role binaries,
+bindings, receipts, stores and external digests. Use the
+[M6 CLI and auditor](https://github.com/Dojikami/Isobench/tree/milestone-6)
+on offline copies for M6 records. Confirm that a wrong seal is rejected.
+A previous `verified` stage cannot establish that the checker was independently
+implemented. Keep historical interpretations as recorded.
+
+For new runs, regenerate operator bindings with `bind`. Review all five
+role grants and the checker input grant again. The logical `method/1`
+messages and `workload/2` files remain usable with compatible modules.
+New records use `record/3`, `installation/2` and database schema 7.
+Recheck the preview after changing binaries or definitions. There is no
+in-place upgrade or cross-version resume.
+
+## Earlier records
 
 Consult the versioned [example plans](https://github.com/Dojikami/Isobench/tree/milestone-5/examples),
 [adapter guide](https://github.com/Dojikami/Isobench/blob/milestone-5/docs/adapters.md)
