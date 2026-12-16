@@ -5,7 +5,9 @@ use crate::{
     record::{Event, Failure, Record, Stage, valid_id},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+#[cfg(test)]
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -63,6 +65,7 @@ impl Store {
         let root = root.canonicalize()?;
         let history = crate::integrity::History::open(&db, &root, false)
             .context("outcome_unknown: integrity check failed")?;
+        history.verify_lock(&lock, false)?;
         Ok(Self {
             root,
             history,
@@ -94,6 +97,7 @@ impl Store {
             }
             builder.create(root)?;
             let lock = File::options()
+                .read(true)
                 .create_new(!exists)
                 .truncate(false)
                 .write(true)
@@ -125,6 +129,7 @@ impl Store {
         let mut db = db;
         let mut history = crate::integrity::History::open(&db, &root, version == 0)
             .context("outcome_unknown: integrity check failed")?;
+        history.verify_lock(&lock, version == 0)?;
         if version == 0 {
             history.commit(db.transaction_with_behavior(Immediate)?, "initialize")?;
         }
@@ -164,6 +169,7 @@ impl Store {
         let rows=stmt.query_map([],|r|Ok(serde_json::json!({"run":r.get::<_,String>(0)?,"command":r.get::<_,String>(1)?,"unsettled":r.get::<_,bool>(2)?})))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+    #[cfg(test)]
     pub fn lookup(&self, command: &str) -> Result<Option<String>> {
         Ok(self
             .db
@@ -206,6 +212,13 @@ impl Store {
         Ok(record)
     }
     pub fn create(&mut self, record: &Record) -> Result<()> {
+        self.create_with_receipt(record, None)
+    }
+    pub fn create_with_receipt(
+        &mut self,
+        record: &Record,
+        command_sha: Option<&str>,
+    ) -> Result<()> {
         ensure!(record.verify()? == Stage::Pending, "expected pending work");
         let path = self.path(&record.run, 0);
         let sha = if path.try_exists()? {
@@ -226,6 +239,18 @@ impl Store {
             "INSERT INTO revisions VALUES(?,0,?)",
             params![record.run, sha],
         )?;
+        if let Some(sha) = command_sha {
+            let result = serde_json::json!({"schema":"receipt/1","command_id":record.command,"fingerprint":sha,"references":{"run":record.run}});
+            tx.execute(
+                "INSERT INTO receipts VALUES(?,?,?,?)",
+                params![
+                    self.history.owner(),
+                    record.command,
+                    sha,
+                    wire::commands::canonical(&result)?
+                ],
+            )?;
+        }
         self.history.commit(tx, "run.create")?;
         Ok(())
     }

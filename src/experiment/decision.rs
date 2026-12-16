@@ -24,6 +24,7 @@ fn add_run(
     prior: Option<&RunId>,
     d: &Definition,
     funds: (&str, &str),
+    origin: (&str, &CommandId),
 ) -> Result<RunId> {
     let run: RunId = fresh();
     let work: ActivityId = fresh();
@@ -45,13 +46,13 @@ fn add_run(
         params![e.as_str(), eval.as_str(), work.as_str()],
     )?;
     tx.execute(
-        "INSERT INTO executions(id,experiment,planned,predecessor,activity) VALUES(?,?,?,?,?)",
+        "INSERT INTO executions(id,experiment,planned,predecessor,activity,owner,origin) VALUES(?,?,?,?,?,?,?)",
         params![
             run.as_str(),
             e.as_str(),
             p.as_str(),
             prior.map(RunId::as_str),
-            work.as_str()
+            work.as_str(),origin.0,origin.1.as_str()
         ],
     )?;
     tx.execute(
@@ -71,6 +72,7 @@ pub fn apply(
     tx: &Transaction<'_>,
     action: &Action,
     prepared: Option<&planning::Prepared>,
+    origin: (&str, &CommandId),
 ) -> Result<Value> {
     match action {
         Action::Start {
@@ -118,6 +120,7 @@ pub fn apply(
                     None,
                     d,
                     (work_funding, evaluation_funding),
+                    origin,
                 )?);
             }
             Ok(json!({"experiment":e,"preview_sha":p.fingerprint,"runs":runs}))
@@ -135,7 +138,7 @@ pub fn apply(
                 params![e.as_str(),run.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.context("retry_unavailable")?;
             let planned = PlannedRunId::try_from(planned).map_err(anyhow::Error::msg)?;
             let d = wire::decode(&data)?;
-            let next = add_run(tx, e, &planned, Some(run), &d, (&wf, &ef))?;
+            let next = add_run(tx, e, &planned, Some(run), &d, (&wf, &ef), origin)?;
             bump(tx, e)?;
             Ok(json!({"experiment":e,"planned":planned,"run":next,"predecessor":run}))
         }

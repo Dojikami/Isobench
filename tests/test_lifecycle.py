@@ -62,6 +62,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(v["operations"], [])
         self.assertEqual(v["dependencies"][0]["predecessor"], v["runs"][0]["activity"])
         self.assertEqual(v["runs"][0]["state"], "pending")
+        self.assertEqual(v["runs"][0]["command_id"], start["command_id"])
         self.resume("--steps", "1")
         v = self.show()
         self.assertEqual([a["state"] for a in v["activities"]], ["finalizing", "pending"])
@@ -132,6 +133,7 @@ class Lifecycle(unittest.TestCase):
         self.assertNotEqual(rows[0]["run"], rows[1]["run"])
         self.assertEqual(rows[1]["predecessor"], rows[0]["run"])
         self.assertEqual(rows[1]["planned"], rows[0]["planned"])
+        self.assertEqual(rows[1]["command_id"], retry["command_id"])
         self.assertEqual(rows[1]["outcome"], "assessed")
         self.experiment("conclude", self.e, "--findings", "Publication gap retained")
 
@@ -159,3 +161,88 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual([r["state"] for r in v["runs"]], ["completed"] + ["cancelled"]*5)
         self.assertFalse(v["open_deliverables"])
         self.experiment("resume", self.e, error="experiment_not_active")
+
+    def submit(self, body):
+        if isinstance(body, dict):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        frame = struct.pack(">I", len(body)) + body
+        r = subprocess.run([*self.cmd, "command", "submit"], input=frame, env=self.env,
+                           capture_output=True, timeout=30, check=True)
+        self.assertEqual(len(r.stdout) - 4, int.from_bytes(r.stdout[:4], "big"))
+        return json.loads(r.stdout[4:])
+
+    def test_framed_receipts_and_local_identity(self):
+        start = dict(schema="experiment.start/1", input=json.loads(self.inputs[0].read_bytes()),
+                     key=json.loads(self.inputs[2].read_bytes()), work_funding="one", evaluation_funding="two")
+        cmd = dict(command_id="e" * 32, request=start)
+        self.assertEqual(self.submit(b'{"id":1,"id":2}')["schema"], "error/1")
+        self.assertEqual(self.submit(dict(cmd, request=dict(start, schema="experiment.start/2")))["schema"], "error/1")
+        self.assertEqual(self.submit(dict(cmd, caller_id="supplied"))["schema"], "error/1")
+        self.assertFalse(self.home.exists())
+        receipt = self.submit(cmd)
+        canonical = json.dumps(cmd, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertEqual(receipt["fingerprint"], hashlib.sha256(canonical).hexdigest())
+        self.assertEqual(receipt, self.submit(dict(reversed(list(cmd.items())))))
+        self.assertEqual(receipt, self.cli("command", "get", cmd["command_id"]))
+        self.assertEqual(self.submit(dict(cmd, on_behalf_of="x"))["code"], "command_conflict")
+        self.assertEqual(self.submit(dict(cmd, command_id="d" * 32, on_behalf_of="x"))["code"],
+                         "delegation_unavailable")
+        self.assertEqual(self.submit(dict(cmd, request=dict(start, work_funding="three")))["code"],
+                         "command_conflict")
+        self.assertEqual(len(self.experiment("list")["experiments"]), 1)
+        db = sqlite3.connect(self.home / "controller.sqlite")
+        try:
+            log = [json.loads(x[0]) for x in db.execute("SELECT entry FROM history ORDER BY seq")]
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            db.close()
+        changed = [json.loads(c["key"])[0] for c in log[1]["changes"]]
+        self.assertTrue({"plans", "experiments", "executions", "planned_runs", "activities",
+                         "planned_tasks", "evaluations", "receipts", "dependencies"} <= set(changed))
+        self.assertEqual(len({r["caller"] for r in log}), 1)
+        self.assertEqual([r["sequence"] for r in log], [str(n+1) for n in range(len(log))])
+        self.assertTrue(all(r["decision"].startswith("denied") for r in log[2:]))
+        self.assertEqual(len(log), 5)
+
+    def test_history_guard_backup_and_lost_receipt(self):
+        receipt = self.start()
+        status = self.cli("integrity", "--snapshot", self.base / "snapshot.sqlite")
+        checkpoints = sorted(self.guard.glob("[0-9]*.json"))
+        self.assertEqual(status, json.loads(checkpoints[-1].read_bytes()))
+        archive = sorted((self.home / "recovery").glob("*.json"))
+        for i, (entry, head) in enumerate(zip(archive, checkpoints, strict=True)):
+            sha = hashlib.sha256(entry.read_bytes()).hexdigest()
+            self.assertEqual(sha, json.loads(head.read_bytes())["digest"])
+            if i:
+                self.assertEqual(json.loads(entry.read_bytes())["previous"], previous)
+            previous = sha
+        self.assertEqual(self.cli("integrity"), status)
+        self.resume("--steps", "1")
+        db = sqlite3.connect(self.home / "controller.sqlite")
+        db.execute("DELETE FROM receipts")
+        db.commit()
+        db.close()
+        self.cli("command", "get", receipt["command_id"], error="outcome_unknown")
+        self.experiment("start", *self.inputs, "--command-id", receipt["command_id"], error="outcome_unknown")
+
+    def test_checkpoint_gap_blocks_dispatch(self):
+        self.start()
+        checkpoint = sorted(self.guard.glob("[0-9]*.json"))[-1]
+        checkpoint.rename(self.base / "missing")
+        self.experiment("resume", self.e, error="outcome_unknown")
+        self.assertFalse((self.home / "records").exists())
+
+    def test_complete_matrix_uses_frozen_inputs_and_exclusions(self):
+        self.cli("catalog", "register", EX / "catalog/definitions.json")
+        self.inputs[0] = EX / "catalog/preview.json"
+        self.start()
+        self.resume()
+        view = self.show()
+        self.assertEqual(len(view["operations"]), 18)
+        self.assertEqual(len({o["id"] for o in view["operations"]}), 18)
+        self.assertEqual(len({a["id"] for a in view["assignments"]}), 18)
+        self.assertEqual(len({r["planned"] for r in view["runs"]}), 6)
+        self.assertTrue(all(r["state"] == "completed" for r in view["runs"]))
+        self.assertTrue(all(a["state"] == "completed" for a in view["activities"]))
+        self.assertEqual(view["open_deliverables"], [])
+        self.experiment("conclude", self.e, "--findings", "All included coordinates exercised")

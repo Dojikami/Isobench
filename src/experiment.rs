@@ -162,7 +162,7 @@ impl Cli {
     }
 }
 
-fn receipt(
+pub(super) fn receipt(
     db: &Connection,
     owner: &str,
     cmd: &CommandId,
@@ -224,7 +224,12 @@ fn accept(
         receipt(&tx, &owner, &cmd.command_id, Some(sha))?.is_none(),
         "concurrent_delivery"
     );
-    let references = decision::apply(&tx, &cmd.request, prepared.as_ref())?;
+    let references = decision::apply(
+        &tx,
+        &cmd.request,
+        prepared.as_ref(),
+        (&owner, &cmd.command_id),
+    )?;
     let result = json!({"schema":"receipt/1","command_id":cmd.command_id,"fingerprint":sha,"references":references});
     let bytes = commands::canonical(&result)?;
     ensure!(bytes.len() <= commands::FRAME, "receipt_too_large");
@@ -288,4 +293,130 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
         json!({"schema":"error/1","code":public})
     });
     commands::write(std::io::stdout().lock(), &response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        installation::Pins,
+        record::{Event, Record, Stage},
+    };
+    use wire::{Plan, ROLES, Role, digest};
+    fn pending() -> (tempfile::TempDir, Store, ExperimentId, Record) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(temp.path(), true).unwrap();
+        let cmd: CommandId = fresh();
+        let owner = store.history.owner().to_owned();
+        let plan = Plan {
+            schema: "workload/2".into(),
+            method: "synthetic.1".into(),
+            objective: "handoff".into(),
+            config: json!({}),
+            tasks: vec![],
+        };
+        let d = Definition {
+            pins: Pins {
+                contract: "method/1".into(),
+                mechanism: crate::installation::Mechanism::RestrictedWasm,
+                method: plan.method.clone(),
+                roles: ROLES
+                    .into_iter()
+                    .map(|role| (role, "a".repeat(64)))
+                    .collect(),
+                checker_key: false,
+            },
+            controller: "b".repeat(64),
+            plan,
+            key: Value::Null,
+            selection: None,
+        };
+        let p = planning::Prepared {
+            fingerprint: digest(&d).unwrap(),
+            preview: Value::Null,
+            definition: d.clone(),
+        };
+        let action = Action::Start {
+            input: serde_json::to_value(&d.plan).unwrap(),
+            key: Value::Null,
+            expect: None,
+            work_funding: "work".into(),
+            evaluation_funding: "eval".into(),
+        };
+        // The deferred receipt foreign key also prevents an incomplete start.
+        let tx = store.db.transaction_with_behavior(Immediate).unwrap();
+        decision::apply(&tx, &action, Some(&p), (&owner, &cmd)).unwrap();
+        assert!(tx.commit().is_err());
+        for table in [
+            "experiments",
+            "planned_runs",
+            "executions",
+            "plans",
+            "activities",
+            "evaluations",
+            "receipts",
+        ] {
+            assert_eq!(
+                store
+                    .db
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        let tx = store.db.transaction_with_behavior(Immediate).unwrap();
+        let refs = decision::apply(&tx, &action, Some(&p), (&owner, &cmd)).unwrap();
+        tx.execute(
+            "INSERT INTO receipts VALUES(?,?,?,?)",
+            params![
+                owner,
+                cmd.as_str(),
+                "d".repeat(64),
+                serde_json::to_vec(&refs).unwrap()
+            ],
+        )
+        .unwrap();
+        store.history.commit(tx, "fixture.start").unwrap();
+        let e = serde_json::from_value(refs["experiment"].clone()).unwrap();
+        let r = Record {
+            schema: "record/3".into(),
+            run: refs["runs"][0].as_str().unwrap().into(),
+            command: cmd.as_str().into(),
+            definition: d,
+            fingerprint: p.fingerprint,
+            log: vec![],
+        };
+        store.create(&r).unwrap();
+        (temp, store, e, r)
+    }
+    #[test]
+    fn restart_after_issue_keeps_identity_and_closes_unknown_work_once() {
+        let (temp, mut store, e, mut r) = pending();
+        let op = id();
+        let req = r.request(Role::Executor, &op).unwrap();
+        store
+            .advance(
+                &mut r,
+                Event::Start {
+                    role: Role::Executor,
+                    operation: op.clone(),
+                    request_sha: digest(&req).unwrap(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(temp.path(), true).unwrap();
+        let before = query::inspect(&store, &e, false).unwrap();
+        assert_eq!(before["unresolved_operations"][0]["id"], op);
+        execution::reconcile(&mut store, &e).unwrap();
+        execution::reconcile(&mut store, &e).unwrap();
+        let after = query::inspect(&store, &e, false).unwrap();
+        assert_eq!(store.load(&r.run).unwrap().verify().unwrap(), Stage::Failed);
+        assert_eq!(after["operations"].as_array().unwrap().len(), 1);
+        assert_eq!(after["operations"][0]["id"], op);
+        assert_eq!(after["activities"][0]["reason"], "interrupted");
+        assert_eq!(after["assignments"][0]["state"], "closed");
+        assert_eq!(after["runs"][0]["state"], "failed");
+    }
 }

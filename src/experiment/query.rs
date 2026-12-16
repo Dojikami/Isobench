@@ -59,7 +59,7 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         return Ok(v);
     }
     for (name,sql) in [
-        ("runs","SELECT x.id AS run,x.planned,p.combination,p.repetition,x.predecessor,x.state,x.activity,v.id AS evaluation,v.activity AS evaluation_activity,v.target,v.outcome,v.gap
+        ("runs","SELECT x.id AS run,x.origin AS command_id,x.planned,p.combination,p.repetition,x.predecessor,x.state,x.activity,v.id AS evaluation,v.activity AS evaluation_activity,v.target,v.outcome,v.gap
             FROM executions x JOIN planned_runs p ON x.planned=p.id JOIN evaluations v ON v.source_run=x.id WHERE x.experiment=? ORDER BY x.rowid"),
         ("activities","SELECT id,kind,required,funding,state,CAST(revision AS TEXT) AS revision,deliverable,evidence,reason FROM activities WHERE experiment=? ORDER BY rowid"),
         ("dependencies","SELECT activity,predecessor FROM dependencies WHERE experiment=? ORDER BY rowid"),

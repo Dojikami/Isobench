@@ -304,12 +304,12 @@ fn gap(store: &mut Store, w: &Work, run: &str, reason: &str) -> Result<()> {
 }
 
 fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<bool> {
-    let next:Option<(String,u16,u16)>=store.db.query_row(
-        "SELECT x.id,p.combination,p.repetition FROM executions x JOIN planned_runs p ON p.id=x.planned
+    let next:Option<(String,u16,u16,String)>=store.db.query_row(
+        "SELECT x.id,p.combination,p.repetition,x.origin FROM executions x JOIN planned_runs p ON p.id=x.planned
          JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity
          WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid LIMIT 1",
-        [e.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((run, c, n)) = next else {
+        [e.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let Some((run, c, n, command)) = next else {
         return Ok(false);
     };
     let w = work(&store.db, &run)?.context("unknown_run")?;
@@ -322,7 +322,7 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<b
         let r = Record {
             schema: "record/3".into(),
             run: run.clone(),
-            command: run.clone(),
+            command,
             fingerprint: digest(&definition)?,
             definition,
             log: vec![],

@@ -135,7 +135,40 @@ fn snapshot(db: &Connection, prior: &Index) -> Result<(Index, Vec<Change>)> {
     Ok((next, changes))
 }
 
+// Write once even when the independently administered directory allows
+// creation but denies rename or replacement. Readers reject incomplete tails.
+fn checkpoint(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(data)?;
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().context("missing checkpoint directory")?)?.sync_all()?;
+    Ok(())
+}
 impl History {
+    pub fn verify_lock(&self, mut file: &fs::File, fresh: bool) -> Result<()> {
+        use std::io::{Read, Seek, Write};
+        let expected = canonical(&serde_json::to_value(&self.binding)?)?;
+        if fresh {
+            file.write_all(&expected)?;
+            file.sync_all()?;
+            file.rewind()?;
+        }
+        let mut bytes = vec![];
+        file.take(4096).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes == expected,
+            "outcome_unknown: installation lock mismatch"
+        );
+        Ok(())
+    }
     pub fn owner(&self) -> &str {
         &self.binding.owner
     }
@@ -166,11 +199,19 @@ impl History {
                 owner: caller.id().into(),
                 location: location.clone(),
             };
-            evidence::save(&binding_file, &b)?;
+            ensure!(
+                fs::symlink_metadata(&guard)?.is_dir() && fs::read_dir(&guard)?.next().is_none(),
+                "checkpoint directory must be empty"
+            );
+            checkpoint(&binding_file, &canonical(&serde_json::to_value(b)?)?)?;
         }
         ensure!(
             fs::symlink_metadata(&guard)?.is_dir() && fs::symlink_metadata(&archive)?.is_dir(),
             "invalid integrity store"
+        );
+        ensure!(
+            binding_file.metadata()?.permissions().readonly(),
+            "unprotected owner record"
         );
         let binding: Binding = wire::decode(&evidence::bytes(&binding_file)?)?;
         ensure!(
@@ -245,12 +286,13 @@ impl History {
         let checkpoint = canonical(&self.status())?;
         if publish {
             evidence::publish_large(&path, bytes)?;
-            evidence::publish(&witness, &checkpoint)?;
+            self::checkpoint(&witness, &checkpoint)?;
         }
         ensure!(
             fs::symlink_metadata(&path)?.is_file()
                 && fs::metadata(&path)?.len() == bytes.len() as u64
                 && fs::read(path)? == bytes
+                && witness.metadata()?.permissions().readonly()
                 && evidence::bytes(&witness)? == checkpoint,
             "archive or checkpoint mismatch"
         );

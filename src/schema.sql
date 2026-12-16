@@ -1,7 +1,7 @@
 BEGIN IMMEDIATE;
 CREATE TABLE runs(
   id TEXT PRIMARY KEY,
-  command TEXT NOT NULL UNIQUE,
+  command TEXT NOT NULL,
   n INTEGER NOT NULL CHECK(n BETWEEN 0 AND 6),
   sha TEXT NOT NULL,
   busy INTEGER NOT NULL CHECK(busy IN (0,1))
@@ -61,8 +61,10 @@ BEGIN SELECT RAISE(ABORT,'invalid dependency'); END;
 CREATE TABLE executions(
  id TEXT PRIMARY KEY, experiment TEXT NOT NULL, planned TEXT NOT NULL,
  predecessor TEXT UNIQUE, activity TEXT NOT NULL UNIQUE,
+ owner TEXT NOT NULL, origin TEXT NOT NULL,
  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','running','completed','failed','cancelled','timed_out')),
  UNIQUE(id,planned), CHECK(id<>predecessor), UNIQUE(id,experiment),
+ FOREIGN KEY(owner,origin) REFERENCES receipts(caller,command) DEFERRABLE INITIALLY DEFERRED,
  FOREIGN KEY(planned,experiment) REFERENCES planned_runs(id,experiment),
  FOREIGN KEY(predecessor,planned) REFERENCES executions(id,planned),
  FOREIGN KEY(activity,experiment) REFERENCES activities(id,experiment)

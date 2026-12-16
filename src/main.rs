@@ -286,12 +286,42 @@ fn run(cli: Cli) -> Result<Value> {
             expect,
             steps,
         } => {
-            let install = install()?;
             let command = command_id.unwrap_or_else(id);
             ensure!(valid_id(&command), "invalid command id");
-            let prepared = planning::prepare(
-                inputs,
-                cli.home.as_deref(),
+            let key = if let Some(f) = inputs.key {
+                wire::decode(&evidence::bytes(&f)?)?
+            } else {
+                Value::Null
+            };
+            let input: Value = wire::decode(&evidence::bytes(&inputs.file)?)?;
+            let sha = hash(&wire::commands::canonical(
+                &json!({"schema":"run.start/1","command_id":command,
+                "input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps}),
+            )?);
+            let replay = |db: &Store| -> Result<Option<Value>> {
+                let cmd = command.parse().map_err(anyhow::Error::msg)?;
+                if let Some(v) = experiment::receipt(&db.db, db.history.owner(), &cmd, Some(&sha))?
+                {
+                    let run = v["references"]["run"]
+                        .as_str()
+                        .context("command_conflict")?;
+                    let r = db.load(run)?;
+                    return Ok(Some(r.summary(r.verify()?)?));
+                }
+                Ok(None)
+            };
+            let home = cli.home.as_deref().context("supply --home")?;
+            if home.join("controller.sqlite").try_exists()?
+                && let Some(v) = replay(&store(false)?)?
+            {
+                return Ok(v);
+            }
+            let install = install()?;
+            let prepared = planning::prepare_input(
+                input,
+                key,
+                Some(home),
+                None,
                 &install,
                 Some((combination, repetition)),
             )?;
@@ -302,10 +332,8 @@ fn run(cli: Cli) -> Result<Value> {
             let definition = prepared.definition;
             let fingerprint = digest(&definition)?;
             let mut db = store(true)?;
-            if let Some(run) = db.lookup(&command)? {
-                let old = db.load(&run)?;
-                ensure!(old.fingerprint == fingerprint, "command conflict");
-                return old.summary(old.verify()?);
+            if let Some(v) = replay(&db)? {
+                return Ok(v);
             }
             let r = Record {
                 schema: "record/3".into(),
@@ -315,7 +343,7 @@ fn run(cli: Cli) -> Result<Value> {
                 fingerprint,
                 log: vec![],
             };
-            db.create(&r)?;
+            db.create_with_receipt(&r, Some(&sha))?;
             drive(&mut db, r, &install, steps)
         }
         Command::Resume { run, steps } => {

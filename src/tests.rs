@@ -179,7 +179,49 @@ fn edited_row_and_missing_checkpoint_block_reads_and_writes() {
     assert!(Store::open(tmp.path(), true).is_err());
     let (tmp, db, _) = setup();
     drop(db);
-    fs::remove_file(tmp.path().join("checkpoints/00000000000000000001.json")).unwrap();
+    let head = tmp.path().join("checkpoints/00000000000000000001.json");
+    assert!(head.metadata().unwrap().permissions().readonly());
+    fs::rename(head, tmp.path().join("missing-checkpoint")).unwrap();
+    assert!(Store::open(tmp.path(), false).is_err());
+    assert!(Store::open(tmp.path(), true).is_err());
+}
+
+#[test]
+fn unconfirmed_commit_is_not_dispatched_or_returned() {
+    let (tmp, mut store, r) = setup();
+    let n = store.history.status()["sequence"]
+        .as_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap()
+        + 1;
+    // A real post-commit checkpoint write conflict.
+    let next = tmp.path().join("checkpoints").join(format!("{n:020}.json"));
+    fs::create_dir(next).unwrap();
+    let mut current = r;
+    let op = id();
+    let req = current.request(Role::Executor, &op).unwrap();
+    let err = store
+        .advance(
+            &mut current,
+            Event::Start {
+                role: Role::Executor,
+                operation: op,
+                request_sha: digest(&req).unwrap(),
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("outcome_unknown"));
+    drop(store);
+    assert!(Store::open(tmp.path(), false).is_err());
+    assert!(Store::open(tmp.path(), true).is_err());
+}
+
+#[test]
+fn replacement_lock_is_not_authority() {
+    let (tmp, store, _) = setup();
+    drop(store);
+    fs::write(tmp.path().join("writer.lock"), b"replacement").unwrap();
     assert!(Store::open(tmp.path(), false).is_err());
     assert!(Store::open(tmp.path(), true).is_err());
 }
