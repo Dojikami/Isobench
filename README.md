@@ -14,8 +14,10 @@ the command ID to check acceptance. Stop an idle controller with
 
 **[Governed agent execution](docs/agents.md)** A registered
 workload can alternate model and tool calls under one represented agent.
-The supervisor activates the parent before the first turn. Every service
-call has its own authorization and reservation. After an interruption,
+The controller activates a bounded assignment before the first turn.
+The [supervisor](src/inference/supervisor/allocation.rs) reserves and
+authorizes each call locally. The [portable harness](docs/agents.md#run-the-harness-in-a-guest)
+can run inside an isolated guest. After an interruption,
 [check a tool operation](docs/agents.md#reconcile-a-tool-operation) without
 repeating it. The [SQL repair example](methods/repair/src/lib.rs) tests a candidate, uses
 feedback and submits the last tested query for assessment. The existing

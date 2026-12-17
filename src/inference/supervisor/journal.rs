@@ -54,8 +54,17 @@ impl Journal {
         data: Value,
         send: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let mut pin = self.witness.as_deref().map(lock).transpose()?;
+        let mut pin = self.witness.as_deref().map(|p| lock(p, true)).transpose()?;
         self.check()?;
+        if let Some(file) = &mut pin
+            && self.seq != 0
+        {
+            use std::io::{Seek, SeekFrom};
+            file.seek(SeekFrom::End(-64))?;
+            let mut last = [0; 64];
+            file.read_exact(&mut last)?;
+            ensure!(last == self.head.as_bytes(), "allocation witness changed");
+        }
         self.seq += 1;
         let bytes = canonical(
             &json!({"schema":"supervision/1","sequence":self.seq,"operation":self.op,
@@ -96,13 +105,13 @@ fn witness(dir: &Path, op: &str) -> Result<PathBuf> {
     );
     Ok(dir.join(format!("{op}.log")))
 }
-fn lock(path: &Path) -> Result<File> {
+fn lock(path: &Path, write: bool) -> Result<File> {
     ensure!(
         std::fs::symlink_metadata(path)?.is_file(),
         "invalid witness"
     );
-    let f = File::options().read(true).append(true).open(path)?;
-    crate::storage::publication_lock(&f, false)?;
+    let f = File::options().read(true).append(write).open(path)?;
+    crate::storage::publication_lock(&f, !write)?;
     Ok(f)
 }
 fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
@@ -147,7 +156,7 @@ pub(crate) fn segment(
     anchor: &Checkpoint,
     stop: bool,
 ) -> Result<(Checkpoint, Vec<Value>)> {
-    let mut pin = lock(&witness(dir, op)?)?;
+    let mut pin = lock(&witness(dir, op)?, stop)?;
     let mut bytes = Vec::new();
     (&mut pin).take(200 * 64 + 2).read_to_end(&mut bytes)?;
     let stopped = bytes.last() == Some(&b'!');

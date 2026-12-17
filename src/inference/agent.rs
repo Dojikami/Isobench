@@ -190,8 +190,11 @@ pub fn run(
     let deadline = Instant::now() + Duration::from_secs(300);
     let (response, _) = store.wait_for_service(|db| {
         session.receive(deadline, || {
-            if db.runtime.is_some() && db.poll_controls()? {
-                ensure!(active(&db.db, parent)?, "authority lost");
+            if db.runtime.is_some() {
+                db.check_session()?;
+                if db.poll_controls()? {
+                    ensure!(active(&db.db, parent)?, "authority lost");
+                }
             }
             Ok(())
         })

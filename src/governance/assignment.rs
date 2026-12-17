@@ -143,7 +143,7 @@ impl Store {
 // A waiting call admits control changes. Revocation can interrupt the
 // transport but cannot prove that the service has stopped.
 pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
-    let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
+    let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target,d.expires FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
         WHERE a.state IN ('issued','active') AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)")?;
     let rows = stmt
         .query_map([], |r| {
@@ -152,10 +152,11 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, actor, action, target) in &rows {
+    for (id, actor, action, target, previous_expiry) in &rows {
         let d = decide(
             db,
             h,
@@ -165,7 +166,12 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
             json!({"assignment":id,"revision":h.next_revision(),"phase":"reassessment"}),
         )?;
         index(db, h, id, &d)?;
-        if d.denied.is_some() {
+        // A shorter replacement path must not leave an older, longer
+        // lease in force. Only a new assignment can obtain new authority.
+        if d.denied.is_some()
+            || d.expires()
+                .is_some_and(|end| previous_expiry.is_none_or(|old| end < old))
+        {
             crate::inference::agent::restrict(db, h, id)?;
             db.execute("UPDATE assignments SET state='closing',reason='authority_lost',revision=revision+1 WHERE id=? AND state='active'", [id])?;
         }

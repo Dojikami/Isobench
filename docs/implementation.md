@@ -122,7 +122,7 @@ Stop the service before upgrading, repairing or resolving an intent.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 907 and uses SQLite
+writes schema 908 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -280,36 +280,35 @@ plans, starts and cancels a 640-run matrix without dispatching it.
 
 ### Why a service call changes the writer protocol
 
-The resident writer interleaves commands at durable boundaries. Before
-discovery it commits the single chat offer or agent child reservation.
-A fresh decision after acceptance binds the one-use challenge and exact
-request to current authority. Removing this confirmation would allow a
-revocation during discovery to miss dispatch. A separate lock excludes
-competing recovery. The one-shot CLI still releases the writer during
-each wait and verifies the store again after reacquiring it. Compare
-the two modes using the same timing tools with and without `--resident`.
+The resident writer processes controls while waiting. Standalone chat
+commits its offer and rechecks permission after discovery. For agent work
+the controller commits one bounded delegation. Both CLI modes use a separate
+supervisor process. A one-shot caller releases the writer during a service
+wait and reopens the verified store before settling.
 
 ### Execution supervision
 
-A [supervisor](../src/inference/supervisor.rs) process owns the resident
-controller's adapter sessions and the private harness process. Its local
-allocation binds the installation, generation, caller, actor, experiment,
-activity, run, parent operation, executor digest and installed services.
-It enforces remaining calls, per-request token limits, channel ownership,
-activation and deadlines. The single writer serializes workloads. There
-is no disconnected authority to start new effects. An independent pipe
-reader observes controller loss. A stop can interrupt a client without
-establishing anything about remote completion.
+The [supervisor](../src/inference/supervisor.rs) authenticates its caller by
+the private process pipe. It checks the installation, generation, actor,
+activity, plan, activation challenge, deadlines, remaining counts, destination
+and token ceiling. It serializes delivery with the stop fence. Controller
+loss ends admission. A supervised invocation may still be executing remotely.
 
-The [journal](../src/inference/supervisor/journal.rs) uses a length-prefixed
-hash chain per operation. Receipt and acceptance precede confirmation.
-The controller checks and pins that prefix in the activation transaction.
-A dispatch intent precedes the effect. A validated observation advances
-the checkpoint in the settlement or handoff transaction. The supervisor
-retains the whole segment, including any unconfirmed suffix. Recovery
-uses only the acknowledged prefix, a verified staged handoff or the
-original adapter's evidence. An unacknowledged suffix cannot establish
-completion. There is no journal pruning or remote supervisor failover.
+The [journal](../src/inference/supervisor/journal.rs) has a length-prefixed
+hash chain per parent. Its first two frames are pinned at activation. For
+each subsequent trajectory frame the supervisor flushes a matching digest
+in the independent checkpoint directory under `allocations/`. It holds the
+witness lock through durable intent and the bounded local send. Revocation,
+cancellation and recovery use this lock to fence further admission. The
+immutable logical prefix is checked against both stores. A mismatch prevents
+settlement and leaves the allocation outstanding. With sound storage a
+replacement controller can import the witnessed sequence once. It never
+restarts the old trajectory. All child facts and the processed head commit
+with the parent disposition. Keep the entire journal and witnesses. No
+pruning, takeover across generations or remote failover is enabled.
+
+See [guest placement and offline status](agents.md#run-the-harness-in-a-guest)
+for transport bindings and what remains a deployment responsibility.
 
 The [adapter](../adapters/chat.py) treats activation as the point after
 which a request may have escaped. An assignment challenge and a relative
@@ -437,6 +436,6 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 907 upgrade](history.md#controller-consolidation) accepts 9 and 901 through 906.
+The [schema 908 upgrade](history.md#controller-consolidation) accepts 9 and 901 through 907.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

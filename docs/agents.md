@@ -3,7 +3,7 @@
 Isobench runs a serial agent within one registered experiment. The
 [executor module](../methods/repair/src/lib.rs) owns the prompt, action
 grammar, context selection and stopping rule. The
-[controller](../src/inference/agent.rs) accepts a generation request, a
+[supervisor](../src/inference/supervisor/allocation.rs) accepts a generation request, a
 bounded string for the installed tool or a final submission. The controller
 has no SQL parser, model-specific action parser or VM credentials in its
 method contract. This release supports one task with one output, one engine
@@ -115,29 +115,28 @@ inserts its own events and applies the ordinary handoff limits. The example
 asks to inspect a fixture, then accepts `TEST` followed by SQL or `SUBMIT`
 for the last tested query. A malformed model action fails the harness.
 
-The controller derives the actor from the authorized invocation. The parent
-operation binds the original request and task. The local supervisor validates
-the Issued offer under the supervisor lock. Before the first Wasm turn the
-controller rechecks authority, commits Active revision 2 and checks the active
-binding. The supervisor forwards verified results on the private harness pipe.
-Each external dispatch requires the active parent, a fresh authorization
-decision and a checked message digest. Before launching an adapter,
-the controller assigns a new child operation and assignment, links the
-parent and sequence, checks execution and destination grants, and reserves
-the call in one transaction. The adapter journals the offer and returns a
-one-use challenge. Activation checks the active parent and both permissions
-again, binds the exact body digest and lease, and commits before sending the body. The
-adapter recomputes the digest. The controller validates a response against
-the child, offer, request, limits and text digest before settling it.
-Workload events and prospective governance checks cannot authorize calls.
+The controller derives the actor from the authorized invocation. It binds the
+activity, caller, assignment, request and service pins to one supervisor.
+Acceptance precedes a single activation decision covering execution and both
+destinations. Its lifetime ends at the earliest grant expiry or trajectory
+deadline. Each invocation has a separate operation ID, one-use challenge,
+body digest and local reservation. The supervisor checks these and the active
+permissions before sending a body. Only validated results reach the harness.
+
+During execution, `supervisor_allocation` identifies the parent, most recent
+call and last witnessed event. `delegated` units are already unavailable to
+other callers. The budget view also counts locally consumed and committed
+units. The controller imports all child records at the parent transition,
+including any call that still needs a status lookup. Authorization is indexed
+on the parent. Follow `agent_calls.parent` and the shared authorization revision
+to find it.
 
 The sample tool protocol uses `tool.assign/1`, `tool.accept/1` and
 `tool.activate/1` with the chat exchange fields except model and token
 limit. The single `tool.result/1` returns operation, offer and parameter
 digests, elapsed microseconds, text and its SHA-256. Use
 `experiment show` to join `agent_calls` to operations, assignments,
-inference usage and the two budgets. Each child has its own indexed
-authority. A logical tool count covers a single invocation irrespective
+inference usage and the two budgets. A logical tool count covers a single invocation irrespective
 of its application-level result.
 
 ## Evidence, limits and recovery
@@ -227,15 +226,53 @@ unknown effect. Keep the slot held and preserve the journal. There is no
 manual release or automatic redelivery.
 
 On failure, cancellation or interruption, inspect `agent_calls` by parent
-and sequence. Each reservation and activation records its controller
-revision. A verified reply commits the result digest, service interval,
-observation revision, first four controller offsets and both reacquisition
-intervals with settlement. Join inference usage by operation ID. Only a
-successful seal carries the fifth offset taken after commit. An absent
-`observed_revision` means the live observation did not commit, even if
-late evidence subsequently supplies a digest. Missing timings remain null.
-Preserve the controller store, checkpoints and protected adapter journals
-together. A failed method record alone cannot reconstruct the trajectory.
+and sequence. The reservation and activation revisions now identify the same
+controller allocation. Journal order separates them. The observation revision
+identifies the import transaction. A missing observation revision means there
+was no verified receipt at import. Late evidence remains separate. Keep both
+supervisor journal and witness files, the controller store, checkpoints and
+protected adapter journals together.
+
+### Run the harness in a guest
+
+Build the optional portable host with the existing Wasm target.
+
+```sh
+cargo build --locked --release -p isobench-supervision --lib --target wasm32-unknown-unknown
+```
+
+A private top-level `workload` binding takes `program` and `args` for a protected
+pipe into the isolated environment, `dependencies` for its local pinned files,
+`harness` for the absolute local path to `isobench_supervision.wasm` and
+`bridge` for [workload.mjs](../adapters/workload.mjs). Deploy verified copies
+under an independent read-only identity. The guest command runs Node with
+the bridge, harness path, harness SHA-256, executor path and executor SHA-256
+in order. Restrict its file reads to the deployment, deny other capabilities
+and apply independent process limits. Check the authenticated transport,
+remote file hashes and runtime identity separately. The ready frame checks
+module identity within that trust boundary. Failure cannot select a local
+fallback. Omitting the binding selects the local restricted process.
+
+Both hosts run the same Rust loop and Wasmi interpreter. Only the Rust
+harness is instantiated by the portable host. Fresh inner method instances
+retain the memory, fuel and import restrictions. The peer receives neither
+service credentials nor assessment inputs. A ready frame or closed pipe
+cannot establish remote process termination. Check the guest externally.
+
+### Status after retirement
+
+Before planning, an operator may install a separate `observer` with `program`,
+`args` and `dependencies`. Its pinned identity is used only for explicit
+reconciliation. The [archive reader](../adapters/archive.py) takes the
+protected export directory and the independently collected SHA-256 inventory
+as arguments. Pin the reader and both adapters. Inventory keys are relative
+`operation/filename` paths. Keep both inputs inaccessible to workloads.
+Verify origin and completeness through the trusted export path before
+retirement. Comparing two mutable copies alone cannot establish provenance.
+The reader checks the offer, activation, response and saved result. A missing
+result gives no release or settlement. Without a prebound observer, status
+requires the original installation. Never replace the lost launcher in a
+frozen plan.
 
 ### Check the corrective checkpoint
 
@@ -259,15 +296,12 @@ exercise cannot qualify future adapter or isolation changes.
 
 ## Measuring cumulative cost
 
-Each sealed `agent.observation/1` gives the service interval and five
-controller offsets in microseconds from one monotonic clock. In order they
-mark turn start, executor return, reservation commit, adapter return, and settlement commit. `reacquire_us` contains the two writer
-reacquisition durations inside the adapter interval, including lock waits,
-full history verification and actor restoration in one-shot mode. Both
-values are zero in resident mode. Never add nested times to
-the total. The tool measures worker execution, while chat measures the POST
-through response receipt. The remaining time includes launch, discovery,
-transport, journal writes, durable decisions and harness work.
+Each sealed `agent.observation/1` includes service time and five
+`supervisor_us` offsets from one monotonic clock. They mark turn start,
+executor return, durable local reservation, adapter return and validation.
+The final offset precedes observation publication. Earlier controllers used
+`controller_us` and nested writer reacquisition intervals. Do not add these
+intervals or compare validation time directly with settlement time.
 
 [The timing control](../tools/measure_agent.py) alternates direct and
 governed order, replays identical requests and checks results and charges.
@@ -279,9 +313,7 @@ differences and compare like positions in the trajectory across history
 sizes. Use a single longer pair to study growth within a run. Repeated test
 actions here are synthetic load, independent of live agent quality.
 
-Each completed service call still has a reservation, activation and
-observation transaction. Use `--resident` with the timing control to
-include supervisor and adapter reuse. The one-shot path reopens the
-writer twice per call. Explicit full verification is timed separately.
-Keep measurements, private configuration and operational reports outside
-the public checkout.
+Use `--resident` to include supervisor and adapter reuse. One-shot agent
+execution reacquires the writer once for the trajectory. The standalone
+chat path still commits its own one-call activation. Explicit full verification
+is timed separately. Keep measurements and operational records private.

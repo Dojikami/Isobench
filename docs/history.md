@@ -26,8 +26,13 @@ A missing input stays missing.
 
 ## Controller consolidation
 
-Schema 907 requires an explicit offline `integrity --upgrade` for verified
-schema 9 and 901–906 stores. Preserve the original binaries and a verified
+Schema 908 extends supervisor checkpoints for delegated trajectories.
+Keep their independent allocation witnesses with the original journals.
+Schema 907 stores from `runtime-consolidation-1` retain their original
+per-operation checkpoint semantics.
+
+Schema 908 requires an explicit offline `integrity --upgrade` for verified
+schema 9 and 901–907 stores. Preserve the original binaries and a verified
 backup first. Reconcile running work with its original build. A new build
 does not acquire the right to resume old pinned plans. The upgrade checks
 the original history and appends the new logical state. Keep prior entries,

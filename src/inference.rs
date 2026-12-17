@@ -425,28 +425,13 @@ fn dispatch(
             .history
             .commit(tx, &format!("inference.offer {sha}"))?;
     }
-    let supervised = store.runtime.is_some();
-    let prepare = |db: &mut Store| -> Result<(Session, String, Option<supervisor::Checkpoint>)> {
+    let prepare = |db: &mut Store| -> Result<(Session, String, supervisor::Checkpoint)> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut session = if let Some(runtime) = &mut db.runtime {
-            runtime.channel(&db.root)?
-        } else {
-            start(install, pin)?
-        };
-        let frame = if supervised {
-            let adapter = serde_json::to_value(&install.adapter)?;
-            json!({"offer":offer,"adapter":adapter,"allocation":allocation})
-        } else {
-            offer.clone()
-        };
+        let mut session = supervisor::channel(db)?;
+        let frame = json!({"offer":offer,"adapter":install.adapter,"allocation":allocation});
         session.send(&frame, deadline)?;
         let accepted = session.receive(deadline, || db.poll_controls().map(drop))?;
-        let (cursor, accepted) = if supervised {
-            let (cursor, v) = supervisor::Checkpoint::read(db, op, accepted, 2, &sha)?;
-            (Some(cursor), v)
-        } else {
-            (None, accepted)
-        };
+        let (cursor, accepted) = supervisor::Checkpoint::read(db, op, accepted, 2, &sha)?;
         let challenge = accepted["challenge"]
             .as_str()
             .context("missing challenge")?;
@@ -495,9 +480,7 @@ fn dispatch(
         WHERE operation=? AND allocation='reserved' AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
         params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
     }
-    if let Some(cursor) = cursor {
-        cursor.commit(&tx, op)?;
-    }
+    cursor.commit(&tx, op)?;
     store
         .history
         .commit(tx, &format!("{}.activate", request.action))?;
@@ -541,16 +524,11 @@ fn dispatch(
     }
     match response {
         Ok(value) => {
-            let (checkpoint, value) = if supervised {
-                let (cursor, v) = supervisor::Checkpoint::read(store, op, value, 4, &sha)?;
-                (Some(cursor), v)
-            } else {
-                (None, value)
-            };
+            let (cursor, value) = supervisor::Checkpoint::read(store, op, value, 4, &sha)?;
             Ok(Dispatch::Reply {
                 sha,
                 value,
-                checkpoint,
+                checkpoint: Some(cursor),
             })
         }
         Err(err) if err.is::<supervision::Deadline>() => fail(Failure::Deadline),

@@ -338,3 +338,23 @@ flag.write_text("escaped")
         self.profile.write_text(json.dumps(self.binding))
         self.cli(*self.run_agent, error="installation_changed")
         self.assertEqual(len(self.server.requests), 3)
+
+    def test_tampering_while_delegated_stops_admission(self):
+        self.start()
+        self.server.accept.clear()
+        p = self.background(*self.run_agent)
+        self.assertTrue(self.server.discovered.wait(10))
+        archive = self.home / "recovery" / "00000000000000000001.json"
+        archive.write_bytes(b"changed")
+        self.assertNotEqual(p.wait(8), 0)
+        self.assertNotEqual(self.controller.wait(5), 0)
+        self.server.accept.set()
+        self.assertFalse(self.server.requests)
+
+    def test_access_record_removal_invalidates_writer(self):
+        self.start()
+        access = self.root / "checkpoints" / "access"
+        next(access.glob("*.json")).rename(self.root / "missing")
+        self.cli("experiment", "show", self.e, error="outcome_unknown")
+        self.assertNotEqual(self.controller.wait(5), 0)
+        self.assertFalse(self.server.requests)

@@ -251,20 +251,19 @@ fn control() -> mpsc::Receiver<Value> {
     rx
 }
 
-impl crate::runtime::Runtime {
-    pub fn channel(&mut self, root: &Path) -> Result<Session> {
-        if let Some(s) = self.supervisor.take() {
-            return Ok(s);
-        }
-        let journal = root.join("supervisor");
-        ensure!(
-            std::fs::symlink_metadata(journal)?.is_dir(),
-            "invalid journal directory"
-        );
-        let mut s = Session::private("__supervisor", root)?;
-        s.enable_cooperative_stop();
-        Ok(s)
+pub(super) fn channel(store: &mut Store) -> Result<Session> {
+    if let Some(s) = store.runtime.as_mut().and_then(|rt| rt.supervisor.take()) {
+        return Ok(s);
     }
+    let journal = store.root.join("supervisor");
+    std::fs::create_dir_all(&journal)?;
+    ensure!(
+        std::fs::symlink_metadata(journal)?.is_dir(),
+        "invalid journal directory"
+    );
+    let mut s = Session::private("__supervisor", &store.root)?;
+    s.enable_cooperative_stop();
+    Ok(s)
 }
 
 pub struct Pending {
@@ -279,18 +278,7 @@ pub fn prepare(
     dir: &Path,
     install: &Installation,
 ) -> Result<Pending> {
-    let mut session = if let Some(runtime) = &mut store.runtime {
-        runtime.channel(&store.root)?
-    } else {
-        std::fs::create_dir_all(store.root.join("supervisor"))?;
-        ensure!(
-            std::fs::symlink_metadata(store.root.join("supervisor"))?.is_dir(),
-            "invalid journal"
-        );
-        let mut session = Session::private("__supervisor", &store.root)?;
-        session.enable_cooperative_stop();
-        session
-    };
+    let mut session = channel(store)?;
     let frame = json!({"schema":"agent.assign/1","allocation":allocation,"scope":scope,"workspace":dir,"workload":install.workload,"witness":store.history.witnesses().canonicalize()?,"chat":install.adapter,"tool":install.tool});
     let deadline = Instant::now() + Duration::from_secs(10);
     session.send(&frame, deadline)?;
