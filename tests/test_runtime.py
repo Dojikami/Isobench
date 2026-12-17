@@ -108,6 +108,28 @@ class Controller(Resident, ServiceFixture):
         self.assertEqual(len(self.server.requests), 2)
         self.cli("integrity")
 
+    def test_resource_exclusion_is_per_destination(self):
+        self.binding["inference"]["persistent"] = False
+        self.hold_reply(True)
+        self.start()
+        self.cli(*self.resume, "--steps", "1", error="inference_capacity_unavailable")
+        other = self.root / "alternate"
+        other.mkdir()
+        for name in ("definitions.json", "preview.json", "key.json"):
+            text = (self.example / name).read_text()
+            (other / name).write_text(text.replace("@1", "@2").replace("local-chat", "other-chat"))
+        self.example = other
+        self.cli("catalog", "register", other / "definitions.json")
+        adapter = self.binding["inference"]
+        adapter["destination"] = "other-chat"
+        adapter["args"] = [x if x != "local-chat" else "other-chat" for x in adapter["args"][4:]]
+        self.profile.write_text(json.dumps(self.binding))
+        self.start()
+        self.cli(*self.resume, "--steps", "1")
+        self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
+        self.assertEqual(len(self.server.requests), 2)
+        self.cli("integrity")
+
     def test_cancel_and_restart(self):
         self.start()
         self.server.release.clear()
@@ -131,6 +153,18 @@ class Controller(Resident, ServiceFixture):
         db.close()
         self.cli("experiment", "show", self.e, error="outcome_unknown")
         self.assertNotEqual(self.controller.wait(5), 0)
+
+    def test_atomic_replacement_invalidates_resident_history(self):
+        self.start()
+        # A rename over an archive can produce just a move-to notification.
+        # Use an unrelated source outside the watched directory.
+        path = self.home / "recovery" / "00000000000000000001.json"
+        staged = self.root / "replaced"
+        staged.write_bytes(b"invalid")
+        staged.replace(path)
+        self.cli("experiment", "show", self.e, error="outcome_unknown")
+        self.assertNotEqual(self.controller.wait(5), 0)
+        self.assertFalse(self.server.requests)
 
     def test_changed_history_during_discovery(self):
         self.start()

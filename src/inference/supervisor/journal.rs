@@ -51,17 +51,19 @@ impl Journal {
 }
 fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
     ensure!((1..=8).contains(&n), "invalid supervisor sequence");
-    let bytes = crate::evidence::read_file(&path(root, op)?, 8 * 16388, false)?;
-    let mut src = bytes.as_slice();
+    // The supervisor may append an unconfirmed suffix during a control
+    // command. Read exactly the pinned frames from the same open handle.
+    let (mut src, _) = crate::evidence::open_file(&path(root, op)?, 8 * 16388, false)?;
     let mut previous = hash(op.as_bytes());
     let mut entries = vec![];
     for i in 1..=n {
         let mut len = [0; 4];
         src.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
-        ensure!(len <= 16384 && len <= src.len(), "supervisor journal gap");
-        let (raw, tail) = src.split_at(len);
-        let item: Value = wire::decode(raw)?;
+        ensure!(len <= 16384, "supervisor journal gap");
+        let mut raw = vec![0; len];
+        src.read_exact(&mut raw)?;
+        let item: Value = wire::decode(&raw)?;
         ensure!(
             item["schema"] == "supervision/1"
                 && item["sequence"] == i
@@ -69,12 +71,11 @@ fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
                 && item["operation"] == op,
             "invalid supervisor chain"
         );
-        previous = hash(raw);
+        previous = hash(&raw);
         entries.push(item);
-        src = tail;
     }
     ensure!(
-        previous == head && (n < 4 || src.is_empty()),
+        previous == head && (n < 4 || src.read(&mut [0u8])? == 0),
         "supervisor checkpoint mismatch"
     );
     Ok(entries)

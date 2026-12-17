@@ -140,8 +140,8 @@ impl Store {
     }
 }
 
-// A live call yields the writer while awaiting its reply. Revocation can
-// interrupt the transport but cannot prove that the service has stopped.
+// A waiting call admits control changes. Revocation can interrupt the
+// transport but cannot prove that the service has stopped.
 pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
     let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
         WHERE a.state IN ('issued','active') AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)")?;

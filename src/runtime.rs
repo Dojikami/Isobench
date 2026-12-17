@@ -262,17 +262,22 @@ impl Store {
         }
         Ok(stop)
     }
-    pub fn poll_controls(&mut self) -> Result<()> {
+    // The resident writer is the only source of committed control
+    // changes. An empty queue needs no database query. The offline CLI
+    // must still check for a second writer during the unlocked wait.
+    pub fn poll_controls(&mut self) -> Result<bool> {
+        let mut processed = false;
         for _ in 0..8 {
             let Some(runtime) = &self.runtime else {
-                return Ok(());
+                return Ok(true);
             };
             let Ok(job) = runtime.queue.try_recv() else {
                 break;
             };
             self.handle(job, true)?;
+            processed = true;
         }
-        Ok(())
+        Ok(processed)
     }
 }
 pub fn serve(root: &Path) -> Result<()> {

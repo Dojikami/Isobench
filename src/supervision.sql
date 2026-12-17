@@ -1,3 +1,6 @@
+-- Interim schema 906 duplicated the existing activity indexes.
+DROP INDEX IF EXISTS activity_operations;
+DROP INDEX IF EXISTS experiment_activities;
 CREATE TABLE supervisor_checkpoints(
  operation TEXT PRIMARY KEY REFERENCES operations,
  seq INTEGER NOT NULL CHECK(seq IN (2,4)), head TEXT NOT NULL

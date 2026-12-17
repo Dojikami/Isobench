@@ -448,7 +448,7 @@ fn dispatch(
             offer.clone()
         };
         session.send(&frame, deadline)?;
-        let accepted = session.receive(deadline, || db.poll_controls())?;
+        let accepted = session.receive(deadline, || db.poll_controls().map(drop))?;
         let (cursor, accepted) = if supervised {
             let (cursor, v) = supervisor::Checkpoint::read(db, op, accepted, 2, &sha)?;
             (Some(cursor), v)
@@ -546,8 +546,9 @@ fn dispatch(
     }
     let (response, after_result) = store.wait_for_service(move |db| {
         let response = session.receive(deadline, || {
-            db.poll_controls()?;
-            ensure!(active(&db.db, op)?, "stop requested");
+            if db.poll_controls()? {
+                ensure!(active(&db.db, op)?, "stop requested");
+            }
             let now = governance::now()?;
             ensure!(now >= scope.issued && now < expires, supervision::Deadline);
             Ok(())

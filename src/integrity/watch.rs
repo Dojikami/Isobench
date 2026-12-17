@@ -27,7 +27,7 @@ impl Watch {
     pub fn check(&mut self, seq: i64) -> Result<std::collections::BTreeSet<(usize, String)>> {
         let mut changed = std::collections::BTreeSet::new();
         for (kind, dir) in self.directories.iter_mut().enumerate() {
-            dir.drain(|name, added| {
+            dir.drain(|name| {
                 if (kind == 1 && name == "access")
                     || name.strip_prefix(".stage-").is_some_and(|tail| {
                         tail.len() == 16 && tail.bytes().all(|c| c.is_ascii_alphanumeric())
@@ -56,9 +56,9 @@ impl Watch {
                         "unexpected checkpoint or archive"
                     );
                 }
-                if !added {
-                    changed.insert((kind, name.to_owned()));
-                }
+                // An atomic replacement can arrive as a move into this
+                // directory without a separate event for the old object.
+                changed.insert((kind, name.to_owned()));
                 Ok(())
             })?;
         }
@@ -127,7 +127,7 @@ mod platform {
             }
             Ok(())
         }
-        pub fn drain(&mut self, mut change: impl FnMut(&str, bool) -> Result<()>) -> Result<()> {
+        pub fn drain(&mut self, mut change: impl FnMut(&str) -> Result<()>) -> Result<()> {
             loop {
                 let mut count = 0;
                 // SAFETY: outstanding request is owned by this handle. An
@@ -156,10 +156,7 @@ mod platform {
                     let name = unsafe {
                         std::slice::from_raw_parts(fields.as_ptr().add(3).cast::<u16>(), len / 2)
                     };
-                    change(
-                        &String::from_utf16(name)?,
-                        matches!(fields[1], FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME),
-                    )?;
+                    change(&String::from_utf16(name)?)?;
                     if fields[0] == 0 {
                         break;
                     }
@@ -221,7 +218,7 @@ mod platform {
                 Ok(Self(file))
             }
         }
-        pub fn drain(&mut self, mut change: impl FnMut(&str, bool) -> Result<()>) -> Result<()> {
+        pub fn drain(&mut self, mut change: impl FnMut(&str) -> Result<()>) -> Result<()> {
             let mut buffer = [0; 16384];
             loop {
                 let n = match self.0.read(&mut buffer) {
@@ -232,7 +229,6 @@ mod platform {
                 let mut bytes = &buffer[..n];
                 while !bytes.is_empty() {
                     ensure!(bytes.len() >= 16, "truncated change record");
-                    let mask = u32::from_ne_bytes(bytes[4..8].try_into()?);
                     let len = u32::from_ne_bytes(bytes[12..16].try_into()?) as usize;
                     ensure!(
                         len > 0 && 16 + len <= bytes.len(),
@@ -240,7 +236,7 @@ mod platform {
                     );
                     let name =
                         std::ffi::CStr::from_bytes_until_nul(&bytes[16..16 + len])?.to_str()?;
-                    change(name, mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0)?;
+                    change(name)?;
                     bytes = &bytes[16 + len..];
                 }
             }
@@ -255,7 +251,7 @@ mod platform {
         pub fn new(_: &Path) -> Result<Self> {
             anyhow::bail!("unsupported controller host")
         }
-        pub fn drain(&mut self, _: impl FnMut(&str, bool) -> Result<()>) -> Result<()> {
+        pub fn drain(&mut self, _: impl FnMut(&str) -> Result<()>) -> Result<()> {
             unreachable!()
         }
     }

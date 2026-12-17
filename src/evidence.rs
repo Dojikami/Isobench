@@ -92,7 +92,7 @@ pub fn bytes(path: &Path) -> Result<Vec<u8>> {
 
 // Inspect the same open object we read. Avoid repeated pathname lookups
 // for each protected object during replay. Never follow a final symlink.
-pub(super) fn read_file(path: &Path, limit: u64, protected: bool) -> Result<Vec<u8>> {
+pub(super) fn open_file(path: &Path, limit: u64, protected: bool) -> Result<(File, u64)> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -123,9 +123,13 @@ pub(super) fn read_file(path: &Path, limit: u64, protected: bool) -> Result<Vec<
         m.is_file() && m.len() <= limit && (!protected || m.permissions().readonly()),
         "invalid evidence file"
     );
-    let mut bytes = Vec::with_capacity(m.len() as usize);
-    file.take(m.len() + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 == m.len(), "file changed during read");
+    Ok((file, m.len()))
+}
+pub(super) fn read_file(path: &Path, limit: u64, protected: bool) -> Result<Vec<u8>> {
+    let (file, len) = open_file(path, limit, protected)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == len, "file changed during read");
     Ok(bytes)
 }
 pub fn checked<T: DeserializeOwned>(path: &Path, sha: &str) -> Result<T> {

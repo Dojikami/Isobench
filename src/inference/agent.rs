@@ -375,8 +375,9 @@ fn trajectory(
                 channel.as_mut().context("supervisor lost")?
             };
             let response = role.receive(deadline, || {
-                store.poll_controls()?;
-                ensure!(active(&store.db, parent)?, "inactive assignment");
+                if store.poll_controls()? {
+                    ensure!(active(&store.db, parent)?, "inactive assignment");
+                }
                 Ok(())
             })?;
             if let Some(s) = channel {
