@@ -13,8 +13,9 @@ using a bounded interpreter. This supplies an enforceable interface even on a
 machine where an ordinary child process would share the operator's filesystem
 access. Native programs and general-purpose tools cannot run through this
 interface. An explicit [inference binding](inference.md) lets the executor
-request one text artifact. A trusted command outside Wasm handles the service
-exchange. Never install workload code as an adapter.
+request one text artifact. Adding a [tool binding](agents.md) enables serial
+executor continuations. Trusted commands outside Wasm handle service
+exchanges. Never install workload code as an adapter.
 
 ```text
 operator profile -> module identities and per-role grants
@@ -90,7 +91,7 @@ SQLite may maintain WAL sidecars. Never remove journals by hand.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 903 and uses SQLite
+writes schema 904 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -240,9 +241,10 @@ plans, starts and cancels a 640-run matrix without dispatching it.
 
 An offline role can finish under one writer. Keeping that lock over a slow
 service would prevent a second command from cancelling or revoking access.
-The controller now commits the exact offer before releasing the writer for
-discovery. This preserves the link from the dispatch decision to its original
-transaction even when a policy change intervenes. Activation checks both
+The controller commits the single chat offer or the agent child reservation
+with exact parameter digest before releasing the writer for discovery.
+This links dispatch checks to the original transaction even when a policy
+change intervenes. Activation binds the exact offer and checks both
 permissions at the new head. A separate lock excludes recovery of a call
 still under supervision. The writer is released again for the response.
 
@@ -312,8 +314,8 @@ Guest rejection reports a bounded failure category. The controller does
 not copy unrestricted guest diagnostics into reports.
 
 The controller records the start of each work, assessment and verification
-operation before invoking the child. A unique index limits outstanding
-operations to one. Each operation binds its role, ID and complete request
+operation before invoking the child. Separate unique indexes limit running
+work to one method operation and one service call. Each operation binds its role, ID and complete request
 hash. The controller accepts an output of the expected kind only when its
 binding matches. It seals submitted bytes together with the run, work
 operation and definition fingerprint. The assessor receives only that fixed
@@ -350,7 +352,8 @@ decision. Use a new run for a fresh execution.
 | [Inference](inference.md) | One admitted request, independent service and execution permissions, activation, interruption, recovery, settlement and denial | One trusted command, one installation slot, reported tokens and no provider stop proof |
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
 | Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. Preview reserves nothing |
-| Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One chat operation. No general VM runner or agent integration |
+| Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One engine and one optional tool. VM lifecycle remains external |
+| [Agent](agents.md) | Represented actor, serial calls, separate budgets, tool receipt binding, interruption, cancellation and offline journal replay | One controlled harness, no agent login, live stop guarantee or generic tool reconciliation |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
@@ -376,6 +379,6 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 903 upgrade](history.md#vertical-test-11) accepts 9, 901 and 902.
+The [schema 904 upgrade](history.md#vertical-test-2) accepts 9, 901, 902 and 903.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

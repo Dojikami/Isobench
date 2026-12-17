@@ -14,15 +14,19 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 903;
+const SCHEMA: i64 = 904;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
 fn migrate(db: &Connection) -> Result<()> {
-    if version(db)? < 902 {
+    let from = version(db)?;
+    if from < 902 {
         db.execute_batch(include_str!("inference.sql"))?;
     }
-    db.execute_batch(include_str!("reconciliation.sql"))?;
+    if from < 903 {
+        db.execute_batch(include_str!("reconciliation.sql"))?;
+    }
+    db.execute_batch(include_str!("agent.sql"))?;
     for (table, check) in [
         (
             "assignments",
@@ -72,7 +76,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?;
     ensure!(
-        matches!(v, 0 | 9 | 901 | 902 | SCHEMA)
+        matches!(v, 0 | 9 | 901 | 902 | 903 | SCHEMA)
             && (v >= 901) == migrated
             && (v >= 902)
                 == db.query_row(
@@ -80,9 +84,15 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
                     [],
                     |r| r.get::<_, bool>(0)
                 )?
-            && (v == SCHEMA)
+            && (v >= 903)
                 == db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inference_evidence')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?
+            && (v == SCHEMA)
+                == db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_calls')",
                     [],
                     |r| r.get::<_, bool>(0)
                 )?,
@@ -133,7 +143,7 @@ impl Store {
     // No transaction or uncommitted decision crosses the service wait.
     // Reopen under the session lock and authenticate the entire new prefix
     // before allowing the caller to publish a result.
-    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&Connection) -> T) -> Result<T> {
+    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&Connection) -> T) -> Result<(T, u64)> {
         let actor = self.history.actor().to_owned();
         let head = self.history.status();
         self._lock.unlock()?;
@@ -149,7 +159,7 @@ impl Store {
                         "installation changed"
                     );
                     *self = fresh.acting(Some(&actor))?;
-                    return Ok(result);
+                    return Ok((result, start.elapsed().as_micros().try_into()?));
                 }
                 Err(error)
                     if error.to_string().contains("another writer")
@@ -315,12 +325,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901 | 902)),
-            "schema 9, 901 or 902 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901 | 902 | 903)),
+            "schema 9, 901, 902 or 903 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901 | 902),
-            "expected schema 9, 901 or 902"
+            mode != Write::Upgrade || matches!(version, 9 | 901 | 902 | 903),
+            "expected schema 9, 901, 902 or 903"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

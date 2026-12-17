@@ -69,9 +69,10 @@ again is safe. Changed content needs a new revision. Keep a definition under
 within 32 references. Keep the dependency depth within 32.
 
 Use the registry to inventory service definitions. Selecting an active
-model, engine or tool requires an installed provision path. The only active
-component supported here is a single [bound chat engine](inference.md).
-It identifies a served model by name. No weight identity is inferred.
+model, engine or tool requires an installed provision path. Select a single
+[bound chat engine](inference.md), optionally followed by one
+[bound text tool](agents.md). The engine identifies a served model by name.
+No weight identity is inferred.
 Workload metrics, criteria and
 collection metadata are frozen for provenance. The installed method still
 implements the actual assessment. Arbitrary metadata cannot add collectors,

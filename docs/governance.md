@@ -86,7 +86,7 @@ grants to remove authority. Use a new identity for a different set of roles.
 | Researcher, Evaluator, Administrator | `catalog_read` | `*` |
 | Administrator | `account`, `integrity` | Experiment for accounting, `*` for integrity. Inference reconciliation requires both `account` and `read` on that experiment. |
 | Local owner | `administer`, `backup` | `*` |
-| Researcher | `inference`, `tool` | Logical destination ID. Only [inference](inference.md) has a dispatch path. |
+| Researcher | `inference`, `tool` | Logical destination ID. See [single inference](inference.md) and [agent calls](agents.md). |
 
 Use `*` for all targets of an action. Run queries within an experiment
 inherit the experiment scope. Listing requires broad read access and checks

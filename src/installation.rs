@@ -24,6 +24,7 @@ struct Profile {
     #[serde(default)]
     reviews: Vec<Link>,
     inference: Option<Adapter>,
+    tool: Option<ToolAdapter>,
 }
 
 /// A trusted operator-installed command. Only a digest of the private
@@ -50,24 +51,54 @@ pub struct Inference {
     pub max_tokens: u32,
     pub timeout_ms: u32,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolAdapter {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    dependencies: Vec<PathBuf>,
+    destination: String,
+    calls: u32,
+    timeout_ms: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tool {
+    pub adapter_sha: String,
+    pub destination: String,
+    pub calls: u32,
+    pub timeout_ms: u32,
+}
+fn dependencies(program: &Path, args: &[String], files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut hashes = vec![];
+    ensure!(files.len() <= 16 && args.len() <= 64, "invalid adapter");
+    for path in std::iter::once(program).chain(files.iter().map(PathBuf::as_path)) {
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "expected absolute adapter file"
+        );
+        let mut file = std::fs::File::open(path)?;
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        std::io::copy(&mut file, &mut sha)?;
+        hashes.push(format!("{:x}", sha.finalize()));
+    }
+    Ok(hashes)
+}
+impl ToolAdapter {
+    pub fn pin(&self) -> Result<Tool> {
+        let hashes = dependencies(&self.program, &self.args, &self.dependencies)?;
+        Ok(Tool {
+            adapter_sha: digest(&("tool.adapter/1", self, hashes))?,
+            destination: self.destination.clone(),
+            calls: self.calls,
+            timeout_ms: self.timeout_ms,
+        })
+    }
+}
 impl Adapter {
     pub fn pin(&self) -> Result<Inference> {
-        let mut hashes = vec![];
-        ensure!(
-            self.dependencies.len() <= 16 && self.args.len() <= 64,
-            "invalid adapter"
-        );
-        for path in std::iter::once(&self.program).chain(&self.dependencies) {
-            ensure!(
-                path.is_absolute() && path.is_file(),
-                "expected absolute adapter file"
-            );
-            let mut file = std::fs::File::open(path)?;
-            use sha2::{Digest, Sha256};
-            let mut sha = Sha256::new();
-            std::io::copy(&mut file, &mut sha)?;
-            hashes.push(format!("{:x}", sha.finalize()));
-        }
+        let hashes = dependencies(&self.program, &self.args, &self.dependencies)?;
         Ok(Inference {
             adapter_sha: digest(&("chat.adapter/1", self, hashes))?,
             destination: self.destination.clone(),
@@ -103,9 +134,21 @@ pub struct Pins {
     pub checker_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<Inference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<Tool>,
 }
 impl Pins {
     pub fn validate(&self) -> Result<()> {
+        if let Some(t) = &self.tool {
+            ensure!(
+                self.inference.is_some()
+                    && self.method != "invoke"
+                    && id(&t.destination)
+                    && crate::catalog::sha(&t.adapter_sha)
+                    && (1..=30000).contains(&t.timeout_ms),
+                "invalid tool binding"
+            );
+        }
         if let Some(i) = &self.inference {
             ensure!(
                 id(&i.destination)
@@ -134,6 +177,7 @@ impl Pins {
 pub struct Installation {
     pub pins: Pins,
     pub adapter: Option<Adapter>,
+    pub tool: Option<ToolAdapter>,
     modules: BTreeMap<Role, PathBuf>,
     reviews: Vec<Link>,
     root: PathBuf,
@@ -154,6 +198,7 @@ impl Installation {
         }
         let pins = Pins {
             inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,
+            tool: profile.tool.as_ref().map(ToolAdapter::pin).transpose()?,
             contract: profile.contract,
             mechanism: profile.mechanism,
             method: profile.method,
@@ -165,6 +210,7 @@ impl Installation {
         Ok(Self {
             pins,
             adapter: profile.inference,
+            tool: profile.tool,
             modules,
             reviews: profile.reviews,
             root: root.to_owned(),

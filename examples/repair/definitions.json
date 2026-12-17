@@ -1,0 +1,121 @@
+[
+  {
+    "schema": "definition/1",
+    "id": "repair@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "method",
+      "operation": {
+        "name": "repair.1",
+        "contract": "method/1",
+        "input": "workload/2"
+      },
+      "fields": {
+        "limit": {
+          "type": "integer",
+          "unit": "tokens",
+          "default": {
+            "value": 768,
+            "unit": "tokens"
+          }
+        }
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "gateway@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "engine",
+      "operations": [
+        {
+          "name": "generate",
+          "contract": "inference/1",
+          "input": "chat/1"
+        }
+      ],
+      "settings": {
+        "destination": "local-chat",
+        "model": "example-model"
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "stations@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "workload",
+      "method": "repair@1",
+      "objective": "Repair a latest-reading report",
+      "tasks": [
+        {
+          "id": "latest",
+          "needs": [],
+          "input": "Return exactly station id and latest valid sample value for every station, ordered by station id. Valid means valid=1. Latest means greatest tick, breaking ties by greatest sample id. Include stations without valid samples with NULL value. Handle unseen data, do not hardcode the example.",
+          "outputs": [
+            "report.sql"
+          ]
+        }
+      ],
+      "metrics": {
+        "correct": "development-rows/1"
+      },
+      "criteria": {
+        "order": "exact"
+      },
+      "preservation": "sealed",
+      "collection": {
+        "events": true
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "query@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "tool",
+      "operations": [
+        {
+          "name": "invoke",
+          "contract": "tool/1",
+          "input": "text/1"
+        }
+      ],
+      "settings": {
+        "destination": "development-db"
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "agent@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "profile",
+      "method": "repair@1",
+      "settings": {},
+      "components": [
+        "gateway@1",
+        "query@1"
+      ]
+    }
+  }
+]

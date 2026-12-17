@@ -100,6 +100,26 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
             v["inference_evidence"]=json!(rows(db,"SELECT e.* FROM inference_evidence e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid",key)?);
         }
     }
+    if schema >= 904
+        && let Some(budget) = rows(
+            db,
+            "SELECT b.calls AS allocated,b.destination, 'calls' AS unit,
+          COUNT(*) FILTER(WHERE c.tool_allocation='consumed') AS consumed,
+          COUNT(*) FILTER(WHERE c.tool_allocation IN ('reserved','unresolved')) AS committed,
+          b.calls-COUNT(*) FILTER(WHERE c.tool_allocation<>'returned') AS available
+         FROM tool_budgets b LEFT JOIN agent_calls c ON b.experiment=c.experiment
+         WHERE b.experiment=? GROUP BY b.experiment",
+            key,
+        )?
+        .pop()
+    {
+        v["tool_budget"] = budget;
+        v["agent_calls"] = json!(rows(
+            db,
+            "SELECT c.*,o.actor,o.action,o.assignment,o.run FROM agent_calls c JOIN operations o ON c.operation=o.id WHERE c.experiment=? ORDER BY c.rowid",
+            key
+        )?);
+    }
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation
         JOIN activities a ON a.id=o.activity WHERE a.experiment=? AND b.evidence IS NULL ORDER BY b.rowid",key)?);
@@ -111,6 +131,7 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         key
     )?);
     v["accounting"] = if v["obligations"].as_array().is_some_and(|o| !o.is_empty())
+        || v.get("tool_budget").is_some_and(|b| b["committed"] != 0)
         || v.get("inference_budget")
             .is_some_and(|b| b["committed"] != 0)
     {

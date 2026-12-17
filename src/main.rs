@@ -219,6 +219,13 @@ fn drive(
             },
         )?;
         let exchange = db.exchange(&req, &installation.pins.roles[&role])?;
+        if role == Role::Executor && installation.pins.tool.is_some() {
+            let Some(event) = inference::agent::run(db, installation, &r, &req, exchange)? else {
+                return experiment::query::summary(db, &r.run);
+            };
+            db.advance(&mut r, event)?;
+            continue;
+        }
         let event = match installation.invoke_bound(&req, &exchange) {
             Ok(Output::Generate(g)) if installation.pins.inference.is_some() => {
                 let Some(event) =

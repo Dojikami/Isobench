@@ -23,6 +23,8 @@ pub struct Description {
     capabilities: Vec<Capability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<crate::installation::Inference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<crate::installation::Tool>,
 }
 impl Description {
     pub fn for_installation(pins: &Pins, controller: &str) -> Result<Self> {
@@ -51,12 +53,20 @@ impl Description {
                 input: "chat/1".into(),
             });
         }
+        if pins.tool.is_some() {
+            operations.push(Operation {
+                name: "invoke".into(),
+                contract: "tool/1".into(),
+                input: "text/1".into(),
+            });
+        }
         Ok(Self {
             schema: "describe/1".into(),
             mechanism: pins.mechanism,
             target: digest(&("installation-target/1", controller, pins))?,
             operations,
             inference: pins.inference.clone(),
+            tool: pins.tool.clone(),
             capabilities,
         })
     }

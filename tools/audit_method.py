@@ -152,6 +152,70 @@ def chat(record, work, sub, journal):
     return expected, [dict(task=task["id"], verdict=verdict, detail=dict(bytes=len(data)))]
 
 
+def repair(record, sub, journal):
+    """Reconstruct the tested artifact from the model and worker journals.
+
+    Never execute SQL from an export. This checks the development assessment.
+    A separate environment must run held-out data.
+    """
+    need(journal is not None, "repair requires the protected journal")
+    d = record["definition"]
+    task, = d["plan"]["tasks"]
+    name, = task["outputs"]
+    events = sub["events"]
+    need(4 <= len(events) <= 64 and len(events) % 2 == 0)
+    seen = set()
+    query = b"inspect"
+    actor = events[0]["data"]["actor"]
+    for n, event in enumerate(events, 1):
+        obs = event["data"]
+        action = "tool" if n % 2 else "inference"
+        pin = d["pins"][action]
+        op = obs["operation"]
+        need(event["task"] == task["id"] and event["seq"] == n and obs["actor"] == actor)
+        need(obs["schema"] == "agent.observation/1" and obs["action"] == action)
+        need(re.fullmatch("[0-9a-f]{32}", op) and op not in seen)
+        seen.add(op)
+        folder = journal / op
+        need(not folder.is_symlink())
+        offer = read(folder / "assign", obs["offer_sha"])
+        exchange = offer["exchange"]
+        need(offer["operation"] == op and offer["run"] == record["run"]
+             and exchange["actor"] == actor and exchange["assignment"] == obs["assignment"]
+             and exchange["request_sha"] == obs["parameters_sha"] == offer["parameters_sha"]
+             and obs["destination"] == pin["destination"] == offer["destination"]
+             and offer["adapter_sha"] == pin["adapter_sha"])
+        if action == "tool":
+            need(hashlib.sha256(query).hexdigest() == obs["parameters_sha"])
+            text = obs["tool_result"]
+            need(hashlib.sha256(text.encode()).hexdigest() == obs["result_sha"])
+            result = read(folder / "response", obs["result_sha"])
+        else:
+            call = obs["inference"]
+            for key in ("operation", "parameters_sha", "offer_sha"):
+                need(call[key] == obs[key])
+            reply = read(folder / "response", call["response_sha"])
+            choice, = reply["choices"]
+            need(reply["model"] == pin["model"] == call["model"] and reply["id"] == call["provider_id"])
+            need(choice["finish_reason"] == call["finish"] and call["elapsed_us"] == obs["service_us"])
+            for key in ("prompt_tokens", "completion_tokens"):
+                same(reply["usage"][key], call[key], "usage mismatch")
+            text = choice["message"]["content"]
+            need(hashlib.sha256(text.encode()).hexdigest() == call["text_sha"] == obs["result_sha"])
+            if n == len(events):
+                need(text.strip() == "SUBMIT")
+            else:
+                command, query_text = text.strip().split("\n", 1)
+                query = query_text.strip().encode()
+                need(command == "TEST" and 0 < len(query) <= 4096)
+    expected = dict(items=[dict(task=task["id"], state="produced", inputs=[],
+                                artifacts=[dict(name=name, bytes=list(query))])], events=events)
+    passed = encode(result.get("rows")) == encode(d["key"])
+    verdict = "inconclusive" if not isinstance(d["key"], list) else "pass" if passed else "fail"
+    detail = dict(scope="development_rows", query_sha=hashlib.sha256(query).hexdigest())
+    return expected, [dict(task=task["id"], verdict=verdict, detail=detail)]
+
+
 def audit(folder, seal, journal=None):
     file = folder / "record.json"
     need(not folder.is_symlink() and not file.is_symlink() and file.is_file())
@@ -174,7 +238,10 @@ def audit(folder, seal, journal=None):
     a = assessed["assessment"]
     for start, body in [(work, p), (judge, t), (check, [t, a])]:
         need(request_hash(r, start, body) == start["request_sha"], "request mismatch")
-    if p["method"] == "chat.1":
+    if p["method"] == "repair.1":
+        expected, findings = repair(r, sub, journal)
+        scope = "journal_actions_and_development_assessment"
+    elif p["method"] == "chat.1":
         expected, findings = chat(r, work, sub, journal)
         scope = "sealed_answer_and_assessment" if journal is None else "journal_response_and_assessment"
     else:
@@ -211,6 +278,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--expect", required=True)
-    parser.add_argument("--journal", type=Path, help="Private chat adapter journal root")
+    parser.add_argument("--journal", type=Path, help="Private adapter journal root")
     args = parser.parse_args()
     print(json.dumps(audit(args.directory, args.expect, args.journal)))

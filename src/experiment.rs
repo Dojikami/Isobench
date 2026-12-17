@@ -502,6 +502,7 @@ mod tests {
         let d = Definition {
             pins: Pins {
                 inference: None,
+                tool: None,
                 contract: "method/1".into(),
                 mechanism: crate::installation::Mechanism::RestrictedWasm,
                 method: plan.method.clone(),

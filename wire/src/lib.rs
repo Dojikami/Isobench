@@ -106,6 +106,12 @@ record!(Generation {
     prompt: String,
     max_tokens: u32
 });
+// Only the operator selects the tool. The executor supplies bounded input.
+record!(Turn {
+    action: String,
+    result: String
+});
+record!(Continuation { plan: Plan, turns: Vec<Turn> });
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
@@ -117,6 +123,7 @@ record!(Generation {
 pub enum Output {
     Valid,
     Generate(Generation),
+    Tool(String),
     Submission(Submission),
     Assessment(Assessment),
     Checked(bool),
@@ -277,6 +284,7 @@ impl Request {
                 (&r.output, self.binding.role),
                 (Output::Valid, Role::Validator)
                     | (Output::Generate(_), Role::Executor)
+                    | (Output::Tool(_), Role::Executor)
                     | (Output::Submission(_), Role::Executor)
                     | (Output::Assessment(_), Role::Assessor)
                     | (Output::Checked(_), Role::Checker)

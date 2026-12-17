@@ -44,10 +44,15 @@ class Handler(BaseHTTPRequestHandler):
         self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.post.set()
         self.server.release.wait(10)
-        self.respond(self.server.result)
+        result = self.server.result
+        self.respond(result(len(self.server.requests)) if callable(result) else result)
 
 
-class Inference(unittest.TestCase):
+class ServiceFixture(unittest.TestCase):
+    example = EX
+    method = "chat.1"
+    module = None
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -73,12 +78,12 @@ class Inference(unittest.TestCase):
         self.addCleanup(s.shutdown)
         self.addCleanup(s.release.set)
         self.addCleanup(s.accept.set)
-        self.binding = self.cli("bind", "chat.1", MODULE, "--checker-key")
+        self.binding = self.cli("bind", self.method, self.module or MODULE, "--checker-key")
         self.binding["inference"] = dict(program=sys.executable, dependencies=[str(ADAPTER)],
             args=["-I", "-B", str(ADAPTER), "127.0.0.1", str(s.server_port), "local-chat", s.model, str(self.journal)],
             max_tokens=128, requests=1, timeout_ms=5000, model=s.model, destination="local-chat")
         self.profile.write_text(json.dumps(self.binding))
-        self.cli("catalog", "register", EX / "definitions.json")
+        self.cli("catalog", "register", self.example / "definitions.json")
 
     def cli(self, *args, error=None):
         p = subprocess.run([*self.cmd, *args], env=self.env, capture_output=True, text=True, timeout=45)
@@ -90,11 +95,11 @@ class Inference(unittest.TestCase):
         return json.loads(p.stdout)
 
     def start(self, repetitions=1):
-        spec = json.loads((EX / "preview.json").read_bytes())
+        spec = json.loads((self.example / "preview.json").read_bytes())
         spec["repetitions"] = repetitions
         self.input = self.root / "input.json"
         self.input.write_text(json.dumps(spec))
-        args = [self.input, "--key", EX / "key.json"]
+        args = [self.input, "--key", self.example / "key.json"]
         preview = self.cli("plan", *args)
         response = self.cli("experiment", "start", *args, "--expect", preview["fingerprint"])["references"]
         self.e = response["experiment"]
@@ -110,6 +115,57 @@ class Inference(unittest.TestCase):
                                         target=target, rule=rule)))
         return self.cli("governance", "apply", path)
 
+    def hold_reply(self, cancel):
+        # A test-only pipe holds the final line AFTER durable adapter output.
+        held = self.root / "held"
+        proxy = self.root / "hold.py"
+        proxy.write_text("""
+import json, subprocess, sys
+from pathlib import Path
+with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    def relay():
+        line = sys.stdin.buffer.readline()
+        child.stdin.write(line)
+        child.stdin.flush()
+        return json.loads(line)
+    first = relay()
+    reply = child.stdout.readline()
+    if first["schema"] == "chat.assign/1":
+        sys.stdout.buffer.write(reply)
+        sys.stdout.buffer.flush()
+        relay()
+        Path(sys.argv[1]).write_bytes(child.stdout.readline())
+        sys.stdin.buffer.read(1)
+    else:
+        report = Path(sys.argv[1]).with_suffix(".status")
+        if report.exists():
+            reply = report.read_bytes() + b"\\n"
+        sys.stdout.buffer.write(reply)
+        sys.stdout.buffer.flush()
+    child.stdin.close()
+""")
+        self.binding["inference"]["args"][:0] = ["-I", "-B", str(proxy), str(held)]
+        self.binding["inference"]["dependencies"].append(str(proxy))
+        self.profile.write_text(json.dumps(self.binding))
+        self.start()
+        args = [*getattr(self, "run_agent", self.resume), "--command-id", "5"*32]
+        with subprocess.Popen([*self.cmd, *args], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            for _ in range(200):
+                if held.exists() and held.stat().st_size:
+                    break
+                time.sleep(.02)
+            if cancel:
+                self.cli("experiment", "cancel", self.e)
+            else:
+                p.kill()
+            p.communicate(timeout=10)
+        op = json.loads(held.read_bytes())["observation"]["operation"]
+        self.cli(*args)
+        self.assertEqual(self.show()["inference_budget"]["committed"], 1)
+        return op
+
+
+class Inference(ServiceFixture):
     def test_budget_and_receipts(self):
         self.start(2)
         self.cli("run", self.input, "--repetition", "1", error="experiment start")
@@ -260,55 +316,6 @@ class Inference(unittest.TestCase):
         self.server.release.set()
         self.cli(*self.resume)
         self.unresolved()
-
-    def hold_reply(self, cancel):
-        # A test-only pipe holds the final line AFTER durable adapter output.
-        held = self.root / "held"
-        proxy = self.root / "hold.py"
-        proxy.write_text("""
-import json, subprocess, sys
-from pathlib import Path
-with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-    def relay():
-        line = sys.stdin.buffer.readline()
-        child.stdin.write(line)
-        child.stdin.flush()
-        return json.loads(line)
-    first = relay()
-    reply = child.stdout.readline()
-    if first["schema"] == "chat.assign/1":
-        sys.stdout.buffer.write(reply)
-        sys.stdout.buffer.flush()
-        relay()
-        Path(sys.argv[1]).write_bytes(child.stdout.readline())
-        sys.stdin.buffer.read(1)
-    else:
-        report = Path(sys.argv[1]).with_suffix(".status")
-        if report.exists():
-            reply = report.read_bytes() + b"\\n"
-        sys.stdout.buffer.write(reply)
-        sys.stdout.buffer.flush()
-    child.stdin.close()
-""")
-        self.binding["inference"]["args"][:0] = ["-I", "-B", str(proxy), str(held)]
-        self.binding["inference"]["dependencies"].append(str(proxy))
-        self.profile.write_text(json.dumps(self.binding))
-        self.start()
-        args = [*self.resume, "--command-id", "5"*32]
-        with subprocess.Popen([*self.cmd, *args], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
-            for _ in range(200):
-                if held.exists() and held.stat().st_size:
-                    break
-                time.sleep(.02)
-            if cancel:
-                self.cli("experiment", "cancel", self.e)
-            else:
-                p.kill()
-            p.communicate(timeout=10)
-        op = json.loads(held.read_bytes())["observation"]["operation"]
-        self.cli(*args)
-        self.assertEqual(self.show()["inference_budget"]["committed"], 1)
-        return op
 
     def test_recover_journal_after_lost_reply(self):
         op = self.hold_reply(False)

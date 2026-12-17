@@ -136,6 +136,70 @@ def status(root, op, digest):
     return final
 
 
+def activate(raw, offer, journal, destination, model=None, discover=None):
+    fields = {"schema", "exchange", "run", "operation", "revision", "ownership",
+              "requests", "destination", "parameters_sha", "adapter_sha", "timeout_ms"}
+    protocol = "tool" if model is None else "chat"
+    if model is not None:
+        fields.update(("model", "max_tokens"))
+        require(offer["model"] == model and 1 <= offer["max_tokens"] <= 32768)
+    require(set(offer) == fields)
+    require(re.fullmatch("[a-f0-9]{32}", offer["operation"]))
+    root = Path(journal) / offer["operation"]
+    scope = offer["exchange"]
+    require(offer["schema"] == f"{protocol}.assign/1" and scope["schema"] == "local.exchange/1"
+            and scope["generation"] == "1" and 0 < scope["expires"] - scope["issued"] <= 30
+            and offer["ownership"] == offer["revision"] == offer["requests"] == 1
+            and offer["destination"] == destination
+            and 1 <= offer["timeout_ms"] <= 30000)
+    for key in ("installation", "assignment", "target", "activity"):
+        require(re.fullmatch("[a-f0-9]{32}", scope[key]))
+    require(re.fullmatch("[a-f0-9]{32}", offer["run"]))
+    require(re.fullmatch("[a-f0-9]{64}", scope["authorization"]))
+    digest = sha(raw)
+    root.mkdir(parents=True, exist_ok=False)
+    save(root / "assign", raw)
+    if discover:
+        discover(root)
+    challenge = os.urandom(16).hex()
+    accepted = encode(dict(schema=f"{protocol}.accept/1", offer_sha=digest, challenge=challenge))
+    save(root / "accepted", accepted)
+    # Start before asking for activation. Charge the whole round trip
+    # against the controller's remaining lease, without comparing host clocks.
+    started = time.monotonic()
+    send(accepted)
+
+    raw = read()
+    active = decode(raw)
+    require(set(active) == {"schema", "offer_sha", "revision", "expires", "authority", "execution",
+                            "challenge", "valid_ms", "body"})
+    require(active["schema"] == f"{protocol}.activate/1" and active["revision"] == 2
+            and active["offer_sha"] == digest and active["expires"] <= scope["expires"]
+            and active["challenge"] == challenge and 0 < active["valid_ms"] <= offer["timeout_ms"])
+    for key in ("authority", "execution"):
+        require(re.fullmatch("[a-f0-9]{64}", active[key]))
+    body = active["body"].encode()
+    require(sha(body) == offer["parameters_sha"])
+    return body, digest, raw, started + active["valid_ms"] / 1000
+
+
+def arm(root, raw, deadline):
+    save(root / "dispatch_intent", raw)
+    # The controller keeps the channel open until it has the receipt. Losing
+    # it ends this client. Neither EOF nor a deadline confirms backend stop.
+    def watch():
+        os.read(0, 1)
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+    timeout = deadline - time.monotonic()
+    require(timeout > 0)
+    timer = threading.Timer(timeout, os._exit, args=(1,))
+    timer.daemon = True
+    timer.start()
+    return timeout
+
+
 def run(address, port, destination, model, journal):
     ip = ipaddress.IPv4Address(address)
     require(ip.is_private and not ip.is_unspecified and not ip.is_link_local)
@@ -149,62 +213,18 @@ def run(address, port, destination, model, journal):
         require(set(offer) == {"schema", "operation", "offer_sha"})
         send(status(root, op, offer["offer_sha"]))
         return
-    require(set(offer) == {"schema", "exchange", "run", "operation", "revision", "ownership",
-                           "requests", "destination", "model", "parameters_sha", "adapter_sha",
-                           "max_tokens", "timeout_ms"})
-    scope = offer["exchange"]
-    require(offer["schema"] == "chat.assign/1" and scope["schema"] == "local.exchange/1"
-            and scope["generation"] == "1" and 0 < scope["expires"] - scope["issued"] <= 30
-            and offer["ownership"] == offer["revision"] == offer["requests"] == 1
-            and offer["destination"] == destination and offer["model"] == model
-            and 1 <= offer["max_tokens"] <= 32768 and 1 <= offer["timeout_ms"] <= 30000)
-    for key in ("installation", "assignment", "target", "activity"):
-        require(re.fullmatch("[a-f0-9]{32}", scope[key]))
-    require(re.fullmatch("[a-f0-9]{32}", offer["run"]))
-    require(re.fullmatch("[a-f0-9]{64}", scope["authorization"]))
-    digest = sha(raw)
-    root.mkdir(parents=True, exist_ok=False)
-    save(root / "assign", raw)
-    models = exchange(address, port, 5)
-    save(root / "models", models)
-    require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
-    challenge = os.urandom(16).hex()
-    accepted = encode(dict(schema="chat.accept/1", offer_sha=digest, challenge=challenge))
-    save(root / "accepted", accepted)
-    # Start before asking for activation. Charge the whole round trip
-    # against the controller's remaining lease, without comparing host clocks.
-    started = time.monotonic()
-    send(accepted)
+    def discover(folder):
+        models = exchange(address, port, 5)
+        save(folder / "models", models)
+        require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
 
-    raw = read()
-    active = decode(raw)
-    require(set(active) == {"schema", "offer_sha", "revision", "expires", "authority", "execution",
-                            "challenge", "valid_ms", "body"})
-    require(active["schema"] == "chat.activate/1" and active["revision"] == 2
-            and active["offer_sha"] == digest and active["expires"] <= scope["expires"]
-            and active["challenge"] == challenge and 0 < active["valid_ms"] <= offer["timeout_ms"])
-    for key in ("authority", "execution"):
-        require(re.fullmatch("[a-f0-9]{64}", active[key]))
-    body = active["body"].encode()
-    require(sha(body) == offer["parameters_sha"])
+    body, digest, raw, deadline = activate(raw, offer, journal, destination, model, discover)
     request = decode(body)
     prompt = request["messages"][0]["content"]
     require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
     require(request == dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=False,
                             messages=[dict(role="user", content=prompt)]))
-    save(root / "dispatch_intent", raw)
-    # The controller keeps the channel open until it has the receipt. Losing
-    # it ends this client. Neither EOF nor a deadline confirms backend stop.
-    def watch():
-        os.read(0, 1)
-        os._exit(1)
-
-    threading.Thread(target=watch, daemon=True).start()
-    timeout = started + active["valid_ms"] / 1000 - time.monotonic()
-    require(timeout > 0)
-    timer = threading.Timer(timeout, os._exit, args=(1,))
-    timer.daemon = True
-    timer.start()
+    timeout = arm(root, raw, deadline)
     start = time.monotonic_ns()
     data = exchange(address, port, timeout, body)
     elapsed = (time.monotonic_ns() - start) // 1000

@@ -96,7 +96,27 @@ impl Resolution {
         );
         desc.supports(operation)?;
         if let Some(pin) = &desc.inference {
-            ensure!(profile.components.len() == 1, "one bound engine required");
+            ensure!(
+                profile.components.len() == 1 + usize::from(desc.tool.is_some()),
+                "one bound engine required with matching tools"
+            );
+            if let Some(tool) = &desc.tool {
+                let Body::Tool {
+                    operations,
+                    settings,
+                } = catalog::body(graph, &profile.components[1])?
+                else {
+                    bail!("expected tool")
+                };
+                ensure!(
+                    operations.len() == 1
+                        && operations[0].name == "invoke"
+                        && serde_json::to_value(settings)?
+                            == json!({"destination":tool.destination}),
+                    "incompatible tool configuration"
+                );
+                desc.supports(&operations[0])?;
+            }
             let Body::Engine {
                 operations,
                 settings,

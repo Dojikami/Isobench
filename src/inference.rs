@@ -1,4 +1,4 @@
-//! One executor, one reserved request, one text artifact. No per-method
+//! One service exchange per reservation. No per-method
 //! scoring, credentials, endpoint paths or retry decisions live here.
 use crate::{
     governance,
@@ -17,6 +17,7 @@ use std::{
 use supervision::adapter::Session;
 use wire::{Generation, Submission, authority::Exchange, digest, hash};
 
+pub mod agent;
 mod reconciliation;
 pub use reconciliation::{Evidence, reconcile};
 
@@ -52,6 +53,20 @@ pub fn precheck(store: &Store, e: &str) -> Result<()> {
         )
         .optional()?;
     if let Some(d) = destination {
+        if store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tool_budgets WHERE experiment=?)",
+            [e],
+            |r| r.get::<_, bool>(0),
+        )? {
+            ensure!(
+                store.db.query_row(
+                    "SELECT kind='agent' FROM actors WHERE id=?",
+                    [store.history.actor()],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "agent_actor_required"
+            );
+        }
         store.permit("inference", &d)?;
         if let Err(err) = capacity(&store.db, e) {
             governance::denial(&store.history, "inference", &err.to_string())?;
@@ -116,11 +131,7 @@ pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<
                 && e.seq == 1,
             "invalid inference observation"
         );
-        ensure!(tx.execute("UPDATE inference_calls SET allocation='consumed',slot='released',response_sha=?,provider_id=?,finish=?,elapsed_us=?,
-                prompt_tokens=?,completion_tokens=?,outcome='response' WHERE operation=? AND allocation='reserved'
-                AND offer_sha=? AND parameters_sha=? AND model=? AND max_tokens>=?",
-                params![obs.response_sha,obs.provider_id,obs.finish,i64::try_from(obs.elapsed_us)?,obs.prompt_tokens,
-                    obs.completion_tokens,op,obs.offer_sha,obs.parameters_sha,obs.model,obs.completion_tokens])?==1,"unbound inference result");
+        consume(tx, op, &obs)?;
         return Ok(true);
     }
     // An Issued assignment cannot have dispatched. Once activation was
@@ -134,6 +145,15 @@ pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<
         |r| r.get(0),
     )?;
     Ok(resolved)
+}
+
+fn consume(tx: &Connection, op: &str, obs: &Observation) -> Result<()> {
+    ensure!(tx.execute("UPDATE inference_calls SET allocation='consumed',slot='released',response_sha=?,provider_id=?,finish=?,elapsed_us=?,
+                prompt_tokens=?,completion_tokens=?,outcome='response' WHERE operation=? AND allocation='reserved'
+                AND offer_sha=? AND parameters_sha=? AND model=? AND max_tokens>=?",
+                params![obs.response_sha,obs.provider_id,obs.finish,i64::try_from(obs.elapsed_us)?,obs.prompt_tokens,
+                    obs.completion_tokens,op,obs.offer_sha,obs.parameters_sha,obs.model,obs.completion_tokens])?==1,"unbound inference result");
+    Ok(())
 }
 
 pub fn supervisor_lock(store: &Store) -> Result<File> {
@@ -224,6 +244,80 @@ pub fn execute(
     scope: &Exchange,
     g: Generation,
 ) -> Result<Option<Event>> {
+    let _guard = supervisor_lock(store)?;
+    let Some(call) = Call::chat(r, g)? else {
+        return Ok(Some(Event::Failure {
+            reason: Failure::InvalidReply,
+        }));
+    };
+    Ok(match dispatch(store, install, r, op, scope, &call)? {
+        Dispatch::Cancelled => None,
+        Dispatch::Failed(reason) => Some(Event::Failure { reason }),
+        Dispatch::Reply { sha, value, .. } => Some(
+            result(r, op, &sha, &call.parameters, value).unwrap_or(Event::Failure {
+                reason: Failure::InvalidReply,
+            }),
+        ),
+    })
+}
+
+struct Call<'a> {
+    action: &'static str,
+    destination: &'a str,
+    adapter_sha: &'a str,
+    timeout_ms: u32,
+    body: String,
+    parameters: String,
+}
+
+impl<'a> Call<'a> {
+    fn chat(r: &'a Record, g: Generation) -> Result<Option<Self>> {
+        let pin = r
+            .definition
+            .pins
+            .inference
+            .as_ref()
+            .context("missing inference binding")?;
+        if g.prompt.trim().is_empty()
+            || g.prompt.len() > 32768
+            || !(1..=pin.max_tokens).contains(&g.max_tokens)
+            || r.definition.plan.config["limit"]["value"] != g.max_tokens
+        {
+            return Ok(None);
+        }
+        let body = serde_json::to_string(
+            &json!({"model":pin.model,"max_tokens":g.max_tokens,"temperature":0,
+                    "stream":false,"messages":[{"role":"user","content":g.prompt}]}),
+        )?;
+        Ok(Some(Self {
+            action: "inference",
+            destination: &pin.destination,
+            adapter_sha: &pin.adapter_sha,
+            timeout_ms: pin.timeout_ms,
+            parameters: hash(body.as_bytes()),
+            body,
+        }))
+    }
+}
+
+enum Dispatch {
+    Cancelled,
+    Failed(Failure),
+    Reply {
+        sha: String,
+        value: Value,
+        reacquire_us: [u64; 2],
+    },
+}
+
+fn dispatch(
+    store: &mut Store,
+    install: &Installation,
+    r: &Record,
+    op: &str,
+    scope: &Exchange,
+    request: &Call<'_>,
+) -> Result<Dispatch> {
     let pin = r
         .definition
         .pins
@@ -235,33 +329,39 @@ pub fn execute(
         .as_ref()
         .context("experiment required")?
         .as_str();
-    let fail = |reason| Ok(Some(Event::Failure { reason }));
-    if g.prompt.trim().is_empty()
-        || g.prompt.len() > 32768
-        || !(1..=pin.max_tokens).contains(&g.max_tokens)
-        || r.definition.plan.config["limit"]["value"] != g.max_tokens
-    {
-        return fail(Failure::InvalidReply);
+    let fail = |reason| Ok(Dispatch::Failed(reason));
+    let tool = request.action == "tool";
+    let protocol = if tool { "tool" } else { "chat" };
+    let parameters = &request.parameters;
+    let mut offer = json!({"schema":format!("{protocol}.assign/1"),"exchange":scope,"run":r.run,"operation":op,
+        "revision":1,"ownership":1,"requests":1,"destination":request.destination,
+        "parameters_sha":parameters,"adapter_sha":request.adapter_sha,"timeout_ms":request.timeout_ms});
+    let max_tokens = &r.definition.plan.config["limit"]["value"];
+    if !tool {
+        offer["model"] = json!(pin.model);
+        offer["max_tokens"] = max_tokens.clone();
     }
-    let _guard = supervisor_lock(store)?;
-    let body = serde_json::to_string(
-        &json!({"model":pin.model,"max_tokens":g.max_tokens,"temperature":0,
-        "stream":false,"messages":[{"role":"user","content":g.prompt}]}),
-    )?;
-    let parameters = hash(body.as_bytes());
-    let offer = json!({"schema":"chat.assign/1","exchange":scope,"run":r.run,"operation":op,
-        "revision":1,"ownership":1,"requests":1,"destination":pin.destination,"model":pin.model,
-        "parameters_sha":parameters,"adapter_sha":pin.adapter_sha,"max_tokens":g.max_tokens,"timeout_ms":pin.timeout_ms});
     let sha = digest(&offer)?;
     // Pin the Wasm dispatch check to its original head before another
     // writer can change it. This records intent only, never activation.
-    let tx = store.db.transaction_with_behavior(Immediate)?;
-    store
-        .history
-        .commit(tx, &format!("inference.offer {sha}"))?;
+    if r.definition.pins.tool.is_none() {
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        store
+            .history
+            .commit(tx, &format!("inference.offer {sha}"))?;
+    }
     let prepare = || -> Result<(Session, String)> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut session = start(install, pin)?;
+        let mut session = if tool {
+            let a = install.tool.as_ref().context("tool adapter required")?;
+            ensure!(
+                a.pin()?.adapter_sha == request.adapter_sha,
+                "adapter changed"
+            );
+            Session::start(&a.program, &a.args)?
+        } else {
+            start(install, pin)?
+        };
         session.send(&offer, deadline)?;
         let accepted = session.receive(deadline, || Ok(()))?;
         let challenge = accepted["challenge"]
@@ -270,7 +370,7 @@ pub fn execute(
         ensure!(
             crate::valid_id(challenge)
                 && accepted
-                    == json!({"schema":"chat.accept/1","offer_sha":sha,"challenge":challenge}),
+                    == json!({"schema":format!("{protocol}.accept/1"),"offer_sha":sha,"challenge":challenge}),
             "adapter refused offer"
         );
         Ok((session, challenge.into()))
@@ -278,9 +378,9 @@ pub fn execute(
     // Discovery can block on a remote command. Permit cancellation and
     // policy changes while the assignment is still Issued, before sending
     // any workload input. The held operation lock excludes recovery.
-    let acceptance = store.wait_for_service(|_| prepare())?;
+    let (acceptance, after_offer) = store.wait_for_service(|_| prepare())?;
     if !store.load(&r.run)?.verify()?.running() {
-        return Ok(None);
+        return Ok(Dispatch::Cancelled);
     }
     let Ok((mut session, challenge)) = acceptance else {
         return fail(Failure::Unavailable);
@@ -289,7 +389,7 @@ pub fn execute(
     let h = &store.history;
     let ctx = json!({"phase":"activate","offer_sha":sha,"challenge":challenge,"operation":op,"assignment":assignment,"parameters_sha":parameters});
     let execute = governance::decide(&tx, h, h.actor(), "execute", &scope.target, ctx.clone())?;
-    let call = governance::decide(&tx, h, h.actor(), "inference", &pin.destination, ctx)?;
+    let call = governance::decide(&tx, h, h.actor(), request.action, request.destination, ctx)?;
     let (Ok(execute), Ok(call)) = (execute.require(), call.require()) else {
         drop(tx);
         return fail(Failure::Revoked);
@@ -313,26 +413,34 @@ pub fn execute(
         AND o.actor=? AND o.run=? AND o.state='running' AND o.request_sha=? AND x.state='running'
         AND a.state='running' AND e.id=? AND e.state='active')",
         params![assignment,op,h.actor(),r.run,scope.request_sha,scope.target])?==1,"stale assignment");
-    ensure!(tx.execute("UPDATE inference_calls SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
+    if r.definition.pins.tool.is_some() {
+        ensure!(tx.execute("UPDATE agent_calls SET offer_sha=? WHERE operation=? AND parameters_sha=? AND offer_sha IS NULL
+            AND (tool_allocation='reserved' OR tool_allocation IS NULL)",params![sha,op,parameters])?==1,"unbound call");
+    }
+    if !tool {
+        ensure!(tx.execute("UPDATE inference_calls SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
         WHERE operation=? AND allocation='reserved' AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
-        params![sha,parameters,expires,g.max_tokens,op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
-    store.history.commit(tx, "inference.activate")?;
+        params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
+    }
+    store
+        .history
+        .commit(tx, &format!("{}.activate", request.action))?;
     // No other writer can intervene between these checks and confirmation.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let valid = Duration::from_secs(expires.try_into()?)
         .saturating_sub(now)
-        .min(Duration::from_millis(pin.timeout_ms.into()));
+        .min(Duration::from_millis(request.timeout_ms.into()));
     if now.as_secs() < scope.issued as u64 || valid.as_millis() == 0 || !active(&store.db, op)? {
         return fail(Failure::Deadline);
     }
     let deadline = Instant::now() + valid;
-    let confirmation = json!({"schema":"chat.activate/1","revision":2,"offer_sha":sha,
+    let confirmation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
         "challenge":challenge,"valid_ms":valid.as_millis(),
-        "execution":execute.digest,"authority":call.digest,"expires":expires,"body":body});
+        "execution":execute.digest,"authority":call.digest,"expires":expires,"body":request.body});
     if session.send(&confirmation, deadline).is_err() {
         return fail(Failure::Unconfirmed);
     }
-    let response = store.wait_for_service(move |db| {
+    let (response, after_result) = store.wait_for_service(move |db| {
         let response = session.receive(deadline, || {
             ensure!(active(db, op)?, "stop requested");
             let now = governance::now()?;
@@ -345,15 +453,16 @@ pub fn execute(
     if !active(&store.db, op)? {
         // A concurrent cancellation commits its own event with the receipt.
         if !store.load(&r.run)?.verify()?.running() {
-            return Ok(None);
+            return Ok(Dispatch::Cancelled);
         }
         return fail(Failure::Revoked);
     }
     match response {
-        Ok(value) => match result(r, op, &sha, &parameters, value) {
-            Ok(event) => Ok(Some(event)),
-            Err(_) => fail(Failure::InvalidReply),
-        },
+        Ok(value) => Ok(Dispatch::Reply {
+            sha,
+            value,
+            reacquire_us: [after_offer, after_result],
+        }),
         Err(err) if err.is::<supervision::Deadline>() => fail(Failure::Deadline),
         Err(_) => fail(Failure::Unconfirmed),
     }
@@ -373,7 +482,7 @@ fn status(install: &Installation, pin: &Inference, op: &str, sha: &str) -> Resul
 // or activation. An intact staged result takes precedence over the transport.
 pub fn recover(store: &mut Store, r: &mut Record, install: &Installation) -> Result<()> {
     let _guard = supervisor_lock(store)?;
-    if store.staged_result(r)?.is_some() {
+    if r.definition.pins.tool.is_some() || store.staged_result(r)?.is_some() {
         return store.recover(r);
     }
     let Some(Event::Start { operation: op, .. }) = r.log.last() else {

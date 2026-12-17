@@ -114,6 +114,12 @@ pub fn apply(
                     params![e.as_str(), pin.destination, pin.requests],
                 )?;
             }
+            if let Some(pin) = &d.pins.tool {
+                tx.execute(
+                    "INSERT INTO tool_budgets VALUES(?,?,?)",
+                    params![e.as_str(), pin.destination, pin.calls],
+                )?;
+            }
             for (c, n) in d.coordinates() {
                 let row: PlannedRunId = fresh();
                 tx.execute(

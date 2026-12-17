@@ -70,7 +70,7 @@ on the output kind. Reject with `{"kind":"rejected"}` when unable to comply.
 | Role | Permitted input | Permitted response and failure |
 | --- | --- | --- |
 | validator | Visible plan | `valid` only after method validation. Rejection blocks admission. |
-| executor | Visible plan | `submission` with ordered items and events for offline work. The [chat path](inference.md) requires a `generate` request instead. The executor has no assessment authority. |
+| executor | Visible plan or [continuation](agents.md) | Offline `submission`, single chat `generate`, or agent `generate`, `tool` and final `submission`. The executor has no assessment authority. |
 | assessor | Target with plan, submission, seal and protected input | `assessment` with the exact target seal and ordered findings. Failure leaves the handoff intact. |
 | checker | Pair of target and assessment. The target key is null unless explicitly granted in the profile. | `checked` with a Boolean. False records a dispute. Missing verification remains unverified. |
 | reader | States and verdicts only | `view` with a JSON projection. A failed reader leaves the authoritative record unchanged. |
@@ -119,6 +119,8 @@ should test against the [offline reader](../tools/audit_method.py).
   Supply two to eight distinct hidden tests per task in the
   [answer file](../examples/tables/key.json). The assessor records every
   draft's trial digests and requires exact agreement on every case for a pass.
+* [`repair.1`](agents.md) requests schema inspection, interprets model actions,
+  tests queries and submits the last tested query. It judges development rows.
 * [`chat.1`](inference.md) prepares one bounded message from the task input.
   The adapter supplies the text and usage evidence. The assessor compares
   trimmed text with the protected string. Audit the retained response offline

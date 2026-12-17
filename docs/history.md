@@ -20,10 +20,23 @@ A missing input stays missing.
 | milestone-9 | Schema 9 adds local governance, role and policy checks and protected access decisions. The history entry can reference only the last actor check. |
 | milestone-9.1 | Schema 901 adds event storage, ordered access checks and authenticated publication recovery. |
 | vertical-test-1 | Schema 902 adds governed one-request inference. Unresolved allocations also hold the installation slot. |
+| vertical-test-1.1 | Schema 903 separates inference effect, slot release and accounting evidence. |
+
+## Vertical Test 2
+
+This build writes schema 904 and reads 9, 901, 902 and 903. Prefer a fresh
+installation. Verify and back up the original installation and checkpoints
+using the matching controller. Finish busy work first. Preserve the original
+programs, profiles, adapter scripts and journals. Run `integrity --upgrade`
+on the original paths, then `integrity` and check prior records and obligations.
+The migration creates empty agent and tool ledgers and allows one outstanding
+service operation alongside the method operation. It applies earlier migrations
+as needed. Existing grants, plans and charges retain their meanings. An upgrade
+does not transfer a plan to a new controller or change the pinned adapter.
 
 ## Vertical Test 1.1
 
-This build reads schemas 9, 901 and 902. It writes schema 903. Keep the
+The Vertical Test 1.1 build reads schemas 9, 901 and 902. It writes schema 903. Keep the
 original installation, checkpoint directory, binding, journal and binaries.
 Verify the original store with its matching controller and take a verified
 backup. Finish any busy operation with the original controller before

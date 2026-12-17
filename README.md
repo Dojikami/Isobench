@@ -5,10 +5,12 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**Vertical Test 1.1 adds [late inference reconciliation](docs/inference.md#reconcile-a-terminal-run).** A registered
-experiment can use a trusted chat adapter for one text request per workload.
-The controller budgets requests and records reported tokens. It tracks
-execution, the installation's inference slot and accounting independently.
+**Vertical Test 2 adds [governed agent execution](docs/agents.md).** A registered
+workload can alternate model and tool calls under one represented agent.
+Each call has its own authority, budget reservation and receipt. The
+[SQL repair example](methods/repair/src/lib.rs) tests a candidate, uses
+feedback and submits the last tested query for assessment. The existing
+[single-request workflow](docs/inference.md) remains available.
 
 Inspect a running experiment through a confirmed SQLite snapshot. Use `show RUN` to see
 the workload, evaluation and method evidence together. See the
@@ -22,7 +24,7 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For an existing 0.9 or Vertical Test 1 installation, read the [upgrade procedure](docs/history.md#vertical-test-11).
+For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#vertical-test-2).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 
@@ -39,12 +41,13 @@ Keep earlier evidence and its original interpretation using the
 
 Use a recent stable Rust toolchain with Cargo and rustup. The controller is
 native. Build the example modules separately for the import-free WebAssembly
-target. The chat adapter, independent audits and integration tests use Python 3.10+.
+target. The adapters, independent audits and integration tests use Python.
+Use Python 3.11+ for the SQLite worker and agent tests.
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --release --locked -p isobench
-cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table -p method-chat
+cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table -p method-chat -p method-repair
 ```
 
 ## Choose a workflow

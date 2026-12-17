@@ -165,12 +165,16 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
             params![op, r.run],
         )?;
         if role == Role::Executor
+            && r.definition.pins.tool.is_none()
             && let Some(pin) = &r.definition.pins.inference
         {
             crate::inference::reserve(tx, w.experiment.as_str(), op, pin)?;
         }
     } else {
         let (status, reason) = match event {
+            Event::Failure {
+                reason: Failure::BudgetExhausted,
+            } => ("failed", "budget_exhausted"),
             Event::Failure {
                 reason: Failure::Deadline,
             } => ("timed_out", "deadline"),
@@ -190,7 +194,12 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
             _ => ("completed", "reply_recorded"),
         };
         let live = role == Role::Executor && r.definition.pins.inference.is_some();
-        let resolved = !live || crate::inference::settle(tx, op, event, reason)?;
+        let resolved = if live && r.definition.pins.tool.is_some() {
+            crate::inference::agent::close_pending(tx, op, event, reason)?;
+            true
+        } else {
+            !live || crate::inference::settle(tx, op, event, reason)?
+        };
         let (operation, reconciliation, assignment) = if resolved {
             (status, "resolved", "closed")
         } else {
@@ -382,7 +391,8 @@ pub fn permit_next(store: &Store, e: &ExperimentId) -> Result<()> {
         if phase=="pending" {
             crate::inference::precheck(store,e.as_str())?;
         } else if phase=="running" && store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE experiment=? AND allocation='reserved')",
+            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE experiment=?1 AND allocation='reserved'
+              UNION ALL SELECT 1 FROM tool_budgets WHERE experiment=?1)",
             [e.as_str()], |r|r.get::<_,bool>(0))? {
             drop(crate::inference::supervisor_lock(store)?);
         }

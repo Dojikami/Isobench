@@ -81,6 +81,7 @@ pub enum Independence {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
+    BudgetExhausted,
     Cancelled,
     Revoked,
     Unconfirmed,
@@ -282,6 +283,7 @@ impl Record {
         let mut expected = self.definition.pins.clone();
         if install.pins.inference.is_none() {
             expected.inference = None;
+            expected.tool = None;
         }
         ensure!(install.pins == expected, "different method revision");
         let op = self

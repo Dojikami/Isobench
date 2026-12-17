@@ -1,10 +1,11 @@
 # Governed text generation
 
-Vertical Test 1.1 supports a single bounded chat request for a single text
+An inference-only binding supports a single bounded chat request for a single text
 artifact in each registered workload execution. The existing experiment
 owns the run, activity, task, assignment, operation and evaluation. No agent
 or general scheduling service is required. The controller remains Rust.
 The [example adapter](../adapters/chat.py) uses the Python standard library.
+See [agent execution](agents.md) for a binding with both inference and a tool.
 
 ## Configure the path
 

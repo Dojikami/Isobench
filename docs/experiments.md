@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 903. The example uses a POSIX shell. On Windows
+private directory for schema 904. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -101,7 +101,8 @@ Run these commands only when they match the intended decision.
 Use `--work-funding` and `--evaluation-funding` at start to select separate
 reference labels. Defaults are `local-work` and `local-evaluation`.
 They identify intended funding only. The separate [inference budget](inference.md)
-reserves requests per experiment. Provider billing remains outside the
+reserves requests per experiment. The [agent path](agents.md) also reserves
+tool invocations against a separate count. Provider billing remains outside the
 controller. See [local governance](governance.md)
 for actor and role permissions.
 

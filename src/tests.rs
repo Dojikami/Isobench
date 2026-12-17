@@ -9,6 +9,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     let method = String::from("synthetic.1");
     let pins = Pins {
         inference: None,
+        tool: None,
         contract: "method/1".into(),
         mechanism: installation::Mechanism::RestrictedWasm,
         method: method.clone(),

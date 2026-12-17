@@ -84,6 +84,16 @@ pub fn issue(
 
 impl Store {
     pub fn exchange(&self, req: &Request, module_sha: &str) -> Result<Exchange> {
+        self.bound_exchange(req, module_sha, &wire::digest(req)?)
+    }
+    // A continuation retains the initial executor operation. Its new message
+    // is independently bound to this dispatch and never replaces the start.
+    pub fn bound_exchange(
+        &self,
+        req: &Request,
+        module_sha: &str,
+        initial: &str,
+    ) -> Result<Exchange> {
         let b = &req.binding;
         let target = self.run_scope(&b.run)?;
         let h = &self.history;
@@ -103,7 +113,7 @@ impl Store {
             AND a.state='issued' AND a.supervisor='local-restricted' AND a.ownership=1
             AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)
             AND d.permitted AND d.actor=? AND d.action=? AND d.target=?",
-            params![b.operation,b.run,wire::digest(req)?,h.actor(),h.actor(),d.action,target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            params![b.operation,b.run,initial,h.actor(),h.actor(),d.action,target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         ensure!(link.is_some() || target == b.run, "inactive_assignment");
         let (activity, assignment) = link.unzip();
         let at = now()?;
