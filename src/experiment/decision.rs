@@ -107,6 +107,12 @@ pub fn apply(
                 ],
             )?;
             let mut runs = vec![];
+            if let Some(pin) = &d.pins.inference {
+                tx.execute(
+                    "INSERT INTO inference_budgets VALUES(?,?,?)",
+                    params![e.as_str(), pin.destination, pin.requests],
+                )?;
+            }
             for (c, n) in d.coordinates() {
                 let row: PlannedRunId = fresh();
                 tx.execute(

@@ -256,6 +256,7 @@ fn accept(
         }
     };
     store.permit(action, scope)?;
+    let mut cancellation = None;
     let load = || Installation::load(profile.context("installation_required")?);
     let prepared = match &cmd.request {
         Action::Start { input, key, .. } => Some(planning::prepare_input(
@@ -274,7 +275,22 @@ fn accept(
         }
         Action::Cancel { experiment } => {
             decision::active(&store.db, experiment)?;
-            execution::reconcile(store, experiment)?;
+            if let Some(mut record) = execution::outstanding(store, experiment)? {
+                if record.definition.pins.inference.is_some()
+                    && record.verify()? == crate::record::Stage::Executing
+                    && store.staged_result(&record)?.is_none()
+                {
+                    let event = store.prepare_event(
+                        &mut record,
+                        crate::Event::Failure {
+                            reason: crate::Failure::Cancelled,
+                        },
+                    )?;
+                    cancellation = Some((record, event));
+                } else {
+                    store.recover(&mut record)?;
+                }
+            }
             None
         }
         _ => None,
@@ -285,6 +301,9 @@ fn accept(
         "concurrent_delivery"
     );
     crate::governance::authorize(&tx, &store.history, action, scope)?;
+    if let Some((record, event)) = cancellation {
+        Store::stage(&tx, &store.history, &record, event)?;
+    }
     let references = decision::apply(
         &tx,
         &cmd.request,
@@ -367,6 +386,12 @@ fn deliver(
         if let Err(err) = run() {
             if matches!(
                 err.to_string().as_str(),
+                "inference_budget_exhausted" | "inference_capacity_unavailable"
+            ) {
+                bail!("resume_accepted: {err}");
+            }
+            if matches!(
+                err.to_string().as_str(),
                 "grant_denied"
                     | "role_denied"
                     | "policy_denied"
@@ -404,6 +429,9 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
                 | "role_denied"
                 | "receipt_actor_mismatch"
                 | "live_revocation_unavailable"
+                | "inference_budget_exhausted"
+                | "inference_capacity_unavailable"
+                | "inference_in_progress"
         ) {
             &code
         } else {
@@ -438,6 +466,7 @@ mod tests {
         };
         let d = Definition {
             pins: Pins {
+                inference: None,
                 contract: "method/1".into(),
                 mechanism: crate::installation::Mechanism::RestrictedWasm,
                 method: plan.method.clone(),
@@ -614,7 +643,7 @@ mod tests {
         let during = query::inspect(&later, &e, false).unwrap();
         assert_eq!(during["runs"][0]["state"], "running");
         assert_eq!(during["unresolved_operations"].as_array().unwrap().len(), 1);
-        execution::reconcile(&mut writer, &e).unwrap();
+        execution::reconcile(&mut writer, &e, None).unwrap();
         assert_eq!(query::inspect(&later, &e, false).unwrap(), during);
         let after = Store::open(tmp.path(), false).unwrap();
         assert_eq!(
@@ -642,8 +671,8 @@ mod tests {
         let mut store = Store::open(temp.path(), true).unwrap();
         let before = query::inspect(&store, &e, false).unwrap();
         assert_eq!(before["unresolved_operations"][0]["id"], op);
-        execution::reconcile(&mut store, &e).unwrap();
-        execution::reconcile(&mut store, &e).unwrap();
+        execution::reconcile(&mut store, &e, None).unwrap();
+        execution::reconcile(&mut store, &e, None).unwrap();
         let after = query::inspect(&store, &e, false).unwrap();
         assert_eq!(store.load(&r.run).unwrap().verify().unwrap(), Stage::Failed);
         assert_eq!(after["operations"].as_array().unwrap().len(), 1);

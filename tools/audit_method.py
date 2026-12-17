@@ -7,7 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from audit_export import unique
+from audit_export import read, unique
 from program_audit import digest, encode, interpret, need, parse, same
 
 
@@ -108,7 +108,51 @@ def tables(config, inp, key):
     return events, "submission", encode(final).encode(), final is not None and matched, dict(trials=trials)
 
 
-def audit(folder, seal):
+def chat(record, work, sub, journal):
+    d = record["definition"]
+    pin, plan = d["pins"]["inference"], d["plan"]
+    task, = plan["tasks"]
+    item, = sub["items"]
+    artifact, = item["artifacts"]
+    event, = sub["events"]
+    obs = event["data"]
+    op = work["operation"]
+    need(re.fullmatch("[0-9a-f]{32}", op) and obs["operation"] == op)
+    need(obs["schema"] == "chat.observation/1" and obs["model"] == pin["model"])
+    limit = plan["config"]["limit"]
+    need(limit["unit"] == "tokens" and 0 < limit["value"] <= pin["max_tokens"])
+    body = ordered(dict(model=pin["model"], messages=[dict(role="user", content=task["input"])],
+                        temperature=0, stream=False, max_tokens=limit["value"]))
+    need(digest(body) == obs["parameters_sha"] and obs["finish"] in ("stop", "length"))
+    need(type(obs["completion_tokens"]) is int and 0 <= obs["completion_tokens"] <= limit["value"])
+    need(type(obs["prompt_tokens"]) is int and obs["prompt_tokens"] >= 0)
+    data = bytes(artifact["bytes"])
+    text = data.decode("utf-8")
+    need(hashlib.sha256(data).hexdigest() == obs["text_sha"])
+    name, = task["outputs"]
+    need(not task["needs"])
+    expected = dict(items=[dict(task=task["id"], state="produced", inputs=[],
+                                artifacts=[dict(name=name, bytes=list(data))])],
+                    events=[dict(seq=1, task=task["id"], data=obs)])
+    if journal is not None:
+        root = journal / op
+        need(not root.is_symlink())
+        offer = read(root / "assign", obs["offer_sha"])
+        need(offer["operation"] == op and offer["run"] == record["run"]
+             and offer["adapter_sha"] == pin["adapter_sha"] and offer["destination"] == pin["destination"]
+             and offer["parameters_sha"] == obs["parameters_sha"] and offer["model"] == pin["model"]
+             and offer["exchange"]["request_sha"] == work["request_sha"])
+        reply = read(root / "response", obs["response_sha"])
+        choice, = reply["choices"]
+        need(reply["id"] == obs["provider_id"] and reply["model"] == pin["model"])
+        need(choice["message"]["content"] == text and choice["finish_reason"] == obs["finish"])
+        for key in ("prompt_tokens", "completion_tokens"):
+            same(reply["usage"][key], obs[key], "usage mismatch")
+    verdict = "inconclusive" if not isinstance(d["key"], str) else "pass" if text.strip() == d["key"] else "fail"
+    return expected, [dict(task=task["id"], verdict=verdict, detail=dict(bytes=len(data)))]
+
+
+def audit(folder, seal, journal=None):
     file = folder / "record.json"
     need(not folder.is_symlink() and not file.is_symlink() and file.is_file())
     with file.open("rb") as f:
@@ -130,6 +174,23 @@ def audit(folder, seal):
     a = assessed["assessment"]
     for start, body in [(work, p), (judge, t), (check, [t, a])]:
         need(request_hash(r, start, body) == start["request_sha"], "request mismatch")
+    if p["method"] == "chat.1":
+        expected, findings = chat(r, work, sub, journal)
+        scope = "sealed_answer_and_assessment" if journal is None else "journal_response_and_assessment"
+    else:
+        need(journal is None, "unexpected journal")
+        expected, findings = replay_tasks(p, d)
+        scope = "execution_and_assessment"
+    same(sub, expected, "execution mismatch")
+    same(a, dict(target=target, findings=findings), "evaluation mismatch")
+    need(checked == {"event": "checked", "agrees": True, "independence": "not_established"})
+    need(checked["agrees"] is True and d["pins"]["contract"] == "method/1")
+    return dict(method=p["method"], tasks=len(findings), events=len(expected["events"]), semantic_recheck="agreed",
+                verification="independent_reference_replay", record_sha=seal,
+                scope=scope, auditor="python-reference/1")
+
+
+def replay_tasks(p, d):
     replay = {"classification.1": labels, "table.1": tables}[p["method"]]
     expected = dict(items=[], events=[])
     findings = []
@@ -143,18 +204,13 @@ def audit(folder, seal):
         expected["items"].append(dict(task=label, state="produced", inputs=[],
                                       artifacts=[dict(name=name, bytes=list(output))]))
         findings.append(dict(task=label, verdict="pass" if passed else "fail", detail=detail))
-    same(sub, expected, "execution mismatch")
-    same(a, dict(target=target, findings=findings), "evaluation mismatch")
-    need(checked == {"event": "checked", "agrees": True, "independence": "not_established"})
-    need(checked["agrees"] is True and d["pins"]["contract"] == "method/1")
-    return dict(method=p["method"], tasks=len(findings), events=len(expected["events"]), semantic_recheck="agreed",
-                verification="independent_reference_replay", record_sha=seal,
-                scope="execution_and_assessment", auditor="python-reference/1")
+    return expected, findings
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--expect", required=True)
+    parser.add_argument("--journal", type=Path, help="Private chat adapter journal root")
     args = parser.parse_args()
-    print(json.dumps(audit(args.directory, args.expect)))
+    print(json.dumps(audit(args.directory, args.expect, args.journal)))

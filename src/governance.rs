@@ -7,7 +7,7 @@ use crate::{
     storage::{Store, id},
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use assignment::issue;
+pub use assignment::{index, issue};
 pub use management::Cli;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ pub fn bootstrap(db: &Connection, principal: &str) -> Result<()> {
     Ok(())
 }
 
-fn now() -> Result<i64> {
+pub fn now() -> Result<i64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()

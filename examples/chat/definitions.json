@@ -1,0 +1,99 @@
+[
+  {
+    "schema": "definition/1",
+    "id": "chat@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "method",
+      "operation": {
+        "name": "chat.1",
+        "contract": "method/1",
+        "input": "workload/2"
+      },
+      "fields": {
+        "limit": {
+          "type": "integer",
+          "unit": "tokens",
+          "default": {
+            "value": 64,
+            "unit": "tokens"
+          }
+        }
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "gateway@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "engine",
+      "operations": [
+        {
+          "name": "generate",
+          "contract": "inference/1",
+          "input": "chat/1"
+        }
+      ],
+      "settings": {
+        "destination": "local-chat",
+        "model": "example-model"
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "text@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "workload",
+      "method": "chat@1",
+      "objective": "Check a single generated text artifact",
+      "tasks": [
+        {
+          "id": "echo",
+          "needs": [],
+          "input": "Reply with only the word BLUE.",
+          "outputs": [
+            "reply"
+          ]
+        }
+      ],
+      "metrics": {
+        "correct": "exact-match/1"
+      },
+      "criteria": {
+        "answer": "trimmed"
+      },
+      "preservation": "sealed",
+      "collection": {
+        "events": true
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "single@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "profile",
+      "method": "chat@1",
+      "settings": {},
+      "components": [
+        "gateway@1"
+      ]
+    }
+  }
+]

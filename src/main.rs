@@ -3,6 +3,7 @@ mod evidence;
 mod experiment;
 mod governance;
 mod identity;
+mod inference;
 mod installation;
 mod integrity;
 mod planning;
@@ -79,7 +80,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9 installation in place.
+        /// Explicitly upgrade a verified schema 9 or 901 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -219,6 +220,17 @@ fn drive(
         )?;
         let exchange = db.exchange(&req, &installation.pins.roles[&role])?;
         let event = match installation.invoke_bound(&req, &exchange) {
+            Ok(Output::Generate(g)) if installation.pins.inference.is_some() => {
+                let Some(event) =
+                    inference::execute(db, installation, &r, &operation, &exchange, g)?
+                else {
+                    return experiment::query::summary(db, &r.run);
+                };
+                event
+            }
+            Ok(Output::Submission(_)) if installation.pins.inference.is_some() => Event::Failure {
+                reason: Failure::InvalidReply,
+            },
             Ok(output) => finish(&r, &operation, output).unwrap_or(Event::Failure {
                 reason: Failure::InvalidReply,
             }),
@@ -404,6 +416,10 @@ fn run(cli: Cli) -> Result<Value> {
             );
             drop(existing);
             let definition = prepared.definition;
+            ensure!(
+                definition.pins.inference.is_none(),
+                "use experiment start for inference"
+            );
             let fingerprint = digest(&definition)?;
             let mut db = Store::for_write(home, actor.is_none())?.acting(actor)?;
             if let Some(v) = replay(&db)? {

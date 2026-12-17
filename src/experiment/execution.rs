@@ -164,6 +164,11 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
             "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
             params![op, r.run],
         )?;
+        if role == Role::Executor
+            && let Some(pin) = &r.definition.pins.inference
+        {
+            crate::inference::reserve(tx, w.experiment.as_str(), op, pin)?;
+        }
     } else {
         let (status, reason) = match event {
             Event::Failure {
@@ -172,13 +177,33 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
             Event::Failure {
                 reason: Failure::Interrupted,
             } => ("failed", "interrupted"),
+            Event::Failure {
+                reason: Failure::Cancelled,
+            } => ("cancelled", "owner_cancelled"),
+            Event::Failure {
+                reason: Failure::Revoked,
+            } => ("failed", "authority_lost"),
+            Event::Failure {
+                reason: Failure::Unconfirmed,
+            } => ("failed", "unconfirmed"),
             Event::Failure { .. } => ("failed", "role_failed"),
             _ => ("completed", "reply_recorded"),
         };
-        // The import-free guest has no service effects or external funds.
-        // Interrupted computation remains failed and is never redispatched.
-        ensure!(tx.execute("UPDATE operations SET state=?, reconciliation='resolved' WHERE id=? AND state='running'",params![status,op])?==1,"operation_closed");
-        tx.execute("UPDATE assignments SET state='closed',revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![reason,op])?;
+        let live = role == Role::Executor && r.definition.pins.inference.is_some();
+        let resolved = !live || crate::inference::settle(tx, op, event, reason)?;
+        let (operation, reconciliation, assignment) = if resolved {
+            (status, "resolved", "closed")
+        } else {
+            ("unconfirmed", "unresolved", "closing")
+        };
+        ensure!(
+            tx.execute(
+                "UPDATE operations SET state=?, reconciliation=? WHERE id=? AND state='running'",
+                params![operation, reconciliation, op]
+            )? == 1,
+            "operation_closed"
+        );
+        tx.execute("UPDATE assignments SET state=?,revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![assignment,reason,op])?;
         if role == Role::Executor {
             ensure!(
                 tx.execute(
@@ -242,8 +267,15 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
                 advance(tx, a, status, Some(reason), None)?;
                 if role == Role::Executor {
                     tx.execute(
-                        "UPDATE planned_tasks SET disposition='unknown' WHERE run=?",
-                        [&r.run],
+                        "UPDATE planned_tasks SET disposition=? WHERE run=?",
+                        params![
+                            if status == "cancelled" {
+                                "cancelled"
+                            } else {
+                                "unknown"
+                            },
+                            r.run
+                        ],
                     )?;
                 } else {
                     tx.execute(
@@ -279,13 +311,9 @@ pub fn validate(store: &Store, e: &ExperimentId, install: &Installation) -> Resu
     }
     install.preflight()
 }
-pub fn reconcile(store: &mut Store, e: &ExperimentId) -> Result<()> {
+pub fn outstanding(store: &Store, e: &ExperimentId) -> Result<Option<Record>> {
     let busy:Option<String>=store.db.query_row("SELECT r.id FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=? AND r.busy=1",[e.as_str()],|r|r.get(0)).optional()?;
-    if let Some(run) = busy {
-        let mut r = store.load(&run)?;
-        store.recover(&mut r)?;
-    }
-    Ok(())
+    busy.map(|id| store.load(&id)).transpose()
 }
 
 fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
@@ -345,11 +373,19 @@ fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
 pub fn permit_next(store: &Store, e: &ExperimentId) -> Result<()> {
     if let Some((run, _, _, _)) = next_run(store, e)? {
         let work = work(&store.db, &run)?.context("unknown_run")?;
-        let action = match state(&store.db, &work.work)?.as_str() {
+        let phase = state(&store.db, &work.work)?;
+        let action = match phase.as_str() {
             "pending" | "running" | "finalizing" => "execute",
             _ => "evaluate",
         };
         store.permit(action, e.as_str())?;
+        if phase=="pending" {
+            crate::inference::precheck(store,e.as_str())?;
+        } else if phase=="running" && store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE experiment=? AND allocation='reserved')",
+            [e.as_str()], |r|r.get::<_,bool>(0))? {
+            drop(crate::inference::supervisor_lock(store)?);
+        }
     }
     Ok(())
 }
@@ -360,6 +396,7 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<b
     let w = work(&store.db, &run)?.context("unknown_run")?;
     if state(&store.db, &w.work)? == "pending" {
         store.permit("execute", e.as_str())?;
+        crate::inference::precheck(store, e.as_str())?;
     }
     if !store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)",
@@ -415,6 +452,20 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<b
     }
     Ok(true)
 }
+pub fn reconcile(
+    store: &mut Store,
+    e: &ExperimentId,
+    install: Option<&Installation>,
+) -> Result<()> {
+    if let Some(mut r) = outstanding(store, e)? {
+        if r.verify()? == Stage::Executing && r.definition.pins.inference.is_some() {
+            crate::inference::recover(store, &mut r, install.context("installation required")?)?;
+        } else {
+            store.recover(&mut r)?;
+        }
+    }
+    Ok(())
+}
 pub fn drive(
     store: &mut Store,
     e: &ExperimentId,
@@ -422,9 +473,15 @@ pub fn drive(
     steps: u16,
 ) -> Result<()> {
     validate(store, e, install)?;
-    reconcile(store, e)?;
+    reconcile(store, e, Some(install))?;
     for _ in 0..steps {
-        if !step(store, e, install)? {
+        if !step(store, e, install)?
+            || store.db.query_row(
+                "SELECT state='cancelled' FROM experiments WHERE id=?",
+                [e.as_str()],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
             break;
         }
     }

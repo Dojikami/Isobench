@@ -95,7 +95,26 @@ impl Resolution {
             profile.method
         );
         desc.supports(operation)?;
-        if let Some(component) = profile.components.first() {
+        if let Some(pin) = &desc.inference {
+            ensure!(profile.components.len() == 1, "one bound engine required");
+            let Body::Engine {
+                operations,
+                settings,
+            } = catalog::body(graph, &profile.components[0])?
+            else {
+                bail!("expected engine");
+            };
+            ensure!(
+                operations.len() == 1
+                    && operations[0].name == "generate"
+                    && serde_json::to_value(settings)?
+                        == json!({"destination":pin.destination,"model":pin.model})
+                    && w.tasks.len() == 1
+                    && w.tasks[0].outputs.len() == 1,
+                "incompatible inference configuration"
+            );
+            desc.supports(&operations[0])?;
+        } else if let Some(component) = profile.components.first() {
             match catalog::body(graph, component)? {
                 Body::Model { .. } => bail!("missing model provision for {component}"),
                 Body::Engine { operations, .. } | Body::Tool { operations, .. } => {
@@ -123,6 +142,19 @@ impl Resolution {
         for row in &mut rows {
             row.configuration = digest(&(&context, &row.settings))?;
             if row.excluded.is_empty() {
+                if let Some(pin) = &desc.inference {
+                    let limit = row
+                        .settings
+                        .get("limit")
+                        .context("missing generation limit")?;
+                    ensure!(
+                        limit["unit"] == "tokens"
+                            && limit["value"]
+                                .as_u64()
+                                .is_some_and(|n| (1..=u64::from(pin.max_tokens)).contains(&n)),
+                        "generation limit exceeds binding"
+                    );
+                }
                 for needed in [&w.requires, requires, &profile.requires] {
                     desc.require(needed, &row.configuration, &self.reviews)?;
                 }
@@ -251,6 +283,10 @@ pub fn prepare_input(
     let pins = install.pins.clone();
     let desc = Description::for_installation(&pins, &controller)?;
     if input["schema"] == "workload/2" {
+        ensure!(
+            pins.inference.is_none(),
+            "inference requires a registered engine"
+        );
         ensure!(
             select.is_none_or(|s| s == (None, None)),
             "direct workload has no matrix"

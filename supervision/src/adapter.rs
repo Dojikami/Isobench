@@ -1,0 +1,110 @@
+//! A pinned trusted command on private pipes. No guest-supplied arguments.
+//! The supervisor bounds both directions, including blocked writes and
+//! connections that never close. Killing a client says nothing about a server.
+use crate::Deadline;
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
+use wire::MESSAGE;
+
+pub struct Session {
+    child: Child,
+    input: Option<ChildStdin>,
+    replies: Receiver<Vec<u8>>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Session {
+    pub fn start(program: &Path, args: &[String]) -> Result<Self> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        for name in ["SystemRoot", "ProgramData", "USERPROFILE", "PATH"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = command.spawn()?;
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().context("missing adapter pipe")?;
+        let (send, replies) = mpsc::sync_channel(2);
+        thread::spawn(move || {
+            let mut src = BufReader::new(stdout);
+            for _ in 0..2 {
+                let mut data = vec![];
+                if src
+                    .by_ref()
+                    .take(MESSAGE as u64 + 1)
+                    .read_until(b'\n', &mut data)
+                    .is_err()
+                    || data.len() > MESSAGE
+                    || data.pop() != Some(b'\n')
+                    || send.send(data).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            replies,
+        })
+    }
+
+    pub fn send(&mut self, message: &Value, deadline: Instant) -> Result<()> {
+        let mut bytes = serde_json::to_vec(message)?;
+        ensure!(bytes.len() < MESSAGE, "adapter frame too large");
+        bytes.push(b'\n');
+        let mut input = self.input.take().context("missing adapter input")?;
+        let (sent, done) = mpsc::channel();
+        thread::spawn(move || {
+            if input.write_all(&bytes).is_ok() && input.flush().is_ok() {
+                let _ = sent.send(input);
+            }
+        });
+        self.input = Some(
+            done.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("adapter write failed")?,
+        );
+        Ok(())
+    }
+
+    pub fn receive(
+        &self,
+        deadline: Instant,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        loop {
+            check()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), Deadline);
+            match self
+                .replies
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok(bytes) => return Ok(wire::decode(&bytes)?),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(e) => return Err(e).context("adapter disconnected"),
+            }
+        }
+    }
+}

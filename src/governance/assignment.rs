@@ -11,7 +11,7 @@ fn action(role: Role) -> Result<&'static str> {
         _ => bail!("invalid assignment role"),
     }
 }
-fn index(db: &Connection, h: &History, assignment: &str, d: &Decision) -> Result<()> {
+pub fn index(db: &Connection, h: &History, assignment: &str, d: &Decision) -> Result<()> {
     db.execute(
         "INSERT INTO assignment_authority VALUES(?,?,?,?,?,?,?,?)",
         params![
@@ -66,6 +66,18 @@ pub fn issue(
     .require()?;
     if let Some((_, _, assignment)) = linked {
         index(db, h, &assignment, &d)?;
+        let destination: Option<String> = db
+            .query_row(
+                "SELECT destination FROM inference_calls WHERE operation=?",
+                [operation],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(destination) = destination {
+            let call = decide(db,h,h.actor(),"inference",&destination,
+                json!({"phase":"reserve","run":run,"operation":operation,"assignment":assignment,"request_sha":request}))?.require()?;
+            index(db, h, &assignment, &call)?;
+        }
     }
     Ok(())
 }
@@ -127,11 +139,11 @@ impl Store {
     }
 }
 
-// M8 serializes commands. A process exit can still leave an issued operation.
-// Re-evaluate every open assignment, retaining the original and alternate paths.
+// A live call yields the writer while awaiting its reply. Revocation can
+// interrupt the transport but cannot prove that the service has stopped.
 pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
     let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
-        WHERE a.state='issued' AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)")?;
+        WHERE a.state IN ('issued','active') AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)")?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -152,8 +164,11 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
             json!({"assignment":id,"revision":h.next_revision(),"phase":"reassessment"}),
         )?;
         index(db, h, id, &d)?;
+        if d.denied.is_some() {
+            db.execute("UPDATE assignments SET state='closing',reason='authority_lost',revision=revision+1 WHERE id=? AND state='active'", [id])?;
+        }
     }
-    Ok(rows.len())
+    Ok(rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len())
 }
 
 pub fn affected(
@@ -168,7 +183,7 @@ pub fn affected(
     );
     let mut stmt=db.prepare(
         "SELECT d.assignment,d.decision,d.revision,d.actor,d.action,d.target,d.permitted,a.state,o.id,o.reconciliation,
-         (SELECT permitted FROM assignment_authority WHERE assignment=a.id ORDER BY revision DESC LIMIT 1)
+         (SELECT permitted FROM assignment_authority WHERE assignment=a.id AND action=d.action ORDER BY revision DESC LIMIT 1)
          FROM assignment_authority d JOIN assignments a ON a.id=d.assignment JOIN operations o ON o.assignment=a.id
          WHERE EXISTS(SELECT 1 FROM assignment_grants g WHERE g.decision=d.decision AND g.grant_id=?1 AND (?2 IS NULL OR g.revision=?2))
          OR EXISTS(SELECT 1 FROM assignment_policies p WHERE p.decision=d.decision AND p.revision=?3) ORDER BY d.revision,a.rowid")?;

@@ -1,6 +1,6 @@
 # Local actors and authority
 
-Version 0.9.1 makes the private controller responsible for checking authority
+The private controller checks authority
 on each governed operation. Start with a **new private installation**. Keep
 the controller, profiles, inputs, checkpoint store and copy destinations
 under trusted operating system controls. Use an encrypted local volume for
@@ -86,7 +86,7 @@ grants to remove authority. Use a new identity for a different set of roles.
 | Researcher, Evaluator, Administrator | `catalog_read` | `*` |
 | Administrator | `account`, `integrity` | Experiment for accounting, `*` for integrity |
 | Local owner | `administer`, `backup` | `*` |
-| Researcher | `inference`, `tool` | Logical destination ID for a prospective call review only |
+| Researcher | `inference`, `tool` | Logical destination ID. Only [inference](inference.md) has a dispatch path. |
 
 Use `*` for all targets of an action. Run queries within an experiment
 inherit the experiment scope. Listing requires broad read access and checks
@@ -170,11 +170,12 @@ read audit depends on independently administered append-only storage.
 
 `governance affected --grant ID --revision N` and
 `governance affected --policy N` identify decisions, assignments and operations.
-The controller reassesses issued assignments on authority changes and retains
+The controller reassesses issued and active assignments on authority changes and retains
 earlier decisions. A surviving grant may support a fresh decision. A denied
 decision leaves any unconfirmed operation unresolved. `stop_verified` remains
-false. The writer serializes commands and cannot interrupt a running method
-to process another command.
+false for the provider. Authority loss can interrupt a live adapter wait.
+Wasm invocations still serialize commands. Policies requiring a guaranteed
+revocation delay continue to block execution.
 
 ## Review an inference or tool request
 

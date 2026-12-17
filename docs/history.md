@@ -1,6 +1,6 @@
 # Read historical records offline
 
-The ten previous release tags preserve their source, dependency locks, tests,
+The previous release tags preserve their source, dependency locks, tests,
 commands and method semantics. Keep each original manifest, external seal,
 deployment record, provenance and the matching trusted executable and dependencies
 in private storage. Keep the earlier decision even if a later method disagrees.
@@ -18,6 +18,22 @@ A missing input stays missing.
 | milestone-8 | Version 0.8.0 experiment lifecycle and command receipts under schema 8, with post-commit archives and checkpoints. |
 | milestone-8.1 | Version 0.8.1 uses schema 801, independent pre-commit intents and verified publication completion. |
 | milestone-9 | Schema 9 adds local governance, role and policy checks and protected access decisions. The history entry can reference only the last actor check. |
+| milestone-9.1 | Schema 901 adds event storage, ordered access checks and authenticated publication recovery. |
+
+## Vertical Test 1
+
+Prefer a fresh private home. This build reads schemas 9 and 901 and writes
+schema 902. Use the three steps below with the original matching binaries
+and a verified backup. The current `integrity --upgrade` goes directly to
+902 from either supported source. It refuses busy operations. Finish or
+cancel all old work with its original release first. A controller change
+still invalidates resume even if the store has been upgraded.
+
+The upgrade retains old row values and receipts. It replaces the assignment
+authority key so one revision can index execution and inference independently,
+adds service state guards and creates request budgets and a call ledger.
+It creates no service bindings or budgets for old experiments. Keep old
+installations and their evidence under their original readers.
 
 ## Moving from 0.9 to 0.9.1
 

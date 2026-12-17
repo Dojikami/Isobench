@@ -14,16 +14,20 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 901;
+const SCHEMA: i64 = 902;
 
-// The same additive migration runs on an empty installation and on a
-// verified v9 store. Keep existing table layouts and historical row hashes.
+// Preserve historical row contents and identities. Replace the v901
+// state guards and widen the assignment decision key in one transaction.
 fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("inference.sql"))?;
     for (table, check) in [
-        ("assignments", "NEW.state IN ('issued','closed')"),
+        (
+            "assignments",
+            "NEW.state IN ('issued','active','closing','closed')",
+        ),
         (
             "operations",
-            "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state IN ('completed','failed','timed_out') AND NEW.reconciliation='resolved')",
+            "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state='unconfirmed' AND NEW.reconciliation='unresolved') OR (NEW.state IN ('completed','failed','timed_out','cancelled') AND NEW.reconciliation='resolved')",
         ),
         (
             "planned_tasks",
@@ -44,7 +48,8 @@ fn migrate(db: &Connection) -> Result<()> {
         );
         for event in ["INSERT", "UPDATE"] {
             db.execute_batch(&format!(
-                "CREATE TRIGGER validate_{table}_{event} BEFORE {event} ON {table}
+                "DROP TRIGGER IF EXISTS validate_{table}_{event};
+                CREATE TRIGGER validate_{table}_{event} BEFORE {event} ON {table}
                 WHEN NOT ({check}) BEGIN SELECT RAISE(ABORT,'invalid {table} state'); END;"
             ))?;
         }
@@ -64,7 +69,14 @@ fn version(db: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?;
     ensure!(
-        matches!(v, 0 | 9 | SCHEMA) && (v == SCHEMA) == migrated,
+        matches!(v, 0 | 9 | 901 | SCHEMA)
+            && (v >= 901) == migrated
+            && (v == SCHEMA)
+                == db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inference_calls')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?,
         "incompatible controller schema"
     );
     Ok(v)
@@ -109,6 +121,37 @@ pub struct Store {
     _lock: File,
 }
 impl Store {
+    // No transaction or uncommitted decision crosses the service wait.
+    // Reopen under the session lock and authenticate the entire new prefix
+    // before allowing the caller to publish a result.
+    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&Connection) -> T) -> Result<T> {
+        let actor = self.history.actor().to_owned();
+        let head = self.history.status();
+        self._lock.unlock()?;
+        let result = wait(&self.db);
+        let start = std::time::Instant::now();
+        loop {
+            match Self::for_write(&self.root, false) {
+                Ok(fresh) => {
+                    let status = fresh.history.status();
+                    ensure!(
+                        head["installation"] == status["installation"]
+                            && head["generation"] == status["generation"],
+                        "installation changed"
+                    );
+                    *self = fresh.acting(Some(&actor))?;
+                    return Ok(result);
+                }
+                Err(error)
+                    if error.to_string().contains("another writer")
+                        && start.elapsed() < Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     // A reader pins one WAL snapshot while publication is stable. It
     // releases the gate before serving queries and never owns the writer.
     pub fn catalog(root: &Path) -> Result<Self> {
@@ -261,10 +304,15 @@ impl Store {
         db.busy_timeout(Duration::from_secs(3))?;
         let version = version(&db)?;
         ensure!(
-            (!exists && version == 0) || version == SCHEMA || (maintenance && version == 9),
-            "schema 9 requires integrity --upgrade before writes"
+            (!exists && version == 0)
+                || version == SCHEMA
+                || (maintenance && matches!(version, 9 | 901)),
+            "schema 9 or 901 requires integrity --upgrade before writes"
         );
-        ensure!(mode != Write::Upgrade || version == 9, "expected schema 9");
+        ensure!(
+            mode != Write::Upgrade || matches!(version, 9 | 901),
+            "expected schema 9 or 901"
+        );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -310,7 +358,7 @@ impl Store {
                 "reconcile with the pinned controller first"
             );
             migrate(&tx)?;
-            history.commit(tx, "schema.upgrade 9 901")?;
+            history.commit(tx, &format!("schema.upgrade {version} {SCHEMA}"))?;
         } else if let Write::Abandon(digest) = mode {
             history.abandon(db.transaction_with_behavior(Immediate)?, digest)?;
         }
@@ -444,7 +492,9 @@ impl Store {
                     "database mismatch"
                 );
             } else {
-                let path = self.event_path(run, idx, &pin);
+                let path = self
+                    .event_path(run, idx, &pin)
+                    .with_file_name(format!("{idx}-{pin}.json"));
                 let old = self.path(run, idx);
                 let bytes = evidence::bytes(if !path.try_exists()? { &old } else { &path })?;
                 if bytes.starts_with(br#"{"schema":"record/3","#) {
@@ -523,6 +573,12 @@ impl Store {
         Ok(())
     }
     pub fn advance(&mut self, record: &mut Record, event: Event) -> Result<()> {
+        let prepared = self.prepare_event(record, event)?;
+        let tx = self.db.transaction_with_behavior(Immediate)?;
+        Self::stage(&tx, &self.history, record, prepared)?;
+        self.history.commit(tx, "run.transition")
+    }
+    pub fn prepare_event(&self, record: &mut Record, event: Event) -> Result<PreparedEvent> {
         let prev = digest(record)?;
         record.verify()?;
         if matches!(event, Event::Start { .. }) {
@@ -535,27 +591,49 @@ impl Store {
                 "reconcile the outstanding operation first"
             );
         }
+        let cancel = matches!(
+            event,
+            Event::Failure {
+                reason: Failure::Cancelled
+            }
+        );
         record.log.push(event);
         let next = record.verify()?;
         let n = record.log.len();
         let sha = digest(record)?;
-        let path = self.event_path(&record.run, n, &sha);
-        let tx = self.db.transaction_with_behavior(Immediate)?;
-        crate::experiment::execution::transition(&tx, record, self.history.actor())?;
+        let mut path = self.event_path(&record.run, n, &sha);
+        // An uncommitted cancellation must not become a recoverable result.
+        if cancel {
+            path.set_file_name(format!("{n}-{sha}.json"));
+        }
+        Ok(PreparedEvent {
+            prev,
+            sha,
+            path,
+            next,
+        })
+    }
+    pub fn stage(
+        tx: &rusqlite::Transaction<'_>,
+        history: &History,
+        record: &Record,
+        prepared: PreparedEvent,
+    ) -> Result<()> {
+        let PreparedEvent {
+            prev,
+            sha,
+            path,
+            next,
+        } = prepared;
+        let n = record.log.len();
+        crate::experiment::execution::transition(tx, record, history.actor())?;
         if let Some(Event::Start {
             role,
             operation,
             request_sha,
         }) = record.log.last()
         {
-            crate::governance::issue(
-                &tx,
-                &self.history,
-                &record.run,
-                *role,
-                operation,
-                request_sha,
-            )?;
+            crate::governance::issue(tx, history, &record.run, *role, operation, request_sha)?;
         }
         let bytes = serde_json::to_vec(record.log.last().context("missing event")?)?;
         if path.try_exists()? {
@@ -581,21 +659,29 @@ impl Store {
             "INSERT INTO revisions VALUES(?,?,?)",
             params![record.run, n as i64, sha],
         )?;
-        self.history.commit(tx, "run.transition")?;
         Ok(())
+    }
+    pub fn staged_result(&self, record: &Record) -> Result<Option<Event>> {
+        let path = self.path(&record.run, record.log.len() + 1);
+        if path.try_exists()? {
+            Ok(Some(wire::decode(&evidence::bytes(&path)?)?))
+        } else {
+            Ok(None)
+        }
     }
     pub fn recover(&mut self, record: &mut Record) -> Result<()> {
         if !record.verify()?.running() {
             return Ok(());
         }
-        let path = self.path(&record.run, record.log.len() + 1);
-        let event = if path.try_exists()? {
-            serde_json::from_slice(&evidence::bytes(&path)?)?
-        } else {
-            Event::Failure {
-                reason: Failure::Interrupted,
-            }
-        };
+        let event = self.staged_result(record)?.unwrap_or(Event::Failure {
+            reason: Failure::Interrupted,
+        });
         self.advance(record, event)
     }
+}
+pub struct PreparedEvent {
+    prev: String,
+    sha: String,
+    path: PathBuf,
+    next: Stage,
 }

@@ -5,8 +5,12 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**0.9.1 consolidates controller state and recovery.** Inspect a running
-experiment through a confirmed SQLite snapshot. Use `show RUN` to see
+**Vertical Test 1 adds [governed inference](docs/inference.md).** A registered
+experiment can use a trusted chat adapter for one text request per workload.
+The controller budgets requests and records reported tokens. An uncertain
+effect holds the request and the installation's inference slot.
+
+Inspect a running experiment through a confirmed SQLite snapshot. Use `show RUN` to see
 the workload, evaluation and method evidence together. See the
 [recovery instructions](docs/experiments.md#finish-an-interrupted-publication)
 before resolving any interrupted write.
@@ -18,11 +22,11 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#moving-from-09-to-091).
+For an existing 0.9 or 0.9.1 installation, read the [upgrade procedure](docs/history.md#vertical-test-1).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 
-**Execution remains offline.** The reference methods
+**Offline methods remain available.** The classification and table methods
 perform deterministic classification and replay supplied responses, including
 Table/1 transformations. They make no model calls. Use the
 [M8.1 checkpoint](https://github.com/Dojikami/Isobench/tree/milestone-8.1)
@@ -35,12 +39,12 @@ Keep earlier evidence and its original interpretation using the
 
 Use a recent stable Rust toolchain with Cargo and rustup. The controller is
 native. Build the example modules separately for the import-free WebAssembly
-target. Python 3.10+ is optional for independent audits and integration tests.
+target. The chat adapter, independent audits and integration tests use Python 3.10+.
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --release --locked -p isobench
-cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table
+cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table -p method-chat
 ```
 
 ## Choose a workflow
@@ -134,6 +138,7 @@ read-only resolution, drift, scoped reviews and incompatible operations.
 Governance tests cover delegation, replay, access restrictions, revocation
 and the distinction between call review and dispatch. The method suite
 opens a test listener on loopback
-to detect unexpected access. No provider or VM is needed.
+to detect unexpected access. The inference tests use a counting loopback
+fixture. No provider or VM is needed.
 
 Licensed under [Apache 2.0](LICENSE).

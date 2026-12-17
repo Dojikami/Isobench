@@ -23,6 +23,60 @@ struct Profile {
     roles: BTreeMap<Role, Module>,
     #[serde(default)]
     reviews: Vec<Link>,
+    inference: Option<Adapter>,
+}
+
+/// A trusted operator-installed command. Only a digest of the private
+/// launch specification and its dependencies belongs in portable pins.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adapter {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    dependencies: Vec<PathBuf>,
+    destination: String,
+    model: String,
+    requests: u32,
+    max_tokens: u32,
+    timeout_ms: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Inference {
+    pub adapter_sha: String,
+    pub destination: String,
+    pub model: String,
+    pub requests: u32,
+    pub max_tokens: u32,
+    pub timeout_ms: u32,
+}
+impl Adapter {
+    pub fn pin(&self) -> Result<Inference> {
+        let mut hashes = vec![];
+        ensure!(
+            self.dependencies.len() <= 16 && self.args.len() <= 64,
+            "invalid adapter"
+        );
+        for path in std::iter::once(&self.program).chain(&self.dependencies) {
+            ensure!(
+                path.is_absolute() && path.is_file(),
+                "expected absolute adapter file"
+            );
+            let mut file = std::fs::File::open(path)?;
+            use sha2::{Digest, Sha256};
+            let mut sha = Sha256::new();
+            std::io::copy(&mut file, &mut sha)?;
+            hashes.push(format!("{:x}", sha.finalize()));
+        }
+        Ok(Inference {
+            adapter_sha: digest(&("chat.adapter/1", self, hashes))?,
+            destination: self.destination.clone(),
+            model: self.model.clone(),
+            requests: self.requests,
+            max_tokens: self.max_tokens,
+            timeout_ms: self.timeout_ms,
+        })
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,9 +101,22 @@ pub struct Pins {
     pub method: String,
     pub roles: BTreeMap<Role, String>,
     pub checker_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<Inference>,
 }
 impl Pins {
     pub fn validate(&self) -> Result<()> {
+        if let Some(i) = &self.inference {
+            ensure!(
+                id(&i.destination)
+                    && id(&i.model)
+                    && crate::catalog::sha(&i.adapter_sha)
+                    && (1..=32768).contains(&i.max_tokens)
+                    && (1..=30000).contains(&i.timeout_ms)
+                    && self.method != "generate",
+                "invalid inference binding"
+            );
+        }
         ensure!(
             self.contract == "method/1"
                 && id(&self.method)
@@ -66,6 +133,7 @@ impl Pins {
 
 pub struct Installation {
     pub pins: Pins,
+    pub adapter: Option<Adapter>,
     modules: BTreeMap<Role, PathBuf>,
     reviews: Vec<Link>,
     root: PathBuf,
@@ -85,6 +153,7 @@ impl Installation {
             roles.insert(role, entry.sha256);
         }
         let pins = Pins {
+            inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,
             contract: profile.contract,
             mechanism: profile.mechanism,
             method: profile.method,
@@ -95,6 +164,7 @@ impl Installation {
         ensure!(profile.reviews.len() <= 32, "too many qualification links");
         Ok(Self {
             pins,
+            adapter: profile.inference,
             modules,
             reviews: profile.reviews,
             root: root.to_owned(),

@@ -100,6 +100,12 @@ record!(Reply {
     binding: Binding,
     output: Output
 });
+// A request for one text artifact. Only the trusted installation can
+// select a service, transport, model or budget.
+record!(Generation {
+    prompt: String,
+    max_tokens: u32
+});
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
@@ -110,6 +116,7 @@ record!(Reply {
 )]
 pub enum Output {
     Valid,
+    Generate(Generation),
     Submission(Submission),
     Assessment(Assessment),
     Checked(bool),
@@ -269,6 +276,7 @@ impl Request {
             matches!(
                 (&r.output, self.binding.role),
                 (Output::Valid, Role::Validator)
+                    | (Output::Generate(_), Role::Executor)
                     | (Output::Submission(_), Role::Executor)
                     | (Output::Assessment(_), Role::Assessor)
                     | (Output::Checked(_), Role::Checker)

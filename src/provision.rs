@@ -21,6 +21,8 @@ pub struct Description {
     mechanism: Mechanism,
     pub operations: Vec<Operation>,
     capabilities: Vec<Capability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<crate::installation::Inference>,
 }
 impl Description {
     pub fn for_installation(pins: &Pins, controller: &str) -> Result<Self> {
@@ -37,15 +39,24 @@ impl Description {
                 .into(),
             }],
         };
+        let mut operations = vec![Operation {
+            name: pins.method.clone(),
+            contract: pins.contract.clone(),
+            input: "workload/2".into(),
+        }];
+        if pins.inference.is_some() {
+            operations.push(Operation {
+                name: "generate".into(),
+                contract: "inference/1".into(),
+                input: "chat/1".into(),
+            });
+        }
         Ok(Self {
             schema: "describe/1".into(),
             mechanism: pins.mechanism,
             target: digest(&("installation-target/1", controller, pins))?,
-            operations: vec![Operation {
-                name: pins.method.clone(),
-                contract: pins.contract.clone(),
-                input: "workload/2".into(),
-            }],
+            operations,
+            inference: pins.inference.clone(),
             capabilities,
         })
     }

@@ -8,6 +8,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     let mut db = Store::open(tmp.path(), true).unwrap();
     let method = String::from("synthetic.1");
     let pins = Pins {
+        inference: None,
         contract: "method/1".into(),
         mechanism: installation::Mechanism::RestrictedWasm,
         method: method.clone(),

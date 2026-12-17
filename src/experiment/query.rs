@@ -86,6 +86,16 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     let mut v=rows(db,"SELECT e.id AS experiment,e.state, CAST(e.revision AS TEXT) AS revision, e.objective,e.findings,p.preview AS preview_sha
         FROM experiments e JOIN plans p ON p.experiment=e.id WHERE e.id=?",key)?.pop().context("experiment_missing")?;
     v["checkpoint"] = store.history.status();
+    if crate::storage::current(db)? && let Some(budget)=rows(db,
+        "SELECT b.requests AS allocated,'requests' AS unit,COUNT(c.operation) FILTER(WHERE c.allocation='consumed') AS consumed,
+          COUNT(c.operation) FILTER(WHERE c.allocation IN ('reserved','unresolved')) AS committed,
+          b.requests-COUNT(c.operation) FILTER(WHERE c.allocation<>'returned') AS available,
+          SUM(c.prompt_tokens) AS reported_prompt_tokens,SUM(c.completion_tokens) AS reported_completion_tokens
+         FROM inference_budgets b LEFT JOIN inference_calls c ON b.experiment=c.experiment
+         WHERE b.experiment=? GROUP BY b.experiment",key)?.pop() {
+        v["inference_budget"]=budget;
+        v["inference_calls"]=json!(rows(db,"SELECT * FROM inference_calls WHERE experiment=? ORDER BY rowid",key)?);
+    }
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation
         JOIN activities a ON a.id=o.activity WHERE a.experiment=? AND b.evidence IS NULL ORDER BY b.rowid",key)?);
@@ -96,7 +106,10 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         "SELECT id,deliverable,state FROM activities WHERE experiment=? AND required AND state IN ('pending','running','finalizing') ORDER BY rowid",
         key
     )?);
-    v["accounting"] = if v["obligations"].as_array().is_some_and(|o| !o.is_empty()) {
+    v["accounting"] = if v["obligations"].as_array().is_some_and(|o| !o.is_empty())
+        || v.get("inference_budget")
+            .is_some_and(|b| b["committed"] != 0)
+    {
         json!("outstanding")
     } else {
         json!("no_recorded_open_charges")

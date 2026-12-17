@@ -1,5 +1,6 @@
 //! The trusted child interprets one module. Only the request and linear memory
 //! cross the boundary. No WASI, native plugins, inherited role handles or imports.
+pub mod adapter;
 use anyhow::{Context, Result, ensure};
 use std::{
     env,

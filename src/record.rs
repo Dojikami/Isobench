@@ -20,6 +20,8 @@ impl Definition {
         self.plan.validate()?;
         if let Some(s) = &self.selection {
             s.verify(self)?;
+        } else {
+            ensure!(self.pins.inference.is_none(), "missing engine selection");
         }
         ensure!(
             self.pins.method == self.plan.method,
@@ -79,6 +81,9 @@ pub enum Independence {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
+    Cancelled,
+    Revoked,
+    Unconfirmed,
     Deadline,
     Interrupted,
     Rejected,
@@ -272,10 +277,13 @@ impl Record {
         )
     }
     pub fn recheck(&self, install: &Installation) -> Result<bool> {
-        ensure!(
-            install.pins == self.definition.pins,
-            "different method revision"
-        );
+        // Offline verification needs the original method roles but never
+        // service access or a retired connection profile.
+        let mut expected = self.definition.pins.clone();
+        if install.pins.inference.is_none() {
+            expected.inference = None;
+        }
+        ensure!(install.pins == expected, "different method revision");
         let op = self
             .log
             .iter()

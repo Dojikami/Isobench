@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 901. The example uses a POSIX shell. On Windows
+private directory for schema 902. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -77,7 +77,7 @@ If publication then fails, that activity becomes `failed`. Evaluation records
 an inconclusive result with a gap. The controller never supplies invented
 task verdicts. A failed evaluator or checker leaves the method unverified.
 `agreed` means semantic agreement only. The Python reference auditor
-independently checks the two reference calculations, outside the controller.
+independently checks the reference calculations outside the controller.
 
 ## Retry, cancel or conclude
 
@@ -88,9 +88,9 @@ Run these commands only when they match the intended decision.
   direct successor. Resume again to execute it.
 - `experiment cancel EXP` closes outstanding activities and pending runs.
   It preserves terminal states, published evidence, attempts and charges.
-  The single writer processes cancellation between commands. It cannot
-  preempt an invocation already holding the writer lock. For close control,
-  use short resume batches.
+  Offline methods hold the writer during each invocation. Use short batches.
+  A [live adapter](inference.md) yields the writer during discovery and the
+  response wait. Cancelling a dispatched call can leave an unknown effect.
 - `experiment conclude EXP --findings "Your findings and limitations"`
   requires nonblank findings and terminal required activities. It records
   findings and the concluded state together. Include evidence gaps and
@@ -99,8 +99,9 @@ Run these commands only when they match the intended decision.
 
 Use `--work-funding` and `--evaluation-funding` at start to select separate
 reference labels. Defaults are `local-work` and `local-evaluation`.
-They identify intended funding only. There is no budget reservation,
-service billing or settlement enforcement here. See [local governance](governance.md)
+They identify intended funding only. The separate [inference budget](inference.md)
+reserves requests per experiment. Provider billing remains outside the
+controller. See [local governance](governance.md)
 for actor and role permissions.
 
 A trusted local operator can record a reported outstanding charge using
@@ -132,7 +133,8 @@ Changed inputs under the same ID produce `command_conflict`. Use the same
 input contents, protected key, options and ID for redelivery. A new resume
 after a known interruption uses a fresh command ID. An issued local
 operation with no surviving reply is recorded as interrupted. The
-import-free runner has no external service effects to reconcile.
+import-free runner alone has no external service effects to reconcile.
+For live calls, follow [inference recovery](inference.md#recovery).
 
 For a local client, `command submit` accepts one four-byte big-endian length
 and one UTF-8 JSON object on stdin. It returns one framed JSON response.

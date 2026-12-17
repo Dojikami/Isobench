@@ -11,9 +11,10 @@ Isobench uses a Rust controller, local SQLite, file evidence and a separate Rust
 host process for each role. The process runs an import-free WebAssembly module
 using a bounded interpreter. This supplies an enforceable interface even on a
 machine where an ordinary child process would share the operator's filesystem
-access. The cost is that native programs, model endpoints and general-purpose
-agent tools cannot run through this interface. Installing a native program
-as the operator would violate that boundary.
+access. Native programs and general-purpose tools cannot run through this
+interface. An explicit [inference binding](inference.md) lets the executor
+request one text artifact. A trusted command outside Wasm handles the service
+exchange. Never install workload code as an adapter.
 
 ```text
 operator profile -> module identities and per-role grants
@@ -42,7 +43,7 @@ In `record/3`, a checked event records agreement or disagreement and explicitly
 marks implementation independence as `not_established`. The installation pins
 the logical contract separately from the mechanism. Even distinct binaries
 could share the same algorithm or defect. The Python auditor implements the
-two reference calculations separately and emits a receipt tied to the record
+reference calculations separately and emits a receipt tied to the record
 digest. Its scope excludes installation, deployment and sensor behavior. It
 never changes the run's recorded decision.
 
@@ -89,7 +90,7 @@ SQLite may maintain WAL sidecars. Never remove journals by hand.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 901 and uses SQLite
+writes schema 902 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -218,7 +219,7 @@ verified row index and hash the complete updated index into the entry.
 A rollback can cause extra comparisons. Changes to table layout or to
 the insert, update and delete patterns need a replay test.
 
-Experiment monitoring and receipt lookup under schema 901 verify the
+Experiment monitoring and receipt lookup under the current schema verify the
 owner, current checkpoint, tail archive, intent, head checks, sequence
 coverage, file inventory and all live rows against that digest. This
 detects a changed policy or receipt even without replaying older entries.
@@ -235,9 +236,32 @@ controller and the classification Wasm module. It uses disposable stores,
 times complete CLI calls, runs a 24-run fixture in four batches and separately
 plans, starts and cancels a 640-run matrix without dispatching it.
 
+### Why a service call changes the writer protocol
+
+An offline role can finish under one writer. Keeping that lock over a slow
+service would prevent a second command from cancelling or revoking access.
+The controller now commits the exact offer before releasing the writer for
+discovery. This preserves the link from the dispatch decision to its original
+transaction even when a policy change intervenes. Activation checks both
+permissions at the new head. A separate lock excludes recovery of a call
+still under supervision. The writer is released again for the response.
+
+Reopening verifies the full installation each time. This retains the
+existing integrity checks and increases latency as history grows. Compare
+repeated calls on one store with fresh stores and time integrity checks
+separately when [measuring the path](inference.md#qualification). A bounded
+verified continuation would need to handle a changed head, interrupted
+publication, revocation and replaced files before it could be used here.
+
+The [adapter](../adapters/chat.py) treats activation as the point after
+which a request may have escaped. An assignment challenge and a relative
+lease avoid depending on synchronized clocks for dispatch. An incomplete
+journal cannot prove the absence of a charge, even if the process exited.
+The corresponding allocation stays committed.
+
 ### Local operation protocol
 
-Assignments in this local protocol move from `issued` to `closed` when
+Offline assignments in this local protocol move from `issued` to `closed` when
 the operation is reconciled. An issued assignment supports the local
 exchange only. There is no remote supervisor activation or closing handshake.
 Guest rejection reports a bounded failure category. The controller does
@@ -276,26 +300,25 @@ decision. Use a new run for a fresh execution.
 
 | Scope | Evidence | Remaining limit |
 | --- | --- | --- |
-| Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or in-flight control |
+| Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or guaranteed in-flight stop |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
-| Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no mid-call preemption, remote recovery or automatic accounting |
+| Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
+| [Inference](inference.md) | One admitted request, independent service and execution permissions, activation, interruption, recovery, settlement and denial | One trusted command, one installation slot, reported tokens and no provider stop proof |
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
-| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. No resource reservation |
-| Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | Service definitions are data only. No native or VM runner, provider execution, agent integration or live enforcement |
+| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. Preview reserves nothing |
+| Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One chat operation. No general VM runner or agent integration |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
 | Role boundary | Host import refusal, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. Guest file, network and environment stubs do not exercise OS containment. |
 | Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
 | Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, backup restore, remote takeover or hostile storage qualification |
-| Calculation | Both reference methods, direct and interactive paths, classification policies and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
+| Calculation | Offline methods, direct and interactive paths, classification policies, chat response verification and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 
 These are local checks. Every run reports deployment qualification as
-`unqualified`. There is no live service enforcement, independent agent authentication,
-independent billing, resource telemetry or automatic promotion in this release.
-A future integration must establish actual call identity, authorization,
-reservation, mediation, cancellation and settlement before claiming those
-controls. A recorded tool event cannot establish any of them.
+`unqualified`. A successful chat invocation does not promote a deployment,
+authenticate an independent agent, verify billing or establish resource
+telemetry. A recorded tool event carries no call authority.
 
 ## Preservation and limits
 
@@ -308,6 +331,7 @@ trusted computing base. Pin approved binaries and treat all author-supplied
 data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
-ablation and program records. The only in-place store upgrade starts at schema 9.
+ablation and program records.
+The [schema 902 upgrade](history.md#vertical-test-1) accepts 9 and 901.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.
