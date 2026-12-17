@@ -33,8 +33,9 @@ fn capacity(db: &Connection, e: &str) -> Result<()> {
     );
     ensure!(
         !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE slot='held')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE slot='held'
+                AND (resource IS NULL OR resource=(SELECT destination FROM inference_budgets WHERE experiment=?)))",
+            [e],
             |r| r.get::<_, bool>(0)
         )?,
         "inference_capacity_unavailable"
@@ -79,8 +80,8 @@ pub fn precheck(store: &Store, e: &str) -> Result<()> {
 pub fn reserve(tx: &Connection, e: &str, op: &str, pin: &Inference) -> Result<()> {
     capacity(tx, e)?;
     tx.execute(
-        "INSERT INTO inference_calls(operation,experiment,destination,model,adapter_sha,allocation)
-       VALUES(?,?,?,?,?,'reserved')",
+        "INSERT INTO inference_calls(operation,experiment,destination,model,adapter_sha,allocation,resource)
+       VALUES(?,?,?,?,?,'reserved',?3)",
         params![op, e, pin.destination, pin.model, pin.adapter_sha],
     )?;
     Ok(())

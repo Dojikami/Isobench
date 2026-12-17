@@ -42,8 +42,8 @@ fn issue(
     }
     if tool
         && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_calls WHERE tool_slot='held')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM agent_calls WHERE tool_slot='held' AND (tool_resource IS NULL OR tool_resource=?))",
+            [call.destination],
             |row| row.get::<_, bool>(0),
         )?
     {
@@ -89,15 +89,15 @@ fn issue(
         governance::index(&tx, h, &assignment, d)?;
     }
     tx.execute(
-        "INSERT INTO agent_calls(operation,parent,seq,experiment,parameters_sha,tool_allocation,tool_slot,reserved_revision)
-        VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_calls(operation,parent,seq,experiment,parameters_sha,tool_allocation,tool_slot,reserved_revision,tool_resource)
+        VALUES(?,?,?,?,?,?,?,?,?)",
         params![
             op,
             b.operation,
             seq,
             e,
             call.parameters,
-            tool.then_some("reserved"),tool.then_some("held"),h.next_revision()
+            tool.then_some("reserved"),tool.then_some("held"),h.next_revision(),tool.then_some(call.destination)
         ],
     )?;
     if !tool {

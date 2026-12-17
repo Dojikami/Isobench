@@ -2,18 +2,19 @@
 //! sides of each change and the final database, including receipt and plan bytes.
 use crate::{evidence, identity::Caller, storage::id};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, Transaction, params, types::ValueRef};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use wire::{commands::canonical, hash};
 
-type Index = BTreeMap<String, String>;
+mod rows;
+use rows::{Dirty, Index, snapshot};
 const MAX_ENTRY: usize = 64 * 1024 * 1024;
 
 pub enum Access<'a> {
@@ -81,110 +82,18 @@ struct Entry {
 pub struct History {
     actor: String,
     checks: std::cell::RefCell<Vec<String>>,
-    dirty: Arc<Mutex<BTreeSet<String>>>,
+    dirty: Arc<Mutex<Dirty>>,
     binding: Binding,
     guard: PathBuf,
     archive: PathBuf,
     seq: i64,
     head: String,
     index: Index,
+    failed: bool,
 }
 
 fn fingerprint(v: &Value) -> Result<String> {
     Ok(hash(&canonical(v)?))
-}
-
-// Only application tables and the schema itself participate. Binary data
-// is hex encoded, SQLite integer fields use exact decimal strings.
-fn snapshot(
-    db: &Connection,
-    prior: &Index,
-    dirty: Option<&BTreeSet<String>>,
-) -> Result<(Index, Vec<Change>)> {
-    use std::fmt::Write;
-    let mut schema=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='history' ORDER BY name")?;
-    let mut tables = schema
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    tables.push("sqlite_schema".into());
-    let mut next = Index::new();
-    if let Some(changed) = dirty {
-        tables.retain(|name| changed.contains(name));
-        // Keys are serialized [table, primary key]. Keep clean tables intact.
-        for (key, value) in prior {
-            let name = key.split('"').nth(1).context("bad row key")?;
-            if !changed.contains(name) {
-                next.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    let mut changes = vec![];
-    for table in tables {
-        ensure!(
-            table
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
-            "unexpected schema"
-        );
-        let pk = if table == "sqlite_schema" {
-            vec!["type".to_owned(), "name".to_owned()]
-        } else {
-            let mut s =
-                db.prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk")?;
-            s.query_map([&table], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        ensure!(!pk.is_empty(), "table missing key");
-        let mut s = db.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))?;
-        let names: Vec<String> = s.column_names().into_iter().map(String::from).collect();
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let mut row = serde_json::Map::new();
-            for (i, name) in names.iter().enumerate() {
-                if table == "sqlite_schema" && name == "rootpage" {
-                    continue;
-                }
-                let v = match r.get_ref(i)? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(n) => json!(n.to_string()),
-                    ValueRef::Text(t) => json!(std::str::from_utf8(t)?),
-                    ValueRef::Blob(b) => {
-                        let mut hex = String::with_capacity(2 * b.len());
-                        for x in b {
-                            write!(&mut hex, "{x:02x}")?;
-                        }
-                        json!({"hex":hex})
-                    }
-                    ValueRef::Real(_) => bail!("inexact recovery value"),
-                };
-                row.insert(name.clone(), v);
-            }
-            let key =
-                serde_json::to_string(&(&table, pk.iter().map(|k| &row[k]).collect::<Vec<_>>()))?;
-            let row = Value::Object(row);
-            let sha = fingerprint(&row)?;
-            if prior.get(&key) != Some(&sha) {
-                changes.push(Change {
-                    key: key.clone(),
-                    before: prior.get(&key).cloned(),
-                    after: Some(sha.clone()),
-                    row: Some(row),
-                });
-            }
-            ensure!(next.insert(key, sha).is_none(), "duplicate row identity");
-        }
-    }
-    for (k, sha) in prior {
-        if !next.contains_key(k) {
-            changes.push(Change {
-                key: k.clone(),
-                before: Some(sha.clone()),
-                after: None,
-                row: None,
-            });
-        }
-    }
-    Ok((next, changes))
 }
 
 impl History {
@@ -346,7 +255,8 @@ impl History {
             archive,
             seq: 0,
             head,
-            index: Index::new(),
+            index: Index::default(),
+            failed: false,
         };
         match access {
             Access::Initialize(f)
@@ -356,16 +266,18 @@ impl History {
             | Access::Finish(f) => h.verify_lock(f, fresh)?,
             Access::Snapshot => (),
         }
-        // All application tables have rowids. An update marks the entire
-        // table, so rolled-back callbacks can only cause extra work.
+        // Hook notifications are hints. Re-read final rows inside the
+        // transaction, including after a statement or savepoint rollback.
         let dirty = h.dirty.clone();
         db.update_hook(Some(
-            move |_: rusqlite::hooks::Action, schema: &str, table: &str, _: i64| {
+            move |_: rusqlite::hooks::Action, schema: &str, table: &str, row: i64| {
                 if schema == "main" && table != "history" {
                     dirty
                         .lock()
                         .expect("history tracking")
-                        .insert(table.to_owned());
+                        .entry(table.to_owned())
+                        .or_default()
+                        .insert(row);
                 }
             },
         ))?;
@@ -407,8 +319,10 @@ impl History {
             ensure!(seq == h.seq + 1 && hash(&bytes) == sha, "history gap");
             let entry: Entry = serde_json::from_slice(&bytes)?;
             ensure!(
-                matches!(entry.schema.as_str(), "recovery/2" | "recovery/3")
-                    && entry.sequence == seq.to_string()
+                matches!(
+                    entry.schema.as_str(),
+                    "recovery/2" | "recovery/3" | "recovery/4"
+                ) && entry.sequence == seq.to_string()
                     && entry.previous == h.head
                     && entry.installation == h.binding.installation
                     && entry.generation == h.binding.generation
@@ -425,20 +339,28 @@ impl History {
             }
             for c in entry.changes {
                 ensure!(
-                    h.index.get(&c.key) == c.before.as_ref()
+                    h.index.rows.get(&c.key) == c.before.as_ref()
                         && c.row.as_ref().map(fingerprint).transpose()? == c.after,
                     "invalid recovery delta"
                 );
                 if let Some(after) = c.after {
-                    h.index.insert(c.key, after);
+                    h.index.rows.insert(c.key, after);
                 } else {
-                    h.index.remove(&c.key);
+                    h.index.rows.remove(&c.key);
                 }
+            }
+            if seq == last {
+                h.index.rebuild();
             }
             if seq == last
                 && let Some(state) = entry.state
             {
-                ensure!(wire::digest(&h.index)? == state, "recovery state mismatch");
+                let actual = if entry.schema == "recovery/4" {
+                    h.index.root()
+                } else {
+                    wire::digest(&h.index.rows)?
+                };
+                ensure!(actual == state, "recovery state mismatch");
             }
             h.seq = seq;
             h.head = sha;
@@ -466,7 +388,7 @@ impl History {
         }
         ensure!(h.seq == last, "incomplete history");
         ensure!(
-            snapshot(db, &h.index, None)?.1.is_empty(),
+            snapshot(db, &mut h.index, None)?.is_empty(),
             "database differs from verified history"
         );
         // Each path used to issue or reassess work and both parts of an
@@ -512,7 +434,7 @@ impl History {
     fn verify_checks(&self, entry: &Entry, verified: &mut BTreeMap<String, String>) -> Result<()> {
         if let Some(ref digest) = entry.abandoned {
             ensure!(
-                entry.schema == "recovery/3"
+                matches!(entry.schema.as_str(), "recovery/3" | "recovery/4")
                     && entry.actor == "local"
                     && entry.decision == "intent.abandoned"
                     && entry.changes.is_empty()
@@ -593,7 +515,7 @@ impl History {
         verify_archive(&archive, &bytes)?;
         let entry: Entry = serde_json::from_slice(&bytes)?;
         ensure!(
-            entry.schema == "recovery/3"
+            matches!(entry.schema.as_str(), "recovery/3" | "recovery/4")
                 && entry.sequence == last.to_string()
                 && entry.generation == self.binding.generation
                 && entry.installation == self.binding.installation
@@ -607,9 +529,16 @@ impl History {
                 &self.checkpoint_for(last, entry.abandoned.as_deref().unwrap_or(&self.head)),
             )?,
         )?;
-        let (index, _) = snapshot(db, &Index::new(), None)?;
+        let mut index = Index::default();
+        let changes = snapshot(db, &mut index, None)?;
+        index.apply(&changes);
+        let root = if entry.schema == "recovery/4" {
+            index.root()
+        } else {
+            wire::digest(&index.rows)?
+        };
         ensure!(
-            entry.state == Some(wire::digest(&index)?),
+            entry.state == Some(root),
             "database differs from confirmed state"
         );
         // Check exact names, not just the number of files. An older
@@ -717,16 +646,20 @@ impl History {
         decision: &str,
         abandoned: Option<&str>,
     ) -> Result<()> {
+        ensure!(!self.failed, "outcome_unknown: reopen writer");
+        self.failed = true;
         let dirty = std::mem::take(&mut *self.dirty.lock().expect("history tracking"));
         let all = self.seq == 0 || decision.starts_with("schema.upgrade");
-        let (next, changes) = snapshot(&tx, &self.index, (!all).then_some(&dirty))?;
+        let changes = snapshot(&tx, &mut self.index, (!all).then_some(&dirty))?;
         ensure!(
             abandoned.is_none() || changes.is_empty(),
             "abandonment cannot change application state"
         );
         let seq = self.seq + 1;
+        self.index.apply(&changes);
+        let state = self.index.root();
         let entry = Entry {
-            schema: "recovery/3".into(),
+            schema: "recovery/4".into(),
             installation: self.binding.installation.clone(),
             generation: self.binding.generation.clone(),
             sequence: seq.to_string(),
@@ -735,11 +668,12 @@ impl History {
             actor: self.actor.clone(),
             authority: None,
             checks: self.checks.take(),
-            state: Some(wire::digest(&next)?),
+            state: Some(state),
             abandoned: abandoned.map(str::to_owned),
             decision: decision.into(),
             changes,
         };
+        // Never resume a cached writer after a failed publication.
         let bytes = canonical(&serde_json::to_value(entry)?)?;
         ensure!(bytes.len() <= MAX_ENTRY, "recovery batch too large");
         let sha = hash(&bytes);
@@ -784,10 +718,11 @@ impl History {
             interrupt("after_commit");
             self.seq = seq;
             self.head = sha;
-            self.index = next;
             self.publish(&bytes, Publication::Pending, &expected)
         };
-        finish().context("outcome_unknown: publication incomplete")
+        finish().context("outcome_unknown: publication incomplete")?;
+        self.failed = false;
+        Ok(())
     }
 }
 

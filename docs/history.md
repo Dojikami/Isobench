@@ -23,6 +23,21 @@ A missing input stays missing.
 | vertical-test-1.1 | Schema 903 separates inference effect, slot release and accounting evidence. |
 | vertical-test-2 | Schema 904 adds a represented agent, serial service calls and a tool budget. |
 
+## Controller consolidation
+
+Schema 906 requires an explicit offline `integrity --upgrade` for verified
+schema 9 and 901–905 stores. Preserve the original binaries and a verified
+backup first. Reconcile running work with its original build. A new build
+does not acquire the right to resume old pinned plans. The upgrade checks
+the original history and appends the new logical state. Keep prior entries,
+intents and checkpoints. Never reopen an upgraded store with an older writer.
+
+New tool and inference slots are exclusive per operator-defined destination
+and service kind. Aliases that share capacity must use the same destination.
+An older held slot with no resource identifier blocks that kind across all
+destinations until reconciled. An unresolved cost alone does not occupy a
+released slot.
+
 ## Vertical Test 2.1
 
 This build writes schema 905. It reads schemas 9 and 901 through 904.

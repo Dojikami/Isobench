@@ -91,7 +91,7 @@ SQLite may maintain WAL sidecars. Never remove journals by hand.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 905 and uses SQLite
+writes schema 906 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -213,12 +213,22 @@ expected files and a full match between recovered rows and current state.
 It accepts at most the last committed entry. No independent intent can
 establish that an absent SQLite decision committed.
 
-The writer tracks touched tables with SQLite's update hook. Application
-tables use rowids. Initialization and upgrade scan all tables, including
-the schema. Other transactions compare touched tables against the
-verified row index and hash the complete updated index into the entry.
-A rollback can cause extra comparisons. Changes to table layout or to
-the insert, update and delete patterns need a replay test.
+Schema 906 records logical row changes in `recovery/4`. The SQLite update
+hook collects rowids. The writer reads only those rows in the transaction
+and uses an in-memory rowid to primary key mapping to identify removals.
+The mapping is rebuilt at open. All tables must have rowids. Avoid
+`REPLACE`, rowid mutation and writes outside the instrumented connection.
+Initialization and schema upgrades rescan everything. After an uncertain
+publication the writer must reopen and verify the installation.
+
+Each change retains its logical key, before and after digests and exact new
+values. To authenticate live state, group SHA-256 key hashes by their first
+two bytes. Hash each nonempty group in key hash order with the prefix
+`rows/1`, raw key hashes and lowercase hex row digests. Hash ordered,
+nonempty children with the prefix `branch/1`, two-byte big-endian group
+numbers and raw group hashes. The root uses `state/1`, one-byte branch
+numbers and raw branch hashes. Updating a row rehashes that group and its
+ancestors. Older entries retain their original encoding and checks.
 
 Experiment monitoring and receipt lookup under the current schema verify the
 owner, current checkpoint, tail archive, intent, head checks, sequence
