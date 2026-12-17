@@ -313,6 +313,17 @@ struct Call<'a> {
 }
 
 impl<'a> Call<'a> {
+    fn offer(&self, scope: &Exchange, plan: &supervisor::Allocation, op: &str) -> Value {
+        let mut v = json!({"schema":if self.action=="tool"{"tool.assign/1"}else{"chat.assign/1"},
+            "exchange":scope,"run":plan.run,"operation":op,"revision":1,"ownership":1,"requests":1,
+            "destination":self.destination,"parameters_sha":self.parameters,
+            "adapter_sha":self.adapter_sha,"timeout_ms":self.timeout_ms});
+        if self.action == "inference" {
+            v["model"] = json!(plan.chat.model);
+            v["max_tokens"] = json!(plan.limit);
+        }
+        v
+    }
     fn chat(r: &'a Record, g: Generation) -> Result<Option<Self>> {
         let pin = r
             .definition
@@ -357,7 +368,6 @@ enum Dispatch {
     Reply {
         sha: String,
         value: Value,
-        reacquire_us: [u64; 2],
         checkpoint: Option<supervisor::Checkpoint>,
     },
 }
@@ -402,21 +412,14 @@ fn dispatch(
         .context("experiment required")?
         .as_str();
     let fail = |reason| Ok(Dispatch::Failed(reason));
-    let tool = request.action == "tool";
-    let protocol = if tool { "tool" } else { "chat" };
+    let protocol = "chat";
     let parameters = &request.parameters;
-    let mut offer = json!({"schema":format!("{protocol}.assign/1"),"exchange":scope,"run":r.run,"operation":op,
-        "revision":1,"ownership":1,"requests":1,"destination":request.destination,
-        "parameters_sha":parameters,"adapter_sha":request.adapter_sha,"timeout_ms":request.timeout_ms});
     let max_tokens = &r.definition.plan.config["limit"]["value"];
-    if !tool {
-        offer["model"] = json!(pin.model);
-        offer["max_tokens"] = max_tokens.clone();
-    }
+    let offer = request.offer(scope, allocation, op);
     let sha = digest(&offer)?;
     // Pin the Wasm dispatch check to its original head before another
     // writer can change it. This records intent only, never activation.
-    if r.definition.pins.tool.is_none() {
+    {
         let tx = store.db.transaction_with_behavior(Immediate)?;
         store
             .history
@@ -427,22 +430,11 @@ fn dispatch(
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut session = if let Some(runtime) = &mut db.runtime {
             runtime.channel(&db.root)?
-        } else if tool {
-            let a = install.tool.as_ref().context("tool adapter required")?;
-            ensure!(
-                a.pin()?.adapter_sha == request.adapter_sha,
-                "adapter changed"
-            );
-            Session::start(&a.program, &a.args)?
         } else {
             start(install, pin)?
         };
         let frame = if supervised {
-            let adapter = if tool {
-                serde_json::to_value(&install.tool)?
-            } else {
-                serde_json::to_value(&install.adapter)?
-            };
+            let adapter = serde_json::to_value(&install.adapter)?;
             json!({"offer":offer,"adapter":adapter,"allocation":allocation})
         } else {
             offer.clone()
@@ -469,7 +461,7 @@ fn dispatch(
     // Discovery can block on a remote command. Permit cancellation and
     // policy changes while the assignment is still Issued, before sending
     // any workload input. The held operation lock excludes recovery.
-    let (acceptance, after_offer) = store.wait_for_service(prepare)?;
+    let (acceptance, _after_offer) = store.wait_for_service(prepare)?;
     if !store.load(&r.run)?.verify()?.running() {
         return Ok(Dispatch::Cancelled);
     }
@@ -478,19 +470,6 @@ fn dispatch(
     };
     let tx = store.db.transaction_with_behavior(Immediate)?;
     let h = &store.history;
-    // Execute permission can be restored while an offer is in flight.
-    // That does not reopen a parent already moved to Closing.
-    if r.definition.pins.tool.is_some()
-        && !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_calls c JOIN operations p ON c.parent=p.id
-         JOIN assignments a ON a.id=p.assignment WHERE c.operation=? AND p.run=? AND p.actor=?
-         AND p.state='running' AND a.state='active' AND a.revision=2 AND a.ownership=1)",
-            params![op, r.run, h.actor()],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
-        return fail(Failure::Revoked);
-    }
     let ctx = json!({"phase":"activate","offer_sha":sha,"challenge":challenge,"operation":op,"assignment":assignment,"parameters_sha":parameters});
     let execute = governance::decide(&tx, h, h.actor(), "execute", &scope.target, ctx.clone())?;
     let call = governance::decide(&tx, h, h.actor(), request.action, request.destination, ctx)?;
@@ -511,11 +490,7 @@ fn dispatch(
         governance::index(&tx, h, assignment, d)?;
     }
     activate(&tx, assignment, op, &r.run, scope)?;
-    if r.definition.pins.tool.is_some() {
-        ensure!(tx.execute("UPDATE agent_calls SET offer_sha=?,activated_revision=? WHERE operation=? AND parameters_sha=? AND offer_sha IS NULL
-            AND (tool_allocation='reserved' OR tool_allocation IS NULL)",params![sha,h.next_revision(),op,parameters])?==1,"unbound call");
-    }
-    if !tool {
+    {
         ensure!(tx.execute("UPDATE inference_calls SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
         WHERE operation=? AND allocation='reserved' AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
         params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
@@ -538,13 +513,10 @@ fn dispatch(
     let confirmation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
         "challenge":challenge,"valid_ms":valid.as_millis(),
         "execution":execute.digest,"authority":call.digest,"expires":expires,"body":request.body});
-    if tool {
-        session.enable_cooperative_stop();
-    }
     if session.send(&confirmation, deadline).is_err() {
         return fail(Failure::Unconfirmed);
     }
-    let (response, after_result) = store.wait_for_service(move |db| {
+    let (response, _after_result) = store.wait_for_service(move |db| {
         let response = session.receive(deadline, || {
             if db.poll_controls()? {
                 ensure!(active(&db.db, op)?, "stop requested");
@@ -579,7 +551,6 @@ fn dispatch(
                 sha,
                 value,
                 checkpoint,
-                reacquire_us: [after_offer, after_result],
             })
         }
         Err(err) if err.is::<supervision::Deadline>() => fail(Failure::Deadline),

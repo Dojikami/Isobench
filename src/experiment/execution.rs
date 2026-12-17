@@ -195,7 +195,6 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
         };
         let live = role == Role::Executor && r.definition.pins.inference.is_some();
         let resolved = if live && r.definition.pins.tool.is_some() {
-            crate::inference::agent::close_pending(tx, op, event, reason)?;
             true
         } else {
             !live || crate::inference::settle(tx, op, event, reason)?

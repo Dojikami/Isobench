@@ -166,6 +166,7 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
         )?;
         index(db, h, id, &d)?;
         if d.denied.is_some() {
+            crate::inference::agent::restrict(db, h, id)?;
             db.execute("UPDATE assignments SET state='closing',reason='authority_lost',revision=revision+1 WHERE id=? AND state='active'", [id])?;
         }
     }

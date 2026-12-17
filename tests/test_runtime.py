@@ -202,25 +202,35 @@ class Governed(Resident, AgentFixture):
         self.assertEqual(len(rows), 12)
         supervisors = set()
         adapters = set()
-        for call in rows:
-            path = self.home / "supervisor" / (call["operation"] + ".log")
+        for op in {row["parent"] for row in rows}:
+            path = self.home / "supervisor" / (op + ".log")
             data = path.read_bytes()
-            previous = hashlib.sha256(call["operation"].encode()).hexdigest()
-            for i, kind in enumerate(["received", "accepted", "dispatch_intent", "observed"], 1):
+            previous = hashlib.sha256(op.encode()).hexdigest()
+            chain = bytearray()
+            kinds = ["received", "accepted", "dispatch_intent"]
+            kinds += ["reserved", "call_intent", "call_observed"] * 6 + ["finished"]
+            for i, kind in enumerate(kinds, 1):
                 n = int.from_bytes(data[:4], "big")
                 raw, data = data[4:4+n], data[4+n:]
                 item = json.loads(raw)
                 self.assertEqual((item["sequence"], item["event"], item["previous"]), (i, kind, previous))
                 previous = hashlib.sha256(raw).hexdigest()
+                chain.extend(previous.encode())
                 if i == 1:
                     supervisors.add(item["data"]["supervisor_pid"])
+                if kind == "call_intent":
                     adapters.add(item["data"]["adapter_pid"])
             self.assertFalse(data)
+            self.assertEqual((self.root / "checkpoints" / "allocations" / path.name).read_bytes(), chain + b"!")
+            calls = [row for row in rows if row["parent"] == op]
+            self.assertEqual(len({row["reserved_revision"] for row in calls}), 1)
+            self.assertEqual(len({row["observed_revision"] for row in calls}), 1)
+            self.assertEqual(calls[0]["observed_revision"] - calls[0]["reserved_revision"], 1)
         self.assertEqual(len(supervisors), 1)
         self.assertNotIn(self.controller.pid, supervisors)
         self.assertEqual(len(adapters), 2)
         with sqlite3.connect(self.home / "controller.sqlite") as db:
-            self.assertEqual(db.execute("SELECT seq,count(*) FROM supervisor_checkpoints GROUP BY seq").fetchall(), [(4, 14)])
+            self.assertEqual(db.execute("SELECT seq,count(*) FROM supervisor_checkpoints GROUP BY seq").fetchall(), [(22, 2)])
         db.close()
         self.cli("integrity")
         path.write_bytes(path.read_bytes()[:-1])
@@ -244,7 +254,7 @@ flag.write_text("escaped")
         while not marker.exists():
             self.assertLess(time.monotonic(), end)
             time.sleep(.02)
-        op = self.show()["agent_calls"][0]["operation"]
+        op = self.show()["supervisor_allocation"]["latest_call"]
         self.controller.kill()
         self.controller.wait(5)
         self.assertNotEqual(p.wait(5), 0)

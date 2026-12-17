@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 907;
+const SCHEMA: i64 = 908;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -35,7 +35,21 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 906 {
         db.execute_batch(include_str!("runtime.sql"))?;
     }
-    db.execute_batch(include_str!("supervision.sql"))?;
+    if from < 907 {
+        db.execute_batch(include_str!("supervision.sql"))?;
+    }
+    db.execute_batch(
+        "ALTER TABLE supervisor_checkpoints RENAME TO old_heads;
+     CREATE TABLE supervisor_checkpoints(
+       operation TEXT PRIMARY KEY REFERENCES operations,
+       seq INTEGER NOT NULL CHECK(seq BETWEEN 2 AND 200), head TEXT NOT NULL,
+       requests INTEGER, calls INTEGER, revision INTEGER,
+       CHECK((revision IS NULL AND requests IS NULL AND calls IS NULL AND seq IN (2,4))
+           OR (revision>0 AND requests BETWEEN 0 AND 64 AND calls BETWEEN 0 AND 64))
+     ) STRICT;
+     INSERT INTO supervisor_checkpoints(operation,seq,head) SELECT * FROM old_heads;
+     DROP TABLE old_heads;",
+    )?;
     for (table, check) in [
         (
             "assignments",
@@ -361,12 +375,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901 | 902 | 903 | 904 | 905 | 906)),
-            "schema 9, 901, 902, 903, 904, 905 or 906 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901..=907)),
+            "schema 9, 901, 902, 903, 904, 905, 906 or 907 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901 | 902 | 903 | 904 | 905 | 906),
-            "expected schema 9, 901, 902, 903, 904, 905 or 906"
+            mode != Write::Upgrade || matches!(version, 9 | 901..=907),
+            "expected schema 9, 901, 902, 903, 904, 905, 906 or 907"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
@@ -405,6 +419,7 @@ impl Store {
             crate::governance::bootstrap(&tx, history.owner())?;
             history.commit(tx, "initialize")?;
         } else if mode == Write::Upgrade {
+            fs::create_dir_all(history.witnesses())?;
             let tx = db.transaction_with_behavior(Immediate)?;
             crate::governance::authorize(&tx, &history, "administer", "*")?;
             ensure!(
@@ -684,6 +699,9 @@ impl Store {
             next,
         } = prepared;
         let n = record.log.len();
+        if record.definition.pins.tool.is_some() && record.log.len() == 2 {
+            crate::inference::agent::settle_batch(tx, history, record)?;
+        }
         crate::experiment::execution::transition(tx, record, history.actor())?;
         if let Some(Event::Start {
             role,

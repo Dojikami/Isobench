@@ -18,17 +18,23 @@ impl Watch {
             std::fs::symlink_metadata(&journals)?.is_dir(),
             "invalid supervisor journal directory"
         );
-        let directories = [archive, guard, &guard.join("access"), &journals]
-            .into_iter()
-            .map(platform::Directory::new)
-            .collect::<Result<_>>()?;
+        let directories = [
+            archive,
+            guard,
+            &guard.join("access"),
+            &journals,
+            &guard.join("allocations"),
+        ]
+        .into_iter()
+        .map(platform::Directory::new)
+        .collect::<Result<_>>()?;
         Ok(Self { directories })
     }
     pub fn check(&mut self, seq: i64) -> Result<std::collections::BTreeSet<(usize, String)>> {
         let mut changed = std::collections::BTreeSet::new();
         for (kind, dir) in self.directories.iter_mut().enumerate() {
             dir.drain(|name| {
-                if (kind == 1 && name == "access")
+                if (kind == 1 && matches!(name, "access" | "allocations"))
                     || name.strip_prefix(".stage-").is_some_and(|tail| {
                         tail.len() == 16 && tail.bytes().all(|c| c.is_ascii_alphanumeric())
                     })
@@ -37,7 +43,7 @@ impl Watch {
                     return Ok(());
                 }
                 let (key, ext) = name.split_once('.').context("unexpected publication")?;
-                if kind == 3 {
+                if kind >= 3 {
                     ensure!(
                         ext == "log" && crate::valid_id(key),
                         "invalid supervisor journal"

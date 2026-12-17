@@ -1,0 +1,246 @@
+//! Only this private pipe binds a workload to the assignment. Workload
+//! replies carry neither authority nor destinations, sequence selects the call.
+use super::*;
+use wire::Output;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Authority {
+    pub execute: String,
+    pub tool: String,
+    pub inference: String,
+    pub revision: i64,
+    pub expires: i64,
+}
+
+struct Work<'a> {
+    input: &'a mpsc::Receiver<Value>,
+    frame: &'a Value,
+    journal: Journal,
+    harness: Session,
+    scope: Exchange,
+    authority: Authority,
+    end: Instant,
+    started: Instant,
+}
+
+impl Work<'_> {
+    fn check(&self) -> Result<()> {
+        contact(self.input)?;
+        self.journal.check()?;
+        let now = governance::now()?;
+        ensure!(
+            now >= self.scope.issued && now < self.authority.expires && Instant::now() < self.end,
+            supervision::Deadline
+        );
+        Ok(())
+    }
+    fn elapsed(&self) -> u64 {
+        self.started.elapsed().as_micros() as u64
+    }
+    fn trajectory(
+        &mut self,
+        request: wire::Request,
+        budget: &mut Budget,
+        channels: &mut Channels,
+    ) -> Result<Value> {
+        self.check()?;
+        let mut message = json!({"scope":self.scope,"request":request});
+        let mut generated = false;
+        for seq in 1..=65 {
+            self.check()?;
+            let begin = self.elapsed();
+            let deadline = (Instant::now() + Duration::from_secs(10)).min(self.end);
+            self.harness.send(&message, deadline)?;
+            let reply = self.harness.receive(deadline, || self.check())?;
+            self.check()?;
+            ensure!(reply["seq"] == seq, "out of order turn");
+            let invoked = self.elapsed();
+            let output: Output = serde_json::from_value(reply["output"].clone())?;
+            match output {
+                Output::Submission(ref sub) if generated && sub.events.is_empty() => {
+                    return Ok(json!({"output":output}));
+                }
+                Output::Rejected => return Ok(json!({"failure":Failure::Rejected})),
+                Output::Generate(_) | Output::Tool(_) => {}
+                _ => return Ok(json!({"failure":Failure::InvalidReply})),
+            }
+            let plan = budget.plan.clone();
+            let Some(call) = plan.call(output)? else {
+                return Ok(json!({"failure":Failure::InvalidReply}));
+            };
+            let tool = call.action == "tool";
+            if seq > 64
+                || (if tool {
+                    budget.calls >= plan.calls
+                } else {
+                    budget.requests >= plan.requests
+                })
+            {
+                return Ok(json!({"failure":Failure::BudgetExhausted}));
+            }
+            let mut child = self.scope.clone();
+            let op = crate::id();
+            child.assignment = Some(crate::id().try_into().map_err(anyhow::Error::msg)?);
+            child.authorization = if tool {
+                self.authority.tool.clone()
+            } else {
+                self.authority.inference.clone()
+            };
+            child.request_sha = call.parameters.clone();
+            child.issued = governance::now()?;
+            child.expires = (child.issued + 30).min(self.authority.expires);
+            let offer = call.offer(&child, &plan, &op);
+            let sha = digest(&offer)?;
+            budget.reserve(&offer, tool)?;
+            self.journal.append(
+                "reserved",
+                json!({"seq":seq,"offer":offer,"revision":self.authority.revision}),
+            )?;
+            let reserved = self.elapsed();
+            let protocol = if tool { "tool" } else { "chat" };
+            let discovery = (Instant::now() + Duration::from_secs(10)).min(self.end);
+            let (mut session, reuse, key) =
+                channels.connect(tool, self.frame[protocol].clone(), &plan, discovery)?;
+            self.check()?;
+            session.send(&offer, discovery)?;
+            let accepted = session.receive(discovery, || self.check())?;
+            let challenge = accepted["challenge"]
+                .as_str()
+                .context("missing challenge")?;
+            ensure!(
+                crate::valid_id(challenge)
+                    && accepted
+                        == json!({"schema":format!("{protocol}.accept/1"),"challenge":challenge,"offer_sha":sha}),
+                "invalid acceptance"
+            );
+            self.check()?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let valid = Duration::from_secs(child.expires.try_into()?)
+                .saturating_sub(now)
+                .min(Duration::from_millis(call.timeout_ms.into()))
+                .min(self.end.saturating_duration_since(Instant::now()));
+            ensure!(valid.as_millis() > 0, supervision::Deadline);
+            let deadline = Instant::now() + valid;
+            let activation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
+                "challenge":challenge,"valid_ms":valid.as_millis(),"expires":child.expires,
+                "execution":self.authority.execute,"authority":child.authorization,"body":call.body});
+            let input = self.input;
+            let data = json!({"operation":op,"offer_sha":sha,"challenge":challenge,"adapter_pid":session.id(),
+                "valid_ms":valid.as_millis(),"discovery_us":self.elapsed()-reserved});
+            self.journal.admit("call_intent", data, || {
+                contact(input)?;
+                ensure!(
+                    governance::now()? < child.expires && Instant::now() < deadline,
+                    supervision::Deadline
+                );
+                session.send(
+                    &activation,
+                    deadline.min(Instant::now() + Duration::from_secs(1)),
+                )
+            })?;
+            let response = session.receive(deadline, || self.check())?;
+            let received = self.elapsed();
+            let result = agent::verify(&plan, &op, &call, &sha, response)?;
+            self.check()?;
+            let event = json!({"schema":"agent.observation/1","operation":op,"actor":plan.actor,"action":call.action,
+                "assignment":child.assignment,"destination":call.destination,"parameters_sha":call.parameters,
+                "offer_sha":sha,"result_sha":hash(result.text.as_bytes()),"service_us":result.elapsed,
+                "inference":result.chat,"tool_result":tool.then_some(&result.text),"revision":self.authority.revision,
+                "supervisor_us":[begin,invoked,reserved,received,self.elapsed()]});
+            self.journal.append("call_observed", event)?;
+            if reuse {
+                *(if tool {
+                    &mut channels.tool
+                } else {
+                    &mut channels.chat
+                }) = Some((key, session));
+            }
+            generated |= !tool;
+            message = json!({"seq":seq,"action":call.action,"result":result.text});
+        }
+        anyhow::bail!("too many calls")
+    }
+}
+
+pub(super) fn run(
+    frame: &Value,
+    budget: &mut Budget,
+    channels: &mut Channels,
+    input: &mpsc::Receiver<Value>,
+) -> Result<()> {
+    let plan = &budget.plan;
+    let dir: PathBuf = serde_json::from_value(frame["workspace"].clone())?;
+    let scope: Exchange = serde_json::from_value(frame["scope"].clone())?;
+    ensure!(
+        dir.is_absolute()
+            && plan.tool.is_some()
+            && plan.permits(&scope, governance::now()?)
+            && scope.module_sha == hash(&crate::evidence::bytes(&dir.join("executor.wasm"))?),
+        "invalid workload"
+    );
+    let mut journal = Journal::delegated(
+        &plan.parent,
+        &serde_json::from_value::<PathBuf>(frame["witness"].clone())?,
+    )?;
+    let harness = Session::private("__harness", &dir)?;
+    let challenge = crate::id();
+    journal.append("received",json!({"allocation":plan,"offer":digest(frame)?,"harness_pid":harness.id(),"supervisor_pid":std::process::id()}))?;
+    let accepted = json!({"challenge":challenge});
+    journal.append("accepted", json!({"digest":digest(&accepted)?}))?;
+    journal.reply(accepted)?;
+    let confirm = input.recv_timeout(Duration::from_secs(10))?;
+    let request: wire::Request = serde_json::from_value(confirm["request"].clone())?;
+    let authority: Authority = serde_json::from_value(confirm["authority"].clone())?;
+    let now = governance::now()?;
+    ensure!(
+        confirm["schema"] == "agent.activate/1"
+            && confirm["challenge"] == challenge
+            && confirm["scope"] == frame["scope"]
+            && [&authority.execute, &authority.tool, &authority.inference]
+                .into_iter()
+                .all(|d| crate::catalog::sha(d))
+            && authority.revision > 0
+            && authority.expires > now
+            && authority.expires <= now + 300
+            && request.binding.operation == plan.parent
+            && request.binding.run == plan.run
+            && scope.request_sha == digest(&request)?
+            && plan.permits(&scope, now),
+        "stale workload"
+    );
+    journal.append(
+        "dispatch_intent",
+        json!({"authority":authority,"request":scope.request_sha}),
+    )?;
+    let end = (budget.started + Duration::from_secs(300))
+        .min(Instant::now() + Duration::from_secs((authority.expires - now) as u64));
+    let mut work = Work {
+        input,
+        frame,
+        journal,
+        harness,
+        scope,
+        authority,
+        end,
+        started: budget.started,
+    };
+    let result = match work.trajectory(request, budget, channels) {
+        Ok(r) => r,
+        Err(err) => {
+            let reason = if err.is::<supervision::Deadline>() {
+                Failure::Deadline
+            } else {
+                Failure::Unconfirmed
+            };
+            json!({"failure":reason})
+        }
+    };
+    drop(work.harness);
+    let elapsed = budget.started.elapsed().as_micros();
+    work.journal.append(
+        "finished",
+        json!({"digest":digest(&result)?,"elapsed_us":elapsed,"failure":result.get("failure")}),
+    )?;
+    work.journal.reply(result)
+}

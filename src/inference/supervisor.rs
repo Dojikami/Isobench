@@ -1,7 +1,7 @@
 //! Independent, single-owner local supervisor. Its private control pipe
 //! carries authority from the installation writer, never from the guest.
-//! Every service effect requires both an unused unit of the assignment
-//! and a current one-use confirmation over the same protected channel.
+//! A trajectory delegates a bounded allocation once. Only the supervisor
+//! creates adapter activations. Standalone chat has a single controller grant.
 use super::*;
 use crate::installation::{Adapter, ToolAdapter};
 use std::{
@@ -14,24 +14,24 @@ use wire::commands::canonical;
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Allocation {
-    parent: String,
+    pub(super) parent: String,
     installation: String,
     generation: String,
-    run: String,
+    pub(super) run: String,
     caller: String,
     module_sha: String,
     actor: String,
     experiment: String,
     activity: String,
     pub(super) chat: crate::installation::Inference,
-    tool: Option<crate::installation::Tool>,
-    requests: u32,
-    calls: u32,
+    pub(super) tool: Option<crate::installation::Tool>,
+    pub(super) requests: u32,
+    pub(super) calls: u32,
     pub(super) limit: u32,
 }
 
 impl Allocation {
-    fn permits(&self, x: &Exchange, now: i64) -> bool {
+    pub(super) fn permits(&self, x: &Exchange, now: i64) -> bool {
         x.schema == "local.exchange/1"
             && x.installation == self.installation
             && x.generation == self.generation
@@ -168,6 +168,7 @@ impl Budget {
 
 mod journal;
 use journal::Journal;
+pub(crate) use journal::segment;
 pub use journal::{Checkpoint, verify_all, verify_operation};
 
 #[derive(Default)]
@@ -267,20 +268,27 @@ pub struct Pending {
     pub session: Session,
     pub cursor: Checkpoint,
     challenge: String,
-    pub offer: String,
 }
 pub fn prepare(
     store: &mut Store,
     allocation: &Allocation,
     scope: &Exchange,
     dir: &Path,
-) -> Result<Option<Pending>> {
-    let Some(runtime) = &mut store.runtime else {
-        return Ok(None);
+    install: &Installation,
+) -> Result<Pending> {
+    let mut session = if let Some(runtime) = &mut store.runtime {
+        runtime.channel(&store.root)?
+    } else {
+        std::fs::create_dir_all(store.root.join("supervisor"))?;
+        ensure!(
+            std::fs::symlink_metadata(store.root.join("supervisor"))?.is_dir(),
+            "invalid journal"
+        );
+        let mut session = Session::private("__supervisor", &store.root)?;
+        session.enable_cooperative_stop();
+        session
     };
-    let mut session = runtime.channel(&store.root)?;
-    let frame =
-        json!({"schema":"agent.assign/1","allocation":allocation,"scope":scope,"workspace":dir});
+    let frame = json!({"schema":"agent.assign/1","allocation":allocation,"scope":scope,"workspace":dir,"witness":store.history.witnesses().canonicalize()?,"chat":install.adapter,"tool":install.tool});
     let deadline = Instant::now() + Duration::from_secs(10);
     session.send(&frame, deadline)?;
     let reply = session.receive(deadline, || Ok(()))?;
@@ -291,19 +299,18 @@ pub fn prepare(
         .context("missing challenge")?
         .to_owned();
     ensure!(crate::valid_id(&challenge), "invalid challenge");
-    Ok(Some(Pending {
+    Ok(Pending {
         session,
         cursor,
-        offer,
         challenge,
-    }))
+    })
 }
 impl Pending {
-    pub fn activate(
+    pub(super) fn activate(
         &mut self,
         request: &wire::Request,
         scope: &Exchange,
-        authority: &str,
+        authority: &Authority,
     ) -> Result<()> {
         self.session.send(
             &json!({"schema":"agent.activate/1","challenge":self.challenge,"scope":scope,
@@ -313,12 +320,9 @@ impl Pending {
     }
 }
 
-struct Work {
-    journal: Journal,
-    harness: Session,
-    turn: u32,
-    next: wire::Output,
-}
+mod allocation;
+pub(super) use allocation::Authority;
+
 fn contact(input: &mpsc::Receiver<Value>) -> Result<()> {
     ensure!(
         matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -326,147 +330,38 @@ fn contact(input: &mpsc::Receiver<Value>) -> Result<()> {
     );
     Ok(())
 }
-impl Work {
-    fn start(frame: &Value, plan: &Allocation, input: &mpsc::Receiver<Value>) -> Result<Self> {
-        let dir: PathBuf = serde_json::from_value(frame["workspace"].clone())?;
-        let scope: Exchange = serde_json::from_value(frame["scope"].clone())?;
-        ensure!(
-            dir.is_absolute()
-                && plan.tool.is_some()
-                && plan.permits(&scope, governance::now()?)
-                && scope.module_sha == hash(&crate::evidence::bytes(&dir.join("executor.wasm"))?),
-            "invalid workload"
-        );
-        let mut journal = Journal::create(&plan.parent)?;
-        let mut harness = Session::private("__harness", &dir)?;
-        let challenge = crate::id();
-        journal.append("received",json!({"allocation":plan,"offer":digest(frame)?,"harness_pid":harness.id(),"supervisor_pid":std::process::id()}))?;
-        let accepted = json!({"challenge":challenge});
-        journal.append("accepted", json!({"digest":digest(&accepted)?}))?;
-        journal.reply(accepted)?;
-        let confirm = input.recv_timeout(Duration::from_secs(10))?;
-        let request: wire::Request = serde_json::from_value(confirm["request"].clone())?;
-        ensure!(
-            confirm["schema"] == "agent.activate/1"
-                && confirm["challenge"] == challenge
-                && confirm["scope"] == frame["scope"]
-                && confirm["authority"]
-                    .as_str()
-                    .is_some_and(crate::catalog::sha)
-                && request.binding.operation == plan.parent
-                && request.binding.run == plan.run
-                && scope.request_sha == digest(&request)?
-                && governance::now()? < scope.expires,
-            "stale workload"
-        );
-        journal.append(
-            "dispatch_intent",
-            json!({"authority":confirm["authority"],"request":scope.request_sha}),
-        )?;
-        contact(input)?;
-        harness.send(
-            &json!({"scope":scope,"request":request}),
-            Instant::now() + Duration::from_secs(10),
-        )?;
-        Ok(Self {
-            journal,
-            harness,
-            turn: 0,
-            next: wire::Output::Rejected,
-        })
-    }
-    fn next(&mut self, input: &mpsc::Receiver<Value>) -> Result<bool> {
-        let reply = self
-            .harness
-            .receive(Instant::now() + Duration::from_secs(10), || contact(input))?;
-        self.turn += 1;
-        ensure!(
-            self.turn <= 65 && reply["seq"] == self.turn,
-            "out of order turn"
-        );
-        self.next = serde_json::from_value(reply["output"].clone())?;
-        if !matches!(self.next, wire::Output::Tool(_) | wire::Output::Generate(_)) {
-            self.journal
-                .append("observed", json!({"digest":digest(&reply)?}))?;
-            self.journal.reply(reply)?;
-            return Ok(false);
-        }
-        let mut out = io::stdout().lock();
-        serde_json::to_writer(&mut out, &reply)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
-        Ok(true)
-    }
-}
 
 pub fn run() -> Result<()> {
     let input = control();
     let mut channels = Channels::default();
-    let mut budget: Option<Budget> = None;
-    let mut work: Option<Work> = None;
-    loop {
-        let start = if work.is_some() {
-            input.recv_timeout(Duration::from_secs(30))?
-        } else if let Ok(frame) = input.recv() {
-            frame
-        } else {
-            break;
+    while let Ok(start) = input.recv() {
+        let plan: Allocation = serde_json::from_value(start["allocation"].clone())?;
+        let mut budget = Budget {
+            plan,
+            requests: 0,
+            calls: 0,
+            started: Instant::now(),
         };
-        let allocation: Allocation = serde_json::from_value(start["allocation"].clone())?;
         if start["schema"] == "agent.assign/1" {
-            ensure!(work.is_none(), "unfinished workload");
-            let mut w = Work::start(&start, &allocation, &input)?;
-            budget = Some(Budget {
-                plan: allocation,
-                requests: 0,
-                calls: 0,
-                started: Instant::now(),
-            });
-            if w.next(&input)? {
-                work = Some(w);
-            }
+            allocation::run(&start, &mut budget, &mut channels, &input)?;
             continue;
         }
         let offer = &start["offer"];
-        let op = offer["operation"].as_str().context("operation required")?;
-        let tool = offer["schema"] == "tool.assign/1";
-        let protocol = if tool { "tool" } else { "chat" };
-        let sha = digest(offer)?;
-        let requested = if let Some(w) = &work {
-            let call = allocation
-                .call(w.next.clone())?
-                .context("invalid harness call")?;
-            ensure!(
-                call.parameters == offer["parameters_sha"] && (call.action == "tool") == tool,
-                "request substitution"
-            );
-            Some(call)
-        } else {
-            None
-        };
+        let allocation = &budget.plan;
         ensure!(
-            allocation.tool.is_some() == work.is_some(),
-            "no matching workload"
+            allocation.tool.is_none() && offer["operation"] == allocation.parent,
+            "unexpected call"
         );
-        if allocation.tool.is_none() {
-            ensure!(
-                work.is_none() && op == allocation.parent,
-                "invalid one-shot assignment"
-            );
-            budget = Some(Budget {
-                plan: allocation.clone(),
-                requests: 0,
-                calls: 0,
-                started: Instant::now(),
-            });
-        }
-        let b = budget.as_mut().context("missing budget")?;
-        ensure!(b.plan == allocation, "changed assignment");
-        b.reserve(offer, tool)?;
-        let mut journal = Journal::create(op)?;
+        let op = allocation.parent.clone();
+        let sha = digest(offer)?;
+        let protocol = "chat";
+        let allocation = allocation.clone();
+        budget.reserve(offer, false)?;
+        let b = &budget;
+        let mut journal = Journal::create(&op)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let (mut adapter, reuse, key) =
-            channels.connect(tool, start["adapter"].clone(), &allocation, deadline)?;
+            channels.connect(false, start["adapter"].clone(), &allocation, deadline)?;
         journal.append("received",json!({"allocation":allocation,"offer":sha,"actor":allocation.actor,
             "requests":b.requests,"calls":b.calls,"adapter_pid":adapter.id(),"supervisor_pid":std::process::id()}))?;
         let check = || contact(&input);
@@ -497,12 +392,7 @@ pub fn run() -> Result<()> {
                 && expires <= offer["exchange"]["expires"].as_i64().context("expiry")?,
             "invalid activation"
         );
-        if tool {
-            ensure!(
-                !body.is_empty() && body.len() <= 32768,
-                "invalid tool input"
-            )
-        } else {
+        {
             let request: Value = wire::decode(body.as_bytes())?;
             ensure!(
                 request["model"] == allocation.chat.model
@@ -537,29 +427,8 @@ pub fn run() -> Result<()> {
         };
         journal.append("observed", json!({"digest":digest(&value)?}))?;
         journal.reply(value.clone())?;
-        if let Some(mut w) = work.take() {
-            let call = requested.context("missing action")?;
-            let verified = agent::verify(&allocation, op, &call, &sha, value)?;
-            contact(&input)?;
-            ensure!(
-                governance::now()? < expires && b.started.elapsed() < Duration::from_secs(300),
-                "expired workload"
-            );
-            w.harness.send(
-                &json!({"seq":w.turn,"action":call.action,"result":verified.text}),
-                Instant::now() + Duration::from_secs(10),
-            )?;
-            if w.next(&input)? {
-                work = Some(w);
-            }
-        }
         if reuse {
-            let slot = if tool {
-                &mut channels.tool
-            } else {
-                &mut channels.chat
-            };
-            *slot = Some((key, adapter));
+            channels.chat = Some((key, adapter));
         }
     }
     Ok(())

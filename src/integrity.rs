@@ -116,10 +116,11 @@ impl History {
                 .context("outcome_unknown: changed integrity store")?
             {
                 let (key, ext) = name.split_once('.').context("invalid entry")?;
-                if kind == 3 {
+                if kind >= 3 {
                     crate::inference::supervisor::verify_operation(
                         db,
-                        self.archive.parent().context("no store")?,
+                        self.root(),
+                        &self.witnesses(),
                         key,
                     )?;
                     continue;
@@ -169,6 +170,12 @@ impl History {
             "outcome_unknown: head mismatch"
         );
         Ok(())
+    }
+    pub(crate) fn root(&self) -> &Path {
+        self.archive.parent().expect("installation")
+    }
+    pub(crate) fn witnesses(&self) -> PathBuf {
+        self.guard.join("allocations")
     }
     pub fn actor(&self) -> &str {
         &self.actor
@@ -301,6 +308,9 @@ impl History {
             binding_file.metadata()?.permissions().readonly(),
             "unprotected owner record"
         );
+        if fresh || matches!(access, Access::Resident(..)) {
+            fs::create_dir_all(guard.join("allocations"))?;
+        }
         let watch = if matches!(access, Access::Resident(..)) {
             Some((
                 db.pragma_query_value(None, "data_version", |row| row.get(0))?,
@@ -491,7 +501,7 @@ impl History {
             };
             ensure!(matches, "authority reference mismatch");
         }
-        crate::inference::supervisor::verify_all(db, root)?;
+        crate::inference::supervisor::verify_all(db, root, &h.witnesses())?;
         // Check for extra objects (including a later intent or checkpoint) before
         // writing anything. A valid prefix alone cannot authorize a repair.
         if let Access::Abandon(_, digest) = access {
@@ -499,7 +509,7 @@ impl History {
             let pin = canonical(&h.checkpoint_for(h.seq + 1, digest))?;
             ensure!(
                 crate::catalog::sha(digest)
-                    && count(&h.guard)? == 2 * n + 3
+                    && h.guard_count()? == 2 * n + 3
                     && count(&h.archive)? == n + usize::from(marker.is_some())
                     && marker.is_none_or(|m| m == pin),
                 "ambiguous unpublished intent"
@@ -636,7 +646,10 @@ impl History {
                 }
                 let name = item.file_name();
                 let name = name.to_str().context("invalid inventory")?;
-                if external && matches!(name, "access" | "owner.json") {
+                if external
+                    && (matches!(name, "access" | "owner.json")
+                        || (name == "allocations" && item.file_type()?.is_dir()))
+                {
                     continue;
                 }
                 let (n, ext) = name.split_once('.').context("unexpected object")?;
@@ -658,6 +671,9 @@ impl History {
         Ok(())
     }
 
+    fn guard_count(&self) -> Result<usize> {
+        Ok(count(&self.guard)? - usize::from(self.witnesses().is_dir()))
+    }
     fn inventory(&self, pending: Option<Publication>) -> Result<()> {
         let n = self.seq as usize;
         // Owner and access directory, one intent and one checkpoint per sequence. Only the
@@ -669,7 +685,7 @@ impl History {
             Some(Publication::Checkpointed) => (2 * n + 1, n + 1),
         };
         ensure!(
-            count(&self.guard)? == guard + 1 && count(&self.archive)? == archive,
+            self.guard_count()? == guard + 1 && count(&self.archive)? == archive,
             "uncovered history"
         );
         Ok(())

@@ -87,11 +87,12 @@ def measure(pairs, generations, resident=False):
                         if hashlib.sha256(body).hexdigest() != data["parameters_sha"]:
                             raise ValueError("unmatched request")
                         current.append((data["action"], body, result))
-                        begin, invoked, reserved, received, end = data["controller_us"]
+                        begin, invoked, reserved, received, end = data.get("supervisor_us", data.get("controller_us"))
                         row["calls"].append(dict(action=data["action"], revision=data["revision"],
                             decisions=checks[data["revision"]], start=begin, end=end, wasm=invoked-begin,
                             reserve=reserved-invoked, dispatch=received-reserved, settle=end-received,
-                            reacquire=sum(data["reacquire_us"]), service=data["service_us"]))
+                            clock="supervisor" if "supervisor_us" in data else "controller",
+                            reacquire=sum(data.get("reacquire_us", [])), service=data["service_us"]))
                     if replay and replay != current:
                         raise ValueError("trajectory drift")
                     replay = current

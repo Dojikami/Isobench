@@ -59,11 +59,10 @@ class Agent(AgentFixture):
         calls = state["agent_calls"]
         for call in calls[:count]:
             self.assertEqual(call["actor"], "coder")
-            self.assertLess(call["reserved_revision"], call["activated_revision"])
+            self.assertEqual(call["reserved_revision"], call["activated_revision"])
             self.assertLess(call["activated_revision"], call["observed_revision"])
-            self.assertEqual(len(call["controller_us"]), 4)
-            self.assertEqual(call["controller_us"], sorted(call["controller_us"]))
-            self.assertEqual(len(call["reacquire_us"]), 2)
+            self.assertIsNone(call["controller_us"])
+            self.assertIsNone(call["reacquire_us"])
             folder = self.journal / call["operation"]
             for field, name in (("offer_sha", "assign"), ("result_sha", "response")):
                 data = (folder / name).read_bytes()
@@ -222,14 +221,18 @@ class Agent(AgentFixture):
         with subprocess.Popen([*self.cmd, *self.run_agent], env=self.env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as p:
             self.assertTrue(self.server.discovered.wait(10))
-            active = self.show()["assignments"]
-            self.assertEqual([(a["state"], a["revision"]) for a in active],
-                             [("active", 2), ("closed", 4), ("issued", 1)])
+            view = self.show()
+            self.assertEqual(view["supervisor_allocation"]["last_event"], "reserved")
+            self.assertEqual(view["supervisor_allocation"]["sequence"], 7)
+            self.assertEqual(view["tool_budget"]["delegated"], 5)
+            self.assertEqual(view["inference_budget"]["available"], 0)
             self.policy("deny", "execute", self.e)
-            self.policy("allow", "execute", self.e)
-            self.assertEqual(self.show()["assignments"][0]["state"], "closing")
-            self.server.accept.set()
+            # Revocation closes admission immediately, even before the
+            # adapter responds. A new grant must not revive the old lease.
             self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+            self.policy("allow", "execute", self.e)
+            self.assertEqual(self.show()["assignments"][0]["state"], "closed")
+            self.server.accept.set()
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.show()["inference_calls"][0]["allocation"], "returned")
         self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "revoked")
@@ -469,7 +472,7 @@ adapter["run"](*sys.argv[4:])
             try:
                 self.assertTrue(ready.exists())
                 view = self.show()
-                self.assertEqual([a["state"] for a in view["assignments"]], ["active", "issued"])
+                self.assertEqual(view["supervisor_allocation"]["last_event"], "reserved")
                 self.cli("experiment", "cancel", self.e)
             finally:
                 proceed.touch()

@@ -142,6 +142,9 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
             }
         }
     }
+    if schema >= 908 && v.get("tool_budget").is_some() {
+        crate::inference::agent::show_allocation(store, key, &mut v)?;
+    }
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation
         JOIN activities a ON a.id=o.activity WHERE a.experiment=? AND b.evidence IS NULL ORDER BY b.rowid",key)?);
@@ -152,7 +155,8 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         "SELECT id,deliverable,state FROM activities WHERE experiment=? AND required AND state IN ('pending','running','finalizing') ORDER BY rowid",
         key
     )?);
-    v["accounting"] = if v["obligations"].as_array().is_some_and(|o| !o.is_empty())
+    v["accounting"] = if v.get("supervisor_allocation").is_some()
+        || v["obligations"].as_array().is_some_and(|o| !o.is_empty())
         || v.get("tool_budget").is_some_and(|b| b["committed"] != 0)
         || v.get("inference_budget")
             .is_some_and(|b| b["committed"] != 0)
