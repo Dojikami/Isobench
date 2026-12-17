@@ -15,6 +15,8 @@ use wire::commands::canonical;
 #[serde(deny_unknown_fields)]
 pub struct Allocation {
     pub(super) parent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workload_sha: Option<String>,
     installation: String,
     generation: String,
     pub(super) run: String,
@@ -87,6 +89,7 @@ impl Allocation {
         };
         Ok(Self {
             parent: parent.into(),
+            workload_sha: r.definition.pins.workload_sha.clone(),
             installation: scope.installation.clone(),
             generation: scope.generation.clone(),
             run: r.run.clone(),
@@ -288,7 +291,7 @@ pub fn prepare(
         session.enable_cooperative_stop();
         session
     };
-    let frame = json!({"schema":"agent.assign/1","allocation":allocation,"scope":scope,"workspace":dir,"witness":store.history.witnesses().canonicalize()?,"chat":install.adapter,"tool":install.tool});
+    let frame = json!({"schema":"agent.assign/1","allocation":allocation,"scope":scope,"workspace":dir,"workload":install.workload,"witness":store.history.witnesses().canonicalize()?,"chat":install.adapter,"tool":install.tool});
     let deadline = Instant::now() + Duration::from_secs(10);
     session.send(&frame, deadline)?;
     let reply = session.receive(deadline, || Ok(()))?;
@@ -443,6 +446,7 @@ mod tests {
         let now = governance::now()?;
         let plan = Allocation {
             parent: crate::id(),
+            workload_sha: None,
             installation: crate::id(),
             generation: "1".into(),
             run: crate::id(),

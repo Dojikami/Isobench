@@ -67,7 +67,7 @@ pub struct Evidence {
     elapsed_us: Option<i64>,
 }
 
-pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Result<Evidence> {
+pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) -> Result<Evidence> {
     // The writer excludes new launches. A concurrent supervisor awaiting
     // its cancelled client must finish cleanup before we inspect status.
     let _guard = supervisor_lock(store)?;
@@ -104,18 +104,12 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
         .optional()?
         .context("reconciliation_unavailable")?;
     let record = store.load(&run)?;
-    ensure!(
-        record.definition.pins == install.pins,
-        "installation_changed"
-    );
+    let pins = &record.definition.pins;
+    let channel = || Installation::status_channel(profile, pins, tool);
     if tool {
-        let pin = install.pins.tool.as_ref().context("missing tool binding")?;
-        let a = install.tool.as_ref().context("missing tool adapter")?;
-        ensure!(
-            adapter == pin.destination && &a.pin()? == pin,
-            "installation_changed"
-        );
-        let value = status(Session::start(&a.program, &a.args)?, "tool", op, &offer)?;
+        let pin = pins.tool.as_ref().context("missing tool binding")?;
+        ensure!(adapter == pin.destination, "installation_changed");
+        let value = status(channel()?, "tool", op, &offer)?;
         ensure!(
             value != json!({"schema":"tool.unknown/1","offer_sha":offer}),
             "tool_evidence_unavailable"
@@ -170,7 +164,7 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
         .as_ref()
         .context("missing binding")?;
     ensure!(adapter == pin.adapter_sha, "installation_changed");
-    let value = status(start(install, pin)?, "chat", op, &offer)?;
+    let value = status(channel()?, "chat", op, &offer)?;
     ensure!(
         value != json!({"schema":"chat.unknown/1","offer_sha":offer}),
         "inference_evidence_unavailable"

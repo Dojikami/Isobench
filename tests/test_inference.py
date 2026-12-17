@@ -545,3 +545,37 @@ else:
         self.cli("experiment", "cancel", self.e)
         self.assertEqual(self.show()["inference_calls"], [])
         self.assertEqual(self.server.paths, [])
+
+class RetiredChannel(ServiceFixture):
+    def test_retired_adapter_uses_fixed_observer(self):
+        observer = ADAPTER.with_name("archive.py")
+        inventory = self.root / "inventory.json"
+        with tempfile.TemporaryDirectory(dir=self.root) as launch:
+            key = Path(launch) / "binding"
+            key.write_text("fixture")
+            self.binding["inference"]["dependencies"].append(str(key))
+            self.binding["observer"] = dict(program=sys.executable,
+                args=["-I", "-B", str(observer), str(self.journal), str(inventory)],
+                dependencies=[str(observer), str(ADAPTER), str(ADAPTER.with_name("tool.py"))])
+            op = self.hold_reply(True)
+            files = {p.relative_to(self.journal).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                     for p in (self.journal / op).iterdir()}
+            self.assertIn(op + "/sent", files)
+            self.assertIn(op + "/headers", files)
+        self.assertFalse(key.exists())
+        args = ("experiment", "reconcile", self.e, op)
+        original = self.profile.read_bytes()
+        self.binding["observer"]["args"].append("different")
+        self.profile.write_text(json.dumps(self.binding))
+        self.cli(*args, error="installation_changed")
+        self.profile.write_bytes(original)
+        inventory.write_text("{}")
+        self.cli(*args, error="adapter disconnected")
+        self.assertEqual(self.show()["inference_calls"][0]["slot"], "held")
+        inventory.write_text(json.dumps(files))
+        cmd = [*args, "--command-id", "9"*32]
+        self.assertEqual(self.cli(*cmd), self.cli(*cmd))
+        self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
+        self.assertEqual(self.show()["runs"][0]["state"], "cancelled")
+        self.assertEqual(len(self.server.requests), 1)
+        self.cli("integrity")

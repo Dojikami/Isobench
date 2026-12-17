@@ -272,3 +272,69 @@ flag.write_text("escaped")
         self.assertEqual(state["agent_calls"][0]["tool_slot"], "held")
         self.assertFalse(self.server.requests)
         self.cli("integrity")
+
+    def test_supervisor_loss_does_not_repeat_dispatch(self):
+        import os
+        import signal
+        self.start(2)
+        self.server.release.clear()
+        client = self.background(*self.run_agent)
+        self.assertTrue(self.server.post.wait(10))
+        view = self.show()
+        allocation = view["supervisor_allocation"]
+        self.assertEqual(allocation["last_event"], "call_intent")
+        self.assertEqual(view["inference_budget"]["committed"], 1)
+        path = self.home / "supervisor" / (allocation["operation"] + ".log")
+        raw = path.read_bytes()
+        first = json.loads(raw[4:4+int.from_bytes(raw[:4], "big")])
+        self.assertEqual(first["operation"], allocation["operation"])
+        supervisor = first["data"]["supervisor_pid"]
+        self.assertNotIn(supervisor, (self.controller.pid, os.getpid()))
+        os.kill(supervisor, signal.SIGTERM)
+        self.assertEqual(client.wait(8), 0)
+        self.server.release.set()
+        self.stop()
+        self.serve()
+        self.cli(*self.resume, "--steps", "1")
+        v = self.show()
+        self.assertEqual(v["tool_budget"]["consumed"], 1)
+        self.assertEqual(v["inference_budget"]["committed"], 1)
+        self.assertEqual(v["inference_calls"][0]["slot"], "held")
+        self.assertEqual(v["inference_calls"][0]["operation"], allocation["latest_call"])
+        self.assertEqual(len(self.server.requests), 1)
+        self.cli(*self.run_agent, error="inference_capacity_unavailable")
+        self.cli("integrity")
+
+    def test_stale_allocation_witness_blocks_cold_recovery(self):
+        self.start()
+        self.cli(*self.run_agent)
+        op = self.show()["agent_calls"][0]["parent"]
+        self.stop()
+        witness = self.root / "checkpoints" / "allocations" / (op + ".log")
+        witness.write_bytes(witness.read_bytes()[:-65] + b"!")
+        result = subprocess.run([*self.offline, "integrity"], env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"allocation journal gap", result.stderr)
+
+    def test_guest_harness(self):
+        import shutil
+        from pathlib import Path
+        node = shutil.which("node")
+        harness = self.module.with_name("isobench_supervision.wasm")
+        if not node or not harness.exists():
+            self.skipTest("requires Node and the portable harness build")
+        bridge = Path(__file__).resolve().parents[1] / "adapters" / "workload.mjs"
+        def sha(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        self.binding["workload"] = dict(program=node, harness=str(harness), bridge=str(bridge),
+            dependencies=[str(self.module)], args=[str(bridge), str(harness), sha(harness),
+                                                  str(self.module), sha(self.module)])
+        self.start(2)
+        self.cli(*self.run_agent)
+        self.cli(*self.resume, "--steps", "3")
+        self.assertEqual(self.cli("show", self.run_id)["assessment"], [["latest", "pass"]])
+        self.assertEqual(len(self.show()["agent_calls"]), 6)
+        self.binding["workload"]["args"][-1] = "0"*64
+        self.profile.write_text(json.dumps(self.binding))
+        self.cli(*self.run_agent, error="installation_changed")
+        self.assertEqual(len(self.server.requests), 3)

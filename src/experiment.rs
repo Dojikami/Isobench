@@ -307,7 +307,7 @@ fn accept(
                 store,
                 experiment.as_str(),
                 operation.as_str(),
-                &load()?,
+                profile.context("installation_required")?,
             )?);
             None
         }
@@ -533,6 +533,8 @@ mod tests {
             pins: Pins {
                 inference: None,
                 tool: None,
+                workload_sha: None,
+                observer_sha: None,
                 contract: "method/1".into(),
                 mechanism: crate::installation::Mechanism::RestrictedWasm,
                 method: plan.method.clone(),

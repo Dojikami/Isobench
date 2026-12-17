@@ -25,6 +25,8 @@ struct Profile {
     reviews: Vec<Link>,
     inference: Option<Adapter>,
     tool: Option<ToolAdapter>,
+    workload: Option<Workload>,
+    observer: Option<Observer>,
 }
 
 /// A trusted operator-installed command. Only a digest of the private
@@ -89,6 +91,55 @@ fn dependencies(program: &Path, args: &[String], files: &[PathBuf]) -> Result<Ve
     }
     Ok(hashes)
 }
+/// Operator-provided private pipe to an isolated assignment. The launcher,
+/// bridge and harness bytes are all bound before any role data is sent.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workload {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub harness: PathBuf,
+    pub bridge: PathBuf,
+    dependencies: Vec<PathBuf>,
+}
+/// A separately pinned, status-only channel survives retirement of the
+/// workload launcher. It cannot be selected after a dispatch is lost.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observer {
+    program: PathBuf,
+    args: Vec<String>,
+    dependencies: Vec<PathBuf>,
+}
+impl Observer {
+    fn pin(&self) -> Result<String> {
+        digest(&(
+            "observer/1",
+            self,
+            dependencies(&self.program, &self.args, &self.dependencies)?,
+        ))
+    }
+}
+
+impl Workload {
+    pub fn pin(&self) -> Result<String> {
+        let files = dependencies(&self.program, &self.args, &self.dependencies)?;
+        ensure!(
+            self.harness.is_absolute() && self.bridge.is_absolute(),
+            "invalid workload path"
+        );
+        digest(&(
+            "workload/1",
+            self,
+            files,
+            self.runtime()?,
+            hash(&evidence::bytes(&self.bridge)?),
+        ))
+    }
+    pub fn runtime(&self) -> Result<String> {
+        Ok(hash(&evidence::bytes(&self.harness)?))
+    }
+}
 impl ToolAdapter {
     pub fn pin(&self) -> Result<Tool> {
         let hashes = dependencies(&self.program, &self.args, &self.dependencies)?;
@@ -140,9 +191,25 @@ pub struct Pins {
     pub inference: Option<Inference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<Tool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_sha: Option<String>,
 }
 impl Pins {
     pub fn validate(&self) -> Result<()> {
+        if let Some(hash) = &self.observer_sha {
+            ensure!(
+                self.inference.is_some() && crate::catalog::sha(hash),
+                "invalid observer pin"
+            );
+        }
+        if let Some(hash) = &self.workload_sha {
+            ensure!(
+                self.tool.is_some() && crate::catalog::sha(hash),
+                "invalid workload pin"
+            );
+        }
         if let Some(t) = &self.tool {
             ensure!(
                 self.inference.is_some()
@@ -182,11 +249,38 @@ pub struct Installation {
     pub pins: Pins,
     pub adapter: Option<Adapter>,
     pub tool: Option<ToolAdapter>,
+    pub workload: Option<Workload>,
     modules: BTreeMap<Role, PathBuf>,
     reviews: Vec<Link>,
     root: PathBuf,
 }
 impl Installation {
+    pub fn status_channel(
+        path: &Path,
+        original: &Pins,
+        tool: bool,
+    ) -> Result<supervision::adapter::Session> {
+        use supervision::adapter::Session;
+        if let Some(pin) = &original.observer_sha {
+            let profile: Profile = wire::decode(&evidence::bytes(path)?)?;
+            let obs = profile.observer.context("missing original observer")?;
+            ensure!(
+                profile.schema == "installation/2" && &obs.pin()? == pin,
+                "installation_changed"
+            );
+            return Session::start(&obs.program, &obs.args);
+        }
+        let install = Self::load(path)?;
+        ensure!(&install.pins == original, "installation_changed");
+        if tool {
+            let a = install.tool.context("missing tool adapter")?;
+            Session::start(&a.program, &a.args)
+        } else {
+            let a = install.adapter.context("missing adapter")?;
+            Session::start(&a.program, &a.args)
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let profile: Profile = wire::decode(&evidence::bytes(path)?)?;
         ensure!(
@@ -202,6 +296,8 @@ impl Installation {
         }
         let pins = Pins {
             inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,
+            observer_sha: profile.observer.as_ref().map(Observer::pin).transpose()?,
+            workload_sha: profile.workload.as_ref().map(Workload::pin).transpose()?,
             tool: profile.tool.as_ref().map(ToolAdapter::pin).transpose()?,
             contract: profile.contract,
             mechanism: profile.mechanism,
@@ -215,6 +311,7 @@ impl Installation {
             pins,
             adapter: profile.inference,
             tool: profile.tool,
+            workload: profile.workload,
             modules,
             reviews: profile.reviews,
             root: root.to_owned(),

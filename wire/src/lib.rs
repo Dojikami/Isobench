@@ -1,7 +1,7 @@
 //! Logical method messages. The guest macro below implements one transport.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "harness"))]
 pub mod authority;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "harness"))]
 pub mod commands;
 mod decode;
 use anyhow::{Result, ensure};

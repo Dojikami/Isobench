@@ -1,8 +1,10 @@
 //! The trusted child interprets one module. Only the request and linear memory
 //! cross the boundary. No WASI, native plugins, inherited role handles or imports.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod adapter;
 pub mod harness;
 use anyhow::{Context, Result, ensure};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     env,
     io::{self, Read, Seek, Write},
@@ -11,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
-use wire::{MESSAGE, Output, Reply, Request};
+use wire::MESSAGE;
+#[cfg(not(target_arch = "wasm32"))]
+use wire::{Output, Reply, Request};
 
 const MODULE_MAX: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
@@ -22,8 +26,10 @@ impl std::fmt::Display for Deadline {
     }
 }
 impl std::error::Error for Deadline {}
+#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn interpret(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
     let (engine, module) = compile(code)?;
     invoke(&engine, &module, input)
@@ -70,6 +76,7 @@ fn invoke(engine: &Engine, module: &Module, input: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Hidden child entry point. Never interpret file paths or commands from stdin.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn child() -> Result<()> {
     let mut src = io::stdin().lock();
     let mut header = [0; 4];
@@ -103,6 +110,7 @@ pub fn child() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn now() -> Result<i64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -112,6 +120,7 @@ fn now() -> Result<i64> {
 
 /// The parent pins the envelope on a private one-child channel. Neither
 /// the envelope nor controller authority is visible inside the module.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn launch_bound(
     code: &[u8],
     req: &Request,
@@ -123,12 +132,14 @@ pub fn launch_bound(
 }
 
 /// Run only bytes loaded and digest-checked from the operator binding.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
     let data = exchange(code, &serde_json::to_vec(req)?, &[])?;
     let reply: Reply = wire::decode(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
     req.verify(reply)
 }
 /// Check the interface in a disposable process before supplying any role data.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect(code: &[u8], method: &str) -> Result<()> {
     ensure!(
         exchange(code, &[], &[])? == method.as_bytes(),
@@ -137,6 +148,7 @@ pub fn inspect(code: &[u8], method: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn exchange(code: &[u8], body: &[u8], scope: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         code.len() <= MODULE_MAX && body.len() <= MESSAGE,

@@ -183,7 +183,22 @@ pub(super) fn run(
         &plan.parent,
         &serde_json::from_value::<PathBuf>(frame["witness"].clone())?,
     )?;
-    let harness = Session::private("__harness", &dir)?;
+    let harness = if let Some(pin) = &plan.workload_sha {
+        let binding: crate::installation::Workload =
+            serde_json::from_value(frame["workload"].clone())?;
+        ensure!(&binding.pin()? == pin, "workload changed");
+        let channel = Session::start(&binding.program, &binding.args)?;
+        let ready = channel.receive(Instant::now() + Duration::from_secs(8), || contact(input))?;
+        ensure!(
+            ready
+                == json!({"schema":"workload.ready/1","harness":binding.runtime()?,"executor":scope.module_sha}),
+            "wrong workload"
+        );
+        channel
+    } else {
+        ensure!(frame["workload"].is_null(), "unbound workload");
+        Session::private("__harness", &dir)?
+    };
     let challenge = crate::id();
     journal.append("received",json!({"allocation":plan,"offer":digest(frame)?,"harness_pid":harness.id(),"supervisor_pid":std::process::id()}))?;
     let accepted = json!({"challenge":challenge});

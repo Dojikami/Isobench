@@ -10,6 +10,8 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     let pins = Pins {
         inference: None,
         tool: None,
+        workload_sha: None,
+        observer_sha: None,
         contract: "method/1".into(),
         mechanism: installation::Mechanism::RestrictedWasm,
         method: method.clone(),

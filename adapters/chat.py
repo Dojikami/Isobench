@@ -97,14 +97,18 @@ def save(path, data):
             os.close(fd)
 
 
-def exchange(address, port, timeout, body=None):
+def exchange(address, port, timeout, body=None, trace=None):
     conn = http.client.HTTPConnection(address, port, timeout=timeout)
     try:
         if body is None:
             conn.request("GET", "/v1/models")
         else:
             conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        if trace:
+            trace("sent")
         res = conn.getresponse()
+        if trace:
+            trace("headers", res.status)
         require(res.status == 200 and res.headers.get_content_type() == "application/json")
         data = res.read(1048577)
         require(len(data) <= 1048576 and not res.length)
@@ -228,8 +232,15 @@ def handle(raw, address, port, destination, model, journal):
         require(set(offer) == {"schema", "operation", "offer_sha"})
         send(status(root, op, offer["offer_sha"]))
         return
+    # These are local transport milestones, never service receipts.
+    started = time.monotonic_ns()
+
+    def trace(phase, status=None):
+        save(root / phase, encode(dict(phase=phase, elapsed_us=(time.monotonic_ns()-started)//1000,
+                                       status=status)))
+
     def discover(folder):
-        models = exchange(address, port, 5)
+        models = exchange(address, port, 5, trace=lambda stage, code=None: trace("discovery_" + stage, code))
         save(folder / "models", models)
         require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
 
@@ -246,7 +257,10 @@ def handle(raw, address, port, destination, model, journal):
     def interrupt():
         while not done.wait(0.02):
             if disconnected.is_set() or time.monotonic() >= deadline:
-                os._exit(1)
+                try:
+                    trace("disconnected" if disconnected.is_set() else "lease_expired")
+                finally:
+                    os._exit(1)
 
     monitor = threading.Thread(target=interrupt, daemon=True)
     monitor.start()
@@ -254,8 +268,11 @@ def handle(raw, address, port, destination, model, journal):
         timeout = deadline - time.monotonic()
         require(timeout > 0 and not disconnected.is_set())
         start = time.monotonic_ns()
-        data = exchange(address, port, timeout, body)
+        data = exchange(address, port, timeout, body, trace)
         elapsed = (time.monotonic_ns() - start) // 1000
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        trace("exchange_error", type(exc).__name__)
+        raise
     finally:
         done.set()
         monitor.join()
