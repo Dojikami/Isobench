@@ -564,8 +564,12 @@ class RetiredChannel(ServiceFixture):
             op = self.hold_reply(True)
             files = {p.relative_to(self.journal).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                      for p in (self.journal / op).iterdir()}
-            self.assertIn(op + "/sent", files)
-            self.assertIn(op + "/headers", files)
+            trace = json.loads((self.journal / op / "trace").read_bytes())
+            self.assertEqual(trace["operation"], op)
+            phases = {event["phase"]: event for event in trace["events"]}
+            self.assertEqual(phases["headers"]["status"], 200)
+            self.assertLessEqual(phases["sent"]["elapsed_us"], phases["headers"]["elapsed_us"])
+            self.assertIn("receipt_saved", phases)
         self.assertFalse(key.exists())
         args = ("experiment", "reconcile", self.e, op)
         original = self.profile.read_bytes()
@@ -583,3 +587,63 @@ class RetiredChannel(ServiceFixture):
         self.assertEqual(self.show()["runs"][0]["state"], "cancelled")
         self.assertEqual(len(self.server.requests), 1)
         self.cli("integrity")
+
+
+class TransportTiming(unittest.TestCase):
+    def test_no_persistence_in_exchange_even_with_slow_storage(self):
+        import runpy
+        from unittest.mock import patch
+        adapter = runpy.run_path(str(ADAPTER))
+        env = adapter["handle"].__globals__
+        op = "b" * 32
+        model = "fixture"
+        offer = dict(operation=op, schema="chat.assign/1", max_tokens=64, model=model, parameters_sha="e"*64)
+        body = adapter["encode"](dict(model=model, max_tokens=64, temperature=0, stream=False,
+                                      messages=[dict(role="user", content="pass")]))
+        clock = [0]
+        files = {}
+        def save(path, data):
+            clock[0] += 100_000_000
+            self.assertNotIn(path.name, files)
+            files[path.name] = data
+        def activate(*args):
+            args[-1](Path("fixture"))
+            return body, "c"*64, b"intent", time.monotonic()+3
+        def exchange(*args, trace=None):
+            if trace:
+                result = dict(data=[dict(id=model)])
+            else:
+                self.assertIn("dispatch_intent", files)
+                trace = args[-1]
+                result = dict(model=model, id="reply", usage=dict(prompt_tokens=1,completion_tokens=2),
+                              choices=[dict(message=dict(role="assistant", content="ok"),finish_reason="stop")])
+            trace("sent")
+            clock[0] += 800_000
+            trace("headers", 200)
+            self.assertNotIn("trace", files)
+            return adapter["encode"](result)
+        with patch.dict(env, save=save, activate=activate, exchange=exchange, send=lambda value: None), \
+             patch.object(time, "monotonic_ns", side_effect=lambda: clock[0]), patch.object(os,"umask"):
+            adapter["handle"](adapter["encode"](offer),"127.0.0.1",1,"fixture",model,"fixture")
+        self.assertEqual(json.loads(files["finished"])["observation"]["elapsed_us"],800)
+        self.assertEqual(json.loads(files["trace"])["events"][-1]["phase"],"receipt_saved")
+
+    def test_exchange_failure_keeps_diagnostics(self):
+        import runpy
+        from unittest.mock import patch
+        adapter = runpy.run_path(str(ADAPTER))
+        env = adapter["handle"].__globals__
+        op = "d" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / op
+            dest.mkdir()
+            def fail(*args, trace):
+                trace("sent")
+                raise TimeoutError
+            with patch.dict(env, exchange=fail, activate=lambda *a: a[-1](dest)), patch.object(os,"umask"):
+                with self.assertRaises(TimeoutError):
+                    adapter["handle"](adapter["encode"](dict(operation=op,schema="chat.assign/1")),
+                                      "127.0.0.1",1,"fixture","model",tmp)
+            events = json.loads((dest / "trace").read_bytes())["events"]
+            self.assertEqual([e["phase"] for e in events],["discovery_start","discovery_sent"])
+            self.assertFalse((dest / "dispatch_intent").exists())

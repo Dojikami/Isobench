@@ -124,9 +124,9 @@ body digest and local reservation. The supervisor checks these and the active
 permissions before sending a body. Only validated results reach the harness.
 
 During execution, `supervisor_allocation` identifies the parent, most recent
-call and last witnessed event. `delegated` units are already unavailable to
-other callers. The budget view also counts locally consumed and committed
-units. The controller imports all child records at the parent transition,
+call and last witnessed event. The `committed` total includes unused
+`delegated` shares and `in_flight` calls. Subtract consumed and committed
+from allocated to recover the available balance. Never subtract subsets twice. The controller imports all child records at the parent transition,
 including any call that still needs a status lookup. Authorization is indexed
 on the parent. Follow `agent_calls.parent` and the shared authorization revision
 to find it.
@@ -158,10 +158,14 @@ of its application-level result.
   Pre-activation failure returns the reservation. Unconfirmed activated
   effects keep their commitments. Use [late inference reconciliation](inference.md#reconcile-a-terminal-run)
   with the **child** ID. A late reply cannot change the submitted artifact.
-- The parent is responsible for the local harness. It passes through Closing
-  to Closed when that work ends. Each child owns its separate obligations.
-  A revoked parent stays closed to new work even if access is restored
-  while an offer is in flight. Resolving a child cannot reopen the parent.
+- A fence stops admission. The execution assignment can remain Closing
+  after the run ends. A local private harness can be confirmed stopped
+  through its OS process handle. A remote client exit, terminal submission,
+  lease expiry or settled child cannot prove cessation of a guest workload.
+  A subsequent grant never reopens a fenced assignment. Reassessment
+  revalidates the previous path first, then considers independent paths.
+  A shorter replacement ends the existing allocation. The original
+  deadline still limits the supervisor if a longer path becomes available.
 - The Wasm assessor and checker compare the observed development rows for
   the submitted query with the key. The independent Python audit checks
   journal responses, actions, submission and that calculation without
@@ -212,6 +216,31 @@ The controller preserves established facts, deduplicates reports and closes
 the assignment once all three obligations are resolved. Late status leaves
 the original run, findings, method record and evaluation intact.
 
+### Check delegated authority and parent cessation
+
+Use `governance affected --grant ID --revision REV` or `--policy REV`
+to inspect the indexed decision and its matching child operations.
+`provenance` distinguishes the allocating decision from later reassessments
+of the same action and destination. A reassessment can deny authority.
+It does not authorize a completed call retroactively. The journal projects
+pending calls until the controller imports their actual assignment,
+operation and reconciliation states. Historical directly authorized calls
+keep their original decisions.
+
+An installation may bind a trusted status-only observer before planning.
+For a Closing execution assignment use `experiment reconcile EXP PARENT`.
+The observer receives `execution.status/1` with `operation`, `assignment`,
+`ownership`, `run` and `request_sha`. It must independently establish
+cessation for that exact identity. Its `execution.ceased/1` response
+echoes the fields and adds the SHA-256 of the protected source as
+`source_sha` and a verified `terminal`. Only a previously completed
+operation can confirm `completed`. Unconfirmed operations can report
+`failed` or `cancelled`. The command records the evidence and closes the
+parent without changing the run or any child effect. No operator-supplied
+status or substitution of observers is supported. The example adapter
+archive alone cannot attest guest cessation. Keep the obligation open
+without a qualified source. No successor transfer is implemented.
+
 ### Stop and preserve evidence
 
 On cancellation, revocation or lease expiry, the local supervisor closes
@@ -255,7 +284,10 @@ fallback. Omitting the binding selects the local restricted process.
 
 Both hosts run the same Rust loop and Wasmi interpreter. Only the Rust
 harness is instantiated by the portable host. Fresh inner method instances
-retain the memory, fuel and import restrictions. The peer receives neither
+retain the memory, fuel and import restrictions. The supervisor checks the controller's time bounds before admission.
+The portable harness validates the scope with that admission time.
+Guest wall time cannot grant authority or prolong the supervisor lease.
+The peer receives neither
 service credentials nor assessment inputs. A ready frame or closed pipe
 cannot establish remote process termination. Check the guest externally.
 
@@ -317,3 +349,14 @@ Use `--resident` to include supervisor and adapter reuse. One-shot agent
 execution reacquires the writer once for the trajectory. The standalone
 chat path still commits its own one-call activation. Explicit full verification
 is timed separately. Keep measurements and operational records private.
+
+[The three-arm control](../tools/measure_matched.py) runs from the release
+under test. Use `python -I -B tools/measure_matched.py agent --pairs 12` or
+replace `agent` with `chat`. It rotates all six orders. The persistent
+direct arm reuses its Python process while repeating discovery, HTTP
+connections and the same isolated SQL worker launches. The cold arm
+starts a fresh interpreter per call. The original two-arm drivers retain
+their historical definitions. Compare signed differences within a sample.
+Inventory snapshots include the database and sidecars, checkpoints,
+records, recovery, supervisor and adapter trees. Changes in file sizes
+are not physical I/O counts.

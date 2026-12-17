@@ -264,3 +264,22 @@ assessment separately. Record the paired difference and spread. Variation
 in transport startup and service latency remains part of the comparison.
 Keep deployment identities, workload data, raw journals, measurements and
 the operational review private as described in [CONTRIBUTING](../CONTRIBUTING.md).
+
+### Transport measurements
+
+The chat adapter persists intent before sending a generation request.
+It samples discovery, send completion, response headers and body timing in
+memory and writes one `transport/1` trace after receipt or on a controlled
+error. A hard kill may leave no diagnostic trace. Missing diagnostics
+cannot establish prevention. The saved result and status checks remain
+independent of this trace. Reported generation time includes the HTTP
+exchange through body receipt and connection close. It excludes discovery,
+intent, response and trace writes. Earlier adapters timed synchronous
+phase writes inside the exchange. Keep the original method with each
+observation.
+
+For a migrated held reservation with a missing resource column, an
+operation-specific availability report must still match the frozen
+destination, original call or tool budget, offer, request and installed
+status route. A verified release changes capacity only. Settlement and
+terminal evidence remain separate.

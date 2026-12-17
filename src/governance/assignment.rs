@@ -204,12 +204,11 @@ pub fn affected(
         "permitted_at_revision":r.get::<_,bool>(6)?,"state":r.get::<_,String>(7)?,
         "operation":r.get::<_,String>(8)?,"reconciliation":r.get::<_,String>(9)?,"last_decision_permitted":r.get::<_,bool>(10)?,"operation_state":r.get::<_,String>(11)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let delegated = crate::storage::version(db)? >= 908;
     let mut decisions = Vec::new();
     for decision in rows {
         decisions.push(decision.clone());
-        if matches!(decision["action"].as_str(), Some("tool" | "inference"))
-            && crate::storage::version(db)? >= 908
-        {
+        if matches!(decision["action"].as_str(), Some("tool" | "inference")) && delegated {
             project_children(store, &decision, &mut decisions)?;
         }
     }

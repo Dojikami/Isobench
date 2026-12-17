@@ -232,19 +232,36 @@ def handle(raw, address, port, destination, model, journal):
         require(set(offer) == {"schema", "operation", "offer_sha"})
         send(status(root, op, offer["offer_sha"]))
         return
-    # These are local transport milestones, never service receipts.
+    # Record phases in memory. Persist once outside the measured HTTP
+    # interval, including on controlled failures. An abrupt process loss
+    # can lose diagnostics, never the pre-dispatch intent.
     started = time.monotonic_ns()
+    events = []
 
     def trace(phase, status=None):
-        save(root / phase, encode(dict(phase=phase, elapsed_us=(time.monotonic_ns()-started)//1000,
-                                       status=status)))
+        events.append(dict(phase=phase, elapsed_us=(time.monotonic_ns()-started)//1000, status=status))
 
+    def flush():
+        if events:
+            save(root / "trace", encode(dict(schema="transport/1", operation=op, events=events)))
+
+    try:
+        result = request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush)
+    finally:
+        flush()
+    send(result)
+
+
+def request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush):
     def discover(folder):
+        trace("discovery_start")
         models = exchange(address, port, 5, trace=lambda stage, code=None: trace("discovery_" + stage, code))
+        trace("discovery_complete")
         save(folder / "models", models)
         require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
 
     body, digest, raw, deadline = activate(raw, offer, journal, destination, model, discover)
+    trace("activated")
     request = decode(body)
     prompt = request["messages"][0]["content"]
     require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
@@ -259,6 +276,7 @@ def handle(raw, address, port, destination, model, journal):
             if disconnected.is_set() or time.monotonic() >= deadline:
                 try:
                     trace("disconnected" if disconnected.is_set() else "lease_expired")
+                    flush()
                 finally:
                     os._exit(1)
 
@@ -267,9 +285,11 @@ def handle(raw, address, port, destination, model, journal):
     try:
         timeout = deadline - time.monotonic()
         require(timeout > 0 and not disconnected.is_set())
+        trace("post_start")
         start = time.monotonic_ns()
         data = exchange(address, port, timeout, body, trace)
         elapsed = (time.monotonic_ns() - start) // 1000
+        trace("post_complete")
     except (OSError, http.client.HTTPException, ValueError) as exc:
         trace("exchange_error", type(exc).__name__)
         raise
@@ -279,7 +299,8 @@ def handle(raw, address, port, destination, model, journal):
     save(root / "response", data)
     finished = encode(observation(data, offer, digest, elapsed))
     save(root / "finished", finished)
-    send(finished)
+    trace("receipt_saved")
+    return finished
 
 
 def run(*args):

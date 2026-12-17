@@ -182,3 +182,56 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.assertEqual(view["inference_calls"][0]["slot"],"held")
         self.assertEqual(len(view["unresolved_operations"]),1)
         self.assertEqual(len(self.server.requests),1)
+
+    def test_interrupted_intent_is_held_and_pinned_after_import(self):
+        self.start()
+        self.server.release.clear()
+        client = self.background(*self.run_agent)
+        self.assertTrue(self.server.post.wait(10))
+        current = self.show()["supervisor_allocation"]
+        self.assertEqual(current["last_event"], "call_intent")
+        name = current["operation"] + ".log"
+        log = self.home / "supervisor" / name
+        witness = self.root / "checkpoints" / "allocations" / name
+        snapshot = log.read_bytes()
+        proof = witness.read_bytes()
+        self.controller.kill()
+        self.controller.wait(5)
+        self.assertNotEqual(client.wait(5), 0)
+        self.server.release.set()
+        until = time.monotonic()+5
+        while len(witness.read_bytes()) == len(proof):
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.02)
+        # Simulate loss of part of the last intent witness in this synthetic
+        # store even though the counting server really received a POST.
+        log.write_bytes(snapshot)
+        witness.write_bytes(proof[:-13])
+        self.serve()
+        self.assertTrue(self.show()["supervisor_allocation"]["interrupted"])
+        self.cli(*self.resume)
+        self.stop()
+        self.serve()
+        view = self.show()
+        self.assertEqual(view["inference_calls"][0]["slot"],"held")
+        self.assertEqual(view["inference_budget"]["committed"],1)
+        self.assertEqual(view["tool_budget"]["consumed"],1)
+        self.assertEqual(view["inference_calls"][0]["operation"], current["latest_call"])
+        self.assertEqual(view["assignments"][0]["state"],"closing")
+        self.assertEqual(len(self.server.requests),1)
+        self.assertEqual(log.read_bytes(),snapshot)
+        self.assertEqual(witness.read_bytes(),proof[:-13]+b"!")
+        self.cli("integrity")
+        self.stop()
+        # Alter the quarantined portion only, retaining both file lengths.
+        changed = bytearray(snapshot)
+        pos = changed.rindex(b'"discovery_us":') + len(b'"discovery_us":')
+        changed[pos] = ord("2") if changed[pos] != ord("2") else ord("3")
+        log.write_bytes(changed)
+        offset = 0
+        for _ in range(current["sequence"] - 1):
+            offset += 4 + int.from_bytes(changed[offset:offset+4], "big")
+        replacement = hashlib.sha256(changed[offset+4:]).hexdigest().encode()
+        witness.write_bytes(proof[:-64]+replacement[:-13]+b"!")
+        self.cmd = self.offline
+        self.cli("integrity",error="integrity check failed")

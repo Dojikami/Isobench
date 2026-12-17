@@ -174,12 +174,13 @@ fn interrupted_head(op: &str, n: u32, head: &str, tail: &[u8], partial: &[u8]) -
         n < 200 && !tail.is_empty() && tail.len() <= MAX_FRAME + 4,
         "allocation journal gap"
     );
-    if tail.len() >= 4 {
-        let len = u32::from_be_bytes(tail[..4].try_into()?) as usize;
-        ensure!(
-            len > 0 && len <= MAX_FRAME && tail.len() <= len + 4,
-            "invalid journal suffix"
-        );
+    let mut header = [0; 4];
+    let size = tail.len().min(4);
+    header[..size].copy_from_slice(&tail[..size]);
+    let len = u32::from_be_bytes(header) as usize;
+    ensure!(len <= MAX_FRAME, "invalid journal length");
+    if size == 4 {
+        ensure!(len > 0 && tail.len() <= len + 4, "invalid journal suffix");
         if tail.len() == len + 4 {
             let raw = &tail[4..];
             let item = entry(raw, op, n + 1, head)?;

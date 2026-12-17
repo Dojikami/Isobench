@@ -307,6 +307,27 @@ restarts the old trajectory. All child facts and the processed head commit
 with the parent disposition. Keep the entire journal and witnesses. No
 pruning, takeover across generations or remote failover is enabled.
 
+A pending allocation can have one interrupted publication beyond its
+verified prefix. Preserve both originals. Under the witness lock the
+controller appends the stop fence, checks every witnessed frame and
+validates the available framing and partial digest. It imports no
+unwitnessed result. If the suffix follows a reserved call, the controller
+keeps that destination and commitment unresolved. An already witnessed
+intent without a result also remains open. A clean reservation without
+any intent can be returned under the ordered dispatch protocol.
+
+For interrupted import, the stored head is the canonical digest of
+`["supervision.interruption/1", operation, sequence, prefix_head,
+sha256(journal_suffix), sha256(witness_fragment)]`. The fragment excludes
+the fence. The sequence counts only complete witnessed frames. Ordinary
+heads retain their original meaning. Recovery is idempotent across a
+second interruption before commit. A missing or contradictory prefix,
+more than one trailing frame, or any subsequent change to a settled
+head or suffix fails verification. Reopen with the original installation,
+inspect obligations and use the ordinary resume and status commands.
+Never trim either file. This assumes independent storage with at least one
+intact record of each admitted effect. Joint storage loss needs restoration.
+
 See [guest placement and offline status](agents.md#run-the-harness-in-a-guest)
 for transport bindings and what remains a deployment responsibility.
 
