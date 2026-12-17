@@ -145,10 +145,34 @@ pub(super) fn publication_lock(file: &File, shared: bool) -> Result<()> {
 #[derive(Clone, Copy, PartialEq)]
 enum Write<'a> {
     CreateOrOpen,
+    Resident,
     Existing,
     Finish,
     Upgrade,
     Abandon(&'a str),
+}
+
+/// One command borrows the resident writer or opens its own offline store.
+/// Never carry representation or uncommitted audit links across requests.
+#[derive(Default)]
+pub struct Session<'a> {
+    pub resident: Option<&'a mut Store>,
+    pub local: Option<Store>,
+}
+impl Session<'_> {
+    pub fn open(
+        &mut self,
+        actor: Option<&str>,
+        init: impl FnOnce() -> Result<Store>,
+    ) -> Result<&mut Store> {
+        let db = if let Some(db) = self.resident.as_deref_mut() {
+            db
+        } else {
+            self.local.insert(init()?)
+        };
+        db.history.represent(actor.unwrap_or("local"))?;
+        Ok(db)
+    }
 }
 
 pub struct Store {
@@ -156,16 +180,22 @@ pub struct Store {
     pub(super) history: crate::integrity::History,
     pub(crate) db: Connection,
     _lock: File,
+    pub runtime: Option<crate::runtime::Runtime>,
 }
 impl Store {
     // No transaction or uncommitted decision crosses the service wait.
     // Reopen under the session lock and authenticate the entire new prefix
     // before allowing the caller to publish a result.
-    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&Connection) -> T) -> Result<(T, u64)> {
+    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&mut Store) -> T) -> Result<(T, u64)> {
+        if self.runtime.is_some() {
+            let result = wait(self);
+            self.check_session()?;
+            return Ok((result, 0));
+        }
         let actor = self.history.actor().to_owned();
         let head = self.history.status();
         self._lock.unlock()?;
-        let result = wait(&self.db);
+        let result = wait(self);
         let start = std::time::Instant::now();
         loop {
             match Self::for_write(&self.root, false) {
@@ -241,6 +271,7 @@ impl Store {
         Ok(Self {
             root,
             history,
+            runtime: None,
             _lock: lock,
             db,
         })
@@ -251,6 +282,9 @@ impl Store {
             return Self::catalog(root);
         }
         Self::for_write(root, true)
+    }
+    pub fn resident(root: &Path) -> Result<Self> {
+        Self::writer(root, Write::Resident)
     }
     pub fn for_write(root: &Path, create: bool) -> Result<Self> {
         Self::writer(
@@ -280,7 +314,7 @@ impl Store {
         let path = root.join("controller.sqlite");
         let exists = path.try_exists()?;
         ensure!(
-            mode == Write::CreateOrOpen || exists,
+            matches!(mode, Write::CreateOrOpen | Write::Resident) || exists,
             "installation_not_found"
         );
         ensure!(
@@ -365,7 +399,9 @@ impl Store {
         }
         let root = root.canonicalize()?;
         let mut db = db;
-        let access = if version == 0 {
+        let access = if mode == Write::Resident {
+            Access::Resident(&lock, version == 0)
+        } else if version == 0 {
             Access::Initialize(&lock)
         } else if let Write::Abandon(digest) = mode {
             Access::Abandon(&lock, digest)
@@ -403,6 +439,7 @@ impl Store {
             root,
             history,
             db,
+            runtime: None,
             _lock: writer,
         })
     }

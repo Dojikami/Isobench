@@ -264,6 +264,7 @@ pub fn prepare(
     actor: Option<&str>,
     install: &Installation,
     select: Option<(Option<usize>, Option<usize>)>,
+    session: &mut crate::storage::Session,
 ) -> Result<Prepared> {
     let bytes = evidence::bytes(&inputs.file)?;
     let input: Value = wire::decode(&bytes)?;
@@ -277,11 +278,13 @@ pub fn prepare(
         "key too large"
     );
     let catalog = if input["schema"] == "resolve/1" {
-        Some(Store::catalog(home.context("supply --home for registry")?)?.acting(actor)?)
+        Some(session.open(actor, || {
+            Store::catalog(home.context("supply --home for registry")?)
+        })?)
     } else {
         None
     };
-    prepare_input(input, key, home, catalog.as_ref(), install, select)
+    prepare_input(input, key, home, catalog.as_deref(), install, select)
 }
 
 pub fn prepare_input(

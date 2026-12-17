@@ -489,6 +489,7 @@ pub fn drive(
     validate(store, e, install)?;
     reconcile(store, e, Some(install))?;
     for _ in 0..steps {
+        store.poll_controls()?;
         if !step(store, e, install)?
             || store.db.query_row(
                 "SELECT state='cancelled' FROM experiments WHERE id=?",

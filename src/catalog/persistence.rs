@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use wire::{decode, hash};
 
-#[derive(clap::Subcommand)]
+#[derive(clap::Subcommand, serde::Serialize, serde::Deserialize)]
 pub enum CatalogCommand {
     /// Atomically register a definition or a dependency-first array.
     Register { file: PathBuf },
@@ -15,7 +15,12 @@ pub enum CatalogCommand {
     Inspect { revision: String },
 }
 impl CatalogCommand {
-    pub fn run(self, home: &Path, actor: Option<&str>) -> Result<Value> {
+    pub fn run(
+        self,
+        home: &Path,
+        actor: Option<&str>,
+        session: &mut crate::storage::Session,
+    ) -> Result<Value> {
         match self {
             Self::Register { file } => {
                 let data = evidence::bytes(&file)?;
@@ -36,7 +41,7 @@ impl CatalogCommand {
                     );
                     def.references()?;
                 }
-                let mut store = Store::for_write(home, actor.is_none())?.acting(actor)?;
+                let store = session.open(actor, || Store::for_write(home, actor.is_none()))?;
                 store.permit("catalog_write", "*")?;
                 let tx = store
                     .db
@@ -95,15 +100,15 @@ impl CatalogCommand {
                 Ok(json!({"registered":registered}))
             }
             Self::Inspect { revision } => {
-                let graph = Store::catalog(home)?
-                    .acting(actor)?
+                let graph = session
+                    .open(actor, || Store::catalog(home))?
                     .resolve(std::slice::from_ref(&revision))?;
                 Ok(
                     json!({"revision":revision,"sha":digest(&graph[&revision])?,"definitions":graph}),
                 )
             }
             Self::List => {
-                let store = Store::catalog(home)?.acting(actor)?;
+                let store = session.open(actor, || Store::catalog(home))?;
                 store.permit("catalog_read", "*")?;
                 let mut stmt = store
                     .db

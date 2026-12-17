@@ -1,7 +1,7 @@
 use super::*;
 use std::path::PathBuf;
 
-#[derive(clap::Subcommand)]
+#[derive(clap::Subcommand, serde::Serialize, serde::Deserialize)]
 pub enum Cli {
     /// Initialize the private installation and show the authenticated actor.
     Init,
@@ -341,17 +341,23 @@ fn list(db: &Connection) -> Result<Value> {
     Ok(result)
 }
 impl Cli {
-    pub fn run(self, home: &Path, actor: Option<&str>) -> Result<Value> {
-        let mut store = match self {
-            Self::Init => Store::for_write(home, actor.is_none())?,
-            Self::Apply { .. } | Self::Check { .. } => Store::for_write(home, false)?,
-            _ => Store::catalog(home)?,
-        }
-        .acting(actor)?;
+    pub fn run(
+        self,
+        home: &Path,
+        actor: Option<&str>,
+        session: &mut crate::storage::Session,
+    ) -> Result<Value> {
+        let store = session.open(actor, || match self {
+            Self::Init => Store::for_write(home, actor.is_none()),
+            Self::Apply { .. } | Self::Check { .. } => Store::for_write(home, false),
+            _ => Store::catalog(home),
+        })?;
         if let Self::Apply { file, command_id } = self {
             let cmd = command_id.unwrap_or_else(id);
-            eprintln!("command_id {cmd}");
-            let outcome = apply(&mut store, &file, cmd);
+            if store.runtime.is_none() {
+                eprintln!("command_id {cmd}");
+            }
+            let outcome = apply(store, &file, cmd);
             if let Err(error) = &outcome
                 && !error.to_string().starts_with("outcome_unknown")
             {
@@ -360,7 +366,7 @@ impl Cli {
             return outcome;
         }
         if let Self::Check { file } = self {
-            return assignment::check(&mut store, &file);
+            return assignment::check(store, &file);
         }
         store.permit("administer", "*")?;
         match self {

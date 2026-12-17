@@ -19,7 +19,7 @@ use wire::commands::{
 fn fresh<T: TryFrom<String, Error = &'static str>>() -> T {
     T::try_from(id()).expect("random ID")
 }
-#[derive(clap::Subcommand)]
+#[derive(clap::Subcommand, serde::Serialize, serde::Deserialize)]
 pub enum Cli {
     /// Freeze all included coordinates and create pending work. No dispatch.
     Start {
@@ -81,7 +81,7 @@ pub enum Cli {
         evidence: String,
     },
 }
-#[derive(clap::Subcommand)]
+#[derive(clap::Subcommand, serde::Serialize, serde::Deserialize)]
 pub enum Receipt {
     Get {
         command_id: CommandId,
@@ -96,15 +96,20 @@ impl Cli {
         profile: Option<&Path>,
         command_id: Option<CommandId>,
         actor: Option<&str>,
+        session: &mut crate::storage::Session,
     ) -> Result<Value> {
-        let query_store = |target: &str| -> Result<Store> {
-            let store = Store::inspect(home)?.acting(actor)?;
-            store.permit("read", target)?;
-            Ok(store)
+        let query_store = |session: &mut crate::storage::Session,
+                           target: &ExperimentId,
+                           only_open: bool|
+         -> Result<Value> {
+            let store = session.open(actor, || Store::inspect(home))?;
+            store.permit("read", target.as_str())?;
+            query::inspect(store, target, only_open)
         };
         let request = match self {
             Self::List => {
-                let store = query_store("*")?;
+                let store = session.open(actor, || Store::inspect(home))?;
+                store.permit("read", "*")?;
                 let v = query::list(&store.db)?;
                 for row in v["experiments"].as_array().context("invalid list")? {
                     store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
@@ -112,10 +117,10 @@ impl Cli {
                 return Ok(v);
             }
             Self::Show { experiment } => {
-                return query::inspect(&query_store(experiment.as_str())?, &experiment, false);
+                return query_store(session, &experiment, false);
             }
             Self::Obligations { experiment } => {
-                return query::inspect(&query_store(experiment.as_str())?, &experiment, true);
+                return query_store(session, &experiment, true);
             }
             Self::Start {
                 inputs,
@@ -184,8 +189,10 @@ impl Cli {
             request,
         };
         let (cmd, sha) = commands::decode(&serde_json::to_vec(&cmd)?)?;
-        eprintln!("command_id {}", cmd.command_id.as_str());
-        deliver(home, profile, cmd, &sha, generated)
+        if session.resident.is_none() {
+            eprintln!("command_id {}", cmd.command_id.as_str());
+        }
+        deliver(home, profile, cmd, &sha, generated, session)
     }
 }
 
@@ -238,8 +245,13 @@ pub(super) fn receipt(
     }
     Ok(None)
 }
-pub fn get(home: &Path, cmd: &CommandId, actor: Option<&str>) -> Result<Value> {
-    let store = Store::inspect(home)?.acting(actor)?;
+pub fn get(
+    home: &Path,
+    cmd: &CommandId,
+    actor: Option<&str>,
+    session: &mut crate::storage::Session,
+) -> Result<Value> {
+    let store = session.open(actor, || Store::inspect(home))?;
     if let Some(result) = receipt(&store.db, &store.history, cmd, None)? {
         return Ok(result);
     }
@@ -377,9 +389,12 @@ fn deliver(
     cmd: Command,
     sha: &str,
     generated: bool,
+    session: &mut crate::storage::Session,
 ) -> Result<Value> {
     let create = matches!(cmd.request, Action::Start { .. }) && cmd.on_behalf_of.is_none();
-    let mut store = Store::for_write(home, create)?.acting(cmd.on_behalf_of.as_deref())?;
+    let store = session.open(cmd.on_behalf_of.as_deref(), || {
+        Store::for_write(home, create)
+    })?;
     if generated {
         // This client-side hint is neither a receipt nor proof of acceptance.
         let path = store
@@ -391,7 +406,7 @@ fn deliver(
             &json!({"command_id":cmd.command_id,"fingerprint":sha}),
         )?;
     }
-    let (result, new) = match accept(&mut store, profile, &cmd, sha) {
+    let (result, new) = match accept(store, profile, &cmd, sha) {
         Ok(v) => v,
         Err(err) => {
             if !err.to_string().starts_with("outcome_unknown") {
@@ -411,7 +426,7 @@ fn deliver(
     if new && let Action::Resume { experiment, steps } = cmd.request {
         let mut run = || -> Result<()> {
             let i = Installation::load(profile.context("installation_required")?)?;
-            execution::drive(&mut store, &experiment, &i, steps)
+            execution::drive(store, &experiment, &i, steps)
         };
         if let Err(err) = run() {
             if matches!(
@@ -438,9 +453,25 @@ fn deliver(
     Ok(result)
 }
 pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
-    let result = commands::read(std::io::stdin().lock())
-        .and_then(|(cmd, sha)| deliver(home, profile, cmd, &sha, false));
-    let response = result.unwrap_or_else(|e| {
+    let result = commands::read(std::io::stdin().lock());
+    commands::write(
+        std::io::stdout().lock(),
+        &framed(
+            home,
+            profile,
+            result,
+            &mut crate::storage::Session::default(),
+        ),
+    )
+}
+pub fn framed(
+    home: &Path,
+    profile: Option<&Path>,
+    input: Result<(Command, String)>,
+    session: &mut crate::storage::Session,
+) -> Value {
+    let result = input.and_then(|(cmd, sha)| deliver(home, profile, cmd, &sha, false, session));
+    result.unwrap_or_else(|e| {
         let code = e.to_string();
         let public = if code.starts_with("outcome_unknown") {
             "outcome_unknown"
@@ -473,8 +504,7 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
             "command_rejected"
         };
         json!({"schema":"error/1","code":public})
-    });
-    commands::write(std::io::stdout().lock(), &response)
+    })
 }
 
 #[cfg(test)]
@@ -587,7 +617,7 @@ mod tests {
                 file,
                 command_id: None,
             }
-            .run(temp.path(), None)
+            .run(temp.path(), None, &mut crate::storage::Session::default())
             .unwrap()
         };
         apply(
@@ -633,7 +663,7 @@ mod tests {
                 revision: key["revision"].as_i64(),
                 policy: None,
             }
-            .run(temp.path(), None)
+            .run(temp.path(), None, &mut crate::storage::Session::default())
             .unwrap()
         };
         assert_eq!(revoke(&first)["reassessed"], 1);

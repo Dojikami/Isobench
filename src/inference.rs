@@ -370,7 +370,7 @@ fn dispatch(
             .history
             .commit(tx, &format!("inference.offer {sha}"))?;
     }
-    let prepare = || -> Result<(Session, String)> {
+    let prepare = |db: &mut Store| -> Result<(Session, String)> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut session = if tool {
             let a = install.tool.as_ref().context("tool adapter required")?;
@@ -383,7 +383,7 @@ fn dispatch(
             start(install, pin)?
         };
         session.send(&offer, deadline)?;
-        let accepted = session.receive(deadline, || Ok(()))?;
+        let accepted = session.receive(deadline, || db.poll_controls())?;
         let challenge = accepted["challenge"]
             .as_str()
             .context("missing challenge")?;
@@ -398,7 +398,7 @@ fn dispatch(
     // Discovery can block on a remote command. Permit cancellation and
     // policy changes while the assignment is still Issued, before sending
     // any workload input. The held operation lock excludes recovery.
-    let (acceptance, after_offer) = store.wait_for_service(|_| prepare())?;
+    let (acceptance, after_offer) = store.wait_for_service(prepare)?;
     if !store.load(&r.run)?.verify()?.running() {
         return Ok(Dispatch::Cancelled);
     }
@@ -472,7 +472,8 @@ fn dispatch(
     }
     let (response, after_result) = store.wait_for_service(move |db| {
         let response = session.receive(deadline, || {
-            ensure!(active(db, op)?, "stop requested");
+            db.poll_controls()?;
+            ensure!(active(&db.db, op)?, "stop requested");
             let now = governance::now()?;
             ensure!(now >= scope.issued && now < expires, supervision::Deadline);
             Ok(())

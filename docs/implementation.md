@@ -87,6 +87,37 @@ after verification. The authorization checks and returned data use the
 same snapshot. Full readers, including backups, can delay publication.
 SQLite may maintain WAL sidecars. Never remove journals by hand.
 
+## Resident controller
+
+Run `serve` as the installation owner with the intended checkpoint path
+and private directories. Wait for the ready message. The server owns the
+SQLite connection, session lock and verified row index until shutdown.
+Use the same executable and account for clients. Windows named pipes reject
+remote clients and check the peer account in both directions. Linux uses a
+private Unix socket and peer credentials. Keep these processes in the same
+privilege context. No command channel is provided to a method or adapter.
+
+`--connect` sends one bounded local request. Client paths are made absolute
+before delivery. The server fixes the home and uses its own checkpoint
+configuration. Representation is selected afresh for each command. A
+lost connection does not withdraw a delivered command. Capture the printed
+experiment command ID, use `command get` with the same representation
+and redeliver with the same ID if needed. Only an explicit cancellation
+requests a stop. The controller processes controls during service waits and
+between steps. A competing launch can receive `inference_in_progress`.
+Use `shutdown` while idle. Offline CLI operation remains available when the
+server is stopped. An unavailable server never triggers automatic fallback.
+
+Startup performs full recovery verification. Directory watches cover the
+archive, checkpoints and permission evidence. Changes to published files
+require revalidation. A lost notification stream, unexpected inventory,
+external SQLite commit or failed publication invalidates the writer.
+Keep the database on a local volume with reliable notifications. Protect
+the installation, its parents, auxiliary files and service identities from
+untrusted writes. These checks cannot defend against a compromised host.
+Explicit `integrity` and snapshot commands still perform full verification.
+Stop the service before upgrading, repairing or resolving an intent.
+
 ## State and failure handling
 
 The controller serializes writers with `session.lock`. The separate

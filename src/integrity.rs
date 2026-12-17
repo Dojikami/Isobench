@@ -14,12 +14,14 @@ use std::{
 use wire::{commands::canonical, hash};
 
 mod rows;
+mod watch;
 use rows::{Dirty, Index, snapshot};
 const MAX_ENTRY: usize = 64 * 1024 * 1024;
 
 pub enum Access<'a> {
     Initialize(&'a fs::File),
     Verify(&'a fs::File),
+    Resident(&'a fs::File, bool),
     Inspect(&'a fs::File),
     Finish(&'a fs::File),
     Abandon(&'a fs::File, &'a str),
@@ -90,6 +92,7 @@ pub struct History {
     head: String,
     index: Index,
     failed: bool,
+    watch: Option<(i64, watch::Watch)>,
 }
 
 fn fingerprint(v: &Value) -> Result<String> {
@@ -97,6 +100,68 @@ fn fingerprint(v: &Value) -> Result<String> {
 }
 
 impl History {
+    pub fn check_session(&mut self, db: &Connection) -> Result<()> {
+        if let Some((version, watch)) = &mut self.watch {
+            ensure!(
+                *version
+                    == db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
+                "outcome_unknown: external database change"
+            );
+            ensure!(!self.failed, "outcome_unknown: reopen writer");
+            self.failed = true;
+            // NTFS can report an attribute write after a successful rename.
+            // Check every such object against its independent digest.
+            for (kind, name) in watch
+                .check(self.seq)
+                .context("outcome_unknown: changed integrity store")?
+            {
+                let (key, ext) = name.split_once('.').context("invalid entry")?;
+                if kind == 2 {
+                    self.read_access(key)?;
+                    continue;
+                }
+                let seq = key.parse::<i64>()?;
+                let (bytes, sha): (Vec<u8>, String) = db.query_row(
+                    "SELECT entry,sha FROM history WHERE seq=? AND length(entry)<=?",
+                    params![seq, MAX_ENTRY as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                ensure!(hash(&bytes) == sha, "changed recovery entry");
+                if kind == 0 {
+                    verify_archive(&self.archive.join(name), &bytes)?;
+                } else {
+                    let pin = if ext == "intent" {
+                        serde_json::from_slice::<Entry>(&bytes)?
+                            .abandoned
+                            .unwrap_or(sha)
+                    } else {
+                        sha
+                    };
+                    verify_protected(
+                        &self.guard.join(name),
+                        &canonical(&self.checkpoint_for(seq, &pin))?,
+                    )?;
+                }
+            }
+            self.failed = false;
+        }
+        ensure!(
+            !self.failed && !present(&self.archive.join("publishing"))?,
+            "outcome_unknown: publication unfinished"
+        );
+        if self.seq == 0 {
+            return Ok(());
+        }
+        ensure!(
+            db.query_row(
+                "SELECT seq,sha FROM history ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            )? == (self.seq, self.head.clone()),
+            "outcome_unknown: head mismatch"
+        );
+        Ok(())
+    }
     pub fn actor(&self) -> &str {
         &self.actor
     }
@@ -184,7 +249,7 @@ impl History {
     }
 
     pub fn open(db: &Connection, root: &Path, access: Access<'_>) -> Result<Self> {
-        let fresh = matches!(access, Access::Initialize(_));
+        let fresh = matches!(access, Access::Initialize(_) | Access::Resident(_, true));
         let caller = Caller::current()?;
         let location = hash(root.to_str().context("non UTF-8 home")?.as_bytes());
         let guard = std::env::var_os("ISOBENCH_CHECKPOINTS")
@@ -228,6 +293,14 @@ impl History {
             binding_file.metadata()?.permissions().readonly(),
             "unprotected owner record"
         );
+        let watch = if matches!(access, Access::Resident(..)) {
+            Some((
+                db.pragma_query_value(None, "data_version", |row| row.get(0))?,
+                watch::Watch::new(&archive, &guard)?,
+            ))
+        } else {
+            None
+        };
         let binding: Binding = wire::decode(&evidence::bytes(&binding_file)?)?;
         ensure!(
             binding.schema == "owner/3"
@@ -257,9 +330,11 @@ impl History {
             head,
             index: Index::default(),
             failed: false,
+            watch,
         };
         match access {
             Access::Initialize(f)
+            | Access::Resident(f, _)
             | Access::Verify(f)
             | Access::Inspect(f)
             | Access::Abandon(f, _)
@@ -646,6 +721,9 @@ impl History {
         decision: &str,
         abandoned: Option<&str>,
     ) -> Result<()> {
+        if self.watch.is_some() {
+            self.check_session(&tx)?;
+        }
         ensure!(!self.failed, "outcome_unknown: reopen writer");
         self.failed = true;
         let dirty = std::mem::take(&mut *self.dirty.lock().expect("history tracking"));

@@ -20,12 +20,35 @@ fn principal() -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn principal() -> Result<Vec<u8>> {
+    // SAFETY: the pseudo-handle is valid for this process.
+    principal_for(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
+#[cfg(windows)]
+pub fn same_owner(pid: u32) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: query-only handle, closed on both success and error.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    anyhow::ensure!(!process.is_null(), "unknown pipe peer");
+    let peer = principal_for(process);
+    unsafe {
+        CloseHandle(process);
+    }
+    anyhow::ensure!(peer? == principal()?, "foreign pipe peer");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn principal_for(process: windows_sys::Win32::Foundation::HANDLE) -> Result<Vec<u8>> {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
         Security::{
             GetLengthSid, GetTokenInformation, IsValidSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        System::Threading::OpenProcessToken,
     };
     let mut token = std::ptr::null_mut();
     let mut buffer = [0usize; 128];
@@ -34,7 +57,7 @@ fn principal() -> Result<Vec<u8>> {
     // SID valid until that buffer expires. Copy it before returning.
     unsafe {
         anyhow::ensure!(
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0,
+            OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0,
             "caller unavailable"
         );
         let ok = GetTokenInformation(
