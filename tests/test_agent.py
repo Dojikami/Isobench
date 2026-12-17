@@ -1,4 +1,5 @@
 """A deterministic model fixture, actual role modules, ledgers and SQL worker."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -42,15 +43,38 @@ class AgentFixture(ServiceFixture):
             self.cli("governance", "apply", path)
 
         until = int(time.time()) + 3600
-        apply("actor.create/1", actor="coder", kind="agent", roles=["researcher"])
-        apply("representation.issue/1", actor="coder", action="*", target="*", expires=until)
-        for action, target in [("resume", self.e), ("execute", self.e), ("read", self.e),
-                               ("tool", "development-db"), ("inference", "local-chat")]:
+        grants = [("resume", self.e), ("execute", self.e), ("read", self.e)]
+        if not hasattr(self, "run_agent"):
+            apply("actor.create/1", actor="coder", kind="agent", roles=["researcher"])
+            apply("representation.issue/1", actor="coder", action="*", target="*", expires=until)
+            grants.extend([("tool", "development-db"), ("inference", "local-chat")])
+        for action, target in grants:
             apply("grant.issue/1", subject="coder", action=action, target=target, expires=until)
         self.run_agent = ["--on-behalf-of", "coder", *self.resume, "--steps", "1"]
 
 
 class Agent(AgentFixture):
+    def check_observations(self, count):
+        state = self.show()
+        calls = state["agent_calls"]
+        for call in calls[:count]:
+            self.assertEqual(call["actor"], "coder")
+            self.assertLess(call["reserved_revision"], call["activated_revision"])
+            self.assertLess(call["activated_revision"], call["observed_revision"])
+            self.assertEqual(len(call["controller_us"]), 4)
+            self.assertEqual(call["controller_us"], sorted(call["controller_us"]))
+            self.assertEqual(len(call["reacquire_us"]), 2)
+            folder = self.journal / call["operation"]
+            for field, name in (("offer_sha", "assign"), ("result_sha", "response")):
+                data = (folder / name).read_bytes()
+                if name == "response" and call["action"] == "inference":
+                    data = json.loads(data)["choices"][0]["message"]["content"].encode()
+                self.assertEqual(call[field], hashlib.sha256(data).hexdigest())
+        self.assertEqual(sum(c["observed_revision"] is not None for c in calls), count)
+        for call in calls[count:]:
+            self.assertIsNone(call["controller_us"])
+        return calls
+
     def test_lost_tool_reply_keeps_capacity(self):
         self.binding["tool"]["args"][-1:] = ["-c", "raise SystemExit(23)"]
         self.start(2)
@@ -105,6 +129,7 @@ class Agent(AgentFixture):
         self.cli(*self.resume)
         original = self.cli("show", self.run_id)
         self.assertEqual(original["failure"]["reason"], "interrupted")
+        self.check_observations(1)
         self.cli("experiment", "reconcile", self.e, op)
         self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
         self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
@@ -119,7 +144,8 @@ class Agent(AgentFixture):
         cmd = [*self.run_agent, "--command-id", "d"*32]
         self.assertEqual(self.cli(*cmd), self.cli(*cmd))
         state = self.show()
-        calls = state["agent_calls"]
+        calls = self.check_observations(6)
+        self.assertEqual(state["assignments"][0]["revision"], 4)
         self.assertEqual([c["action"] for c in calls], ["tool", "inference"] * 3)
         self.assertEqual([c["seq"] for c in calls], list(range(1, 7)))
         self.assertEqual({c["actor"] for c in calls}, {"coder"})
@@ -169,6 +195,7 @@ class Agent(AgentFixture):
         self.start()
         self.cli(*self.run_agent)
         self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "rejected")
+        self.check_observations(2)
         self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
         self.assertFalse(self.show()["unresolved_operations"])
 
@@ -185,5 +212,270 @@ class Agent(AgentFixture):
         self.assertEqual(state["tool_budget"]["consumed"], 1)
         self.assertEqual(state["inference_budget"]["committed"], 1)
         self.assertEqual(state["runs"][0]["state"], "cancelled")
+        self.check_observations(1)
         self.assertEqual(len(state["unresolved_operations"]), 1)
         self.cli("integrity")
+
+    def test_parent_revoked_before_child_activation(self):
+        self.start()
+        self.server.accept.clear()
+        with subprocess.Popen([*self.cmd, *self.run_agent], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as p:
+            self.assertTrue(self.server.discovered.wait(10))
+            active = self.show()["assignments"]
+            self.assertEqual([(a["state"], a["revision"]) for a in active],
+                             [("active", 2), ("closed", 4), ("issued", 1)])
+            self.policy("deny", "execute", self.e)
+            self.policy("allow", "execute", self.e)
+            self.assertEqual(self.show()["assignments"][0]["state"], "closing")
+            self.server.accept.set()
+            self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.show()["inference_calls"][0]["allocation"], "returned")
+        self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "revoked")
+        self.check_observations(1)
+        self.cli("integrity")
+
+    def interrupt_worker(self, how):
+        started = self.root / "started"
+        args = self.binding["tool"]["args"]
+        # The first query and first inference finish. Stall the next worker.
+        args[-1:] = ["-c", """
+import runpy, sys, time
+from pathlib import Path
+marker = Path(sys.argv[1])
+if marker.exists():
+    marker.write_text("running")
+    time.sleep(12)
+    marker.write_text("escaped")
+else:
+    marker.touch()
+runpy.run_path(sys.argv[2], run_name="__main__")
+""", str(started), args[-1]]
+        if how == "timeout":
+            self.binding["tool"]["timeout_ms"] = 1500
+        self.start()
+        with subprocess.Popen([*self.cmd, *self.run_agent], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as p:
+            for _ in range(500):
+                if started.exists() and started.stat().st_size:
+                    break
+                time.sleep(.02)
+            self.assertEqual(started.read_text(), "running")
+            if how == "crash":
+                p.kill()
+            elif how == "cancel":
+                self.cli("experiment", "cancel", self.e)
+            elif how == "revoke":
+                self.policy("deny", "tool", "development-db")
+            _, err = p.communicate(timeout=10)
+            if how != "crash":
+                self.assertEqual(p.returncode, 0, err)
+        if how == "crash":
+            self.cli(*self.resume)
+        op = self.check_observations(2)[-1]["operation"]
+        stop = self.journal / op / "stopped"
+        for _ in range(100):
+            if stop.exists() and stop.stat().st_size:
+                break
+            time.sleep(.02)
+        self.assertNotEqual(json.loads(stop.read_bytes())["exit_code"], 0)
+        self.cli("experiment", "reconcile", self.e, op, error="tool_evidence_unavailable")
+        view = self.show()
+        self.assertEqual(view["tool_budget"]["committed"], 1)
+        self.assertEqual(view["tool_budget"]["consumed"], 1)
+        self.assertEqual(view["agent_calls"][-1]["tool_slot"], "held")
+        self.assertEqual(view["operations"][-1]["state"], "unconfirmed")
+        self.assertEqual(view["assignments"][-1]["state"], "closing")
+        self.assertEqual(view["assignments"][0]["state"], "closed")
+        # The adapter's relative lease can end before the controller timer.
+        if how == "timeout":
+            self.assertIn(self.cli("show", self.run_id)["failure"]["reason"], ("deadline", "unconfirmed"))
+        else:
+            self.assertEqual(view["runs"][0]["state"], "cancelled" if how == "cancel" else "failed")
+        self.assertEqual(len(self.server.requests), 1)
+        self.cli("integrity")
+
+    def test_tool_cancel(self):
+        self.interrupt_worker("cancel")
+
+    def test_tool_crash(self):
+        self.interrupt_worker("crash")
+
+    def test_tool_timeout(self):
+        self.interrupt_worker("timeout")
+
+    def test_tool_revoke(self):
+        self.interrupt_worker("revoke")
+
+    def test_tool_late_result(self):
+        counter = self.root / "calls"
+        self.binding["tool"]["args"][-1:] = ["-c", """
+from pathlib import Path
+import sys
+with Path(sys.argv[1]).open('a') as f:
+    f.write('x')
+print("private output")
+""", str(counter)]
+        op = self.hold_reply(True, "tool")
+        initial = self.cli("show", self.run_id)
+        self.assertEqual(initial["stage"], "cancelled")
+        view = self.show()
+        args = ["experiment", "reconcile", self.e, op]
+        self.policy("deny", "account", self.e)
+        self.cli(*args, error="policy_denied")
+        self.policy("allow", "account", self.e)
+        self.cli("experiment", "reconcile", "1"*32, op, error="reconciliation_unavailable")
+        self.cli("experiment", "reconcile", self.e, view["operations"][0]["id"],
+                 error="reconciliation_unavailable")
+        self.binding["tool"]["calls"] += 1
+        self.profile.write_text(json.dumps(self.binding))
+        self.cli(*args, error="installation_changed")
+        self.binding["tool"]["calls"] -= 1
+        self.profile.write_text(json.dumps(self.binding))
+        folder = self.journal / op
+        for name in ("assign", "dispatch_intent", "accepted", "response", "finished"):
+            entry = folder / name
+            original = entry.read_bytes()
+            entry.write_bytes(original[:-1])
+            self.cli(*args, error="adapter disconnected")
+            entry.write_bytes(original)
+        self.assertEqual(self.show()["tool_evidence"], [])
+        receipt = self.cli(*args, "--command-id", "8"*32)
+        self.assertEqual(receipt["references"]["reconciliation"], "resolved")
+        self.assertEqual(receipt, self.cli(*args, "--command-id", "8"*32))
+        self.cli(*args, error="reconciliation_unavailable")
+        after = self.show()
+        for field in ("state", "runs", "activities", "tasks", "attempts"):
+            self.assertEqual(view[field], after[field])
+        self.assertEqual(after["operations"][-1]["state"], "completed")
+        self.assertEqual(after["assignments"][-1]["state"], "closed")
+        self.assertEqual(after["agent_calls"][0]["result_sha"],
+                         hashlib.sha256((folder / "response").read_bytes()).hexdigest())
+        self.assertIsNone(after["agent_calls"][0]["observed_revision"])
+        self.assertNotIn("private output", json.dumps(after))
+        self.assertEqual(after["tool_budget"]["consumed"], 1)
+        self.assertEqual(len(after["tool_evidence"]), 1)
+        self.assertEqual(after["unresolved_operations"], [])
+        self.assertEqual(initial["record_sha"], self.cli("show", self.run_id)["record_sha"])
+        self.assertEqual(counter.read_text(), "x")
+        self.cli("integrity")
+
+    def test_tool_lost_controller_after_completion(self):
+        op = self.hold_reply(False, "tool")
+        self.cli(*self.resume)
+        result = self.cli("show", self.run_id)
+        self.assertEqual(result["failure"]["reason"], "interrupted")
+        self.cli("experiment", "retry", self.e, self.run_id, error="retry_unavailable")
+        self.cli("experiment", "reconcile", self.e, op)
+        self.assertEqual(result["record_sha"], self.cli("show", self.run_id)["record_sha"])
+        self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
+        self.assertEqual(len(self.show()["agent_calls"]), 1)
+        self.assertFalse(self.server.requests)
+        self.cli("integrity")
+
+    def tool_report(self):
+        op = self.hold_reply(True, "tool")
+        call = self.show()["agent_calls"][0]
+        report = {k: call[k] for k in ("operation", "offer_sha", "parameters_sha")}
+        report.update(schema="tool.effect/1", destination="development-db", source_sha="a"*64,
+                      terminal="completed", slot_available=False)
+
+        def submit(error=None, **fields):
+            (self.root / "held.status").write_text(json.dumps(dict(report, **fields)))
+            return self.cli("experiment", "reconcile", self.e, op, error=error)
+        return submit
+
+    def test_tool_capacity_before_settlement(self):
+        submit = self.tool_report()
+        for key, bad in (("operation", "1"*32), ("offer_sha", "0"*64), ("parameters_sha", "1"*64),
+                         ("destination", "other"), ("source_sha", "x"), ("elapsed_us", 5000001),
+                         ("terminal", "idle"), ("settlement", "returned"), ("result_sha", "x")):
+            submit("invalid tool evidence", **{key: bad})
+        self.assertEqual(self.show()["tool_evidence"], [])
+        submit()
+        initial = self.show()
+        self.assertEqual(initial["operations"][-1]["state"], "completed")
+        self.assertEqual(initial["agent_calls"][0]["tool_slot"], "held")
+        submit()
+        self.assertEqual(self.show()["revision"], initial["revision"])
+        submit("tool_evidence_conflict", terminal="failed", source_sha="b"*64)
+        submit("tool_evidence_conflict", slot_available=True)
+        submit(slot_available=True, source_sha="b"*64)
+        partial = self.show()
+        self.assertEqual(partial["agent_calls"][0]["tool_slot"], "released")
+        self.assertEqual(partial["accounting"], "outstanding")
+        self.assertEqual(partial["assignments"][-1]["state"], "closing")
+        submit(settlement="consumed", source_sha="c"*64)
+        view = self.show()
+        self.assertEqual(view["assignments"][-1]["state"], "closed")
+        self.assertEqual(view["tool_budget"]["consumed"], 1)
+        self.assertEqual(len(view["tool_evidence"]), 3)
+        self.cli("integrity")
+
+    def test_tool_settlement_before_capacity(self):
+        submit = self.tool_report()
+        submit(settlement="consumed", result_sha="d"*64)
+        view = self.show()
+        self.assertEqual(view["accounting"], "no_recorded_open_charges")
+        self.assertEqual(view["agent_calls"][0]["tool_slot"], "held")
+        self.assertEqual(view["assignments"][-1]["state"], "closing")
+        submit("tool_evidence_conflict", result_sha="e"*64, source_sha="b"*64)
+        old = self.e
+        self.start()
+        self.cli(*self.run_agent)
+        self.assertEqual(self.show()["agent_calls"], [])
+        self.assertFalse(self.server.requests)
+        self.e = old
+        submit(slot_available=True, source_sha="b"*64)
+        self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
+        self.assertEqual(self.show()["unresolved_operations"], [])
+
+    def test_tool_verified_prevention(self):
+        submit = self.tool_report()
+        submit("invalid tool evidence", terminal="prevented", settlement="consumed")
+        submit(terminal="prevented", settlement="returned", slot_available=True)
+        view = self.show()
+        self.assertEqual(view["operations"][-1]["state"], "cancelled")
+        self.assertEqual(view["tool_budget"]["available"], 6)
+        self.assertEqual(view["unresolved_operations"], [])
+
+    def test_cancel_issued_tool(self):
+        block = self.root / "block.py"
+        ready = self.root / "offered"
+        proceed = self.root / "proceed"
+        block.write_text("""
+import pathlib, runpy, sys, time
+adapter = runpy.run_path(sys.argv[1])
+activate = adapter["protocol"]["activate"]
+def hold(data):
+    pathlib.Path(sys.argv[2]).touch()
+    while not pathlib.Path(sys.argv[3]).exists():
+        time.sleep(.02)
+    adapter["send"](data)
+activate.__globals__["send"] = hold
+adapter["run"](*sys.argv[4:])
+""")
+        binding = self.binding["tool"]
+        binding["args"][2:3] = [str(block), binding["args"][2], str(ready), str(proceed)]
+        binding["dependencies"].append(str(block))
+        self.start()
+        with subprocess.Popen([*self.cmd, *self.run_agent], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as p:
+            for _ in range(250):
+                if ready.exists():
+                    break
+                time.sleep(.02)
+            try:
+                self.assertTrue(ready.exists())
+                view = self.show()
+                self.assertEqual([a["state"] for a in view["assignments"]], ["active", "issued"])
+                self.cli("experiment", "cancel", self.e)
+            finally:
+                proceed.touch()
+            self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        call, = self.check_observations(0)
+        self.assertEqual((call["tool_slot"], call["tool_allocation"]), ("released", "returned"))
+        self.assertIsNone(call["activated_revision"])
+        self.assertFalse((self.journal / call["operation"] / "dispatch_intent").exists())
+        self.cli("experiment", "reconcile", self.e, call["operation"], error="reconciliation_unavailable")

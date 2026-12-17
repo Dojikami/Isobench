@@ -21,10 +21,27 @@ A missing input stays missing.
 | milestone-9.1 | Schema 901 adds event storage, ordered access checks and authenticated publication recovery. |
 | vertical-test-1 | Schema 902 adds governed one-request inference. Unresolved allocations also hold the installation slot. |
 | vertical-test-1.1 | Schema 903 separates inference effect, slot release and accounting evidence. |
+| vertical-test-2 | Schema 904 adds a represented agent, serial service calls and a tool budget. |
+
+## Vertical Test 2.1
+
+This build writes schema 905. It reads schemas 9 and 901 through 904.
+Back up and verify the private installation, checkpoints, protected journals
+and matching executables. Finish busy operations with the original controller.
+On the original paths run `integrity --upgrade`, then `integrity`. Compare
+the run seals, original dispositions and remaining obligations with the backup.
+
+The [migration](../src/tool.sql) separates the tool slot from the call count.
+It maps consumed and returned calls to released slots and preserves holds on
+uncertain calls. It leaves historical turn timings and revision fields empty.
+The original tool adapter had no status contract. Calls without a recorded
+activation revision remain ineligible for status lookup. Keep the original
+evidence and containment measures. Upgrading does not authorize replacement
+adapters, release uncertain capacity or enable execution of older frozen plans.
 
 ## Vertical Test 2
 
-This build writes schema 904 and reads 9, 901, 902 and 903. Prefer a fresh
+The Vertical Test 2 build writes schema 904 and reads 9, 901, 902 and 903. Prefer a fresh
 installation. Verify and back up the original installation and checkpoints
 using the matching controller. Finish busy work first. Preserve the original
 programs, profiles, adapter scripts and journals. Run `integrity --upgrade`

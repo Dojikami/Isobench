@@ -5,10 +5,12 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**Vertical Test 2 adds [governed agent execution](docs/agents.md).** A registered
+**Vertical Test 2.1 corrects [governed agent execution](docs/agents.md).** A registered
 workload can alternate model and tool calls under one represented agent.
-Each call has its own authority, budget reservation and receipt. The
-[SQL repair example](methods/repair/src/lib.rs) tests a candidate, uses
+The supervisor activates the parent before the first turn. Every service
+call has its own authorization and reservation. After an interruption,
+[check a tool operation](docs/agents.md#reconcile-a-tool-operation) without
+repeating it. The [SQL repair example](methods/repair/src/lib.rs) tests a candidate, uses
 feedback and submits the last tested query for assessment. The existing
 [single-request workflow](docs/inference.md) remains available.
 
@@ -24,7 +26,7 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#vertical-test-2).
+For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#vertical-test-21).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 

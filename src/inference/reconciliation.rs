@@ -26,8 +26,29 @@ struct Report {
     usage: Option<Usage>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolReport {
+    schema: String,
+    operation: String,
+    offer_sha: String,
+    parameters_sha: String,
+    destination: String,
+    source_sha: String,
+    terminal: String,
+    slot_available: bool,
+    settlement: Option<String>,
+    result_sha: Option<String>,
+    elapsed_us: Option<i64>,
+}
+
+enum Effect {
+    Chat(Report),
+    Tool(ToolReport),
+}
+
 pub struct Evidence {
-    report: Report,
+    report: Effect,
     digest: String,
     revision: i64,
     finish: Option<String>,
@@ -38,15 +59,24 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
     // The writer excludes new launches. A concurrent supervisor awaiting
     // its cancelled client must finish cleanup before we inspect status.
     let _guard = supervisor_lock(store)?;
-    let (run, offer, parameters, revision, adapter, limit) = store
+    let (run, offer, parameters, revision, adapter, limit, tool) = store
         .db
         .query_row(
-            "SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,c.adapter_sha,c.max_tokens
+            "SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,c.adapter_sha,c.max_tokens,0
              FROM inference_calls c JOIN operations o ON c.operation=o.id
              JOIN assignments a ON a.id=o.assignment JOIN activities t ON t.id=a.activity
              WHERE c.experiment=? AND t.experiment=c.experiment AND o.id=?
              AND a.state='closing' AND a.ownership=1 AND o.reconciliation='unresolved'
-             AND c.offer_sha IS NOT NULL AND c.allocation<>'reserved'",
+             AND c.offer_sha IS NOT NULL AND c.allocation<>'reserved'
+             UNION ALL
+             SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,b.destination,0,1
+             FROM agent_calls c JOIN operations o ON c.operation=o.id
+             JOIN assignments a ON a.id=o.assignment JOIN activities t ON t.id=a.activity
+             JOIN tool_budgets b ON b.experiment=c.experiment
+             WHERE c.experiment=?1 AND t.experiment=c.experiment AND o.id=?2 AND o.action='tool'
+             AND a.state='closing' AND a.ownership=1 AND o.reconciliation='unresolved'
+             AND a.supervisor='local-restricted' AND o.request_sha=c.parameters_sha
+             AND c.offer_sha IS NOT NULL AND c.activated_revision IS NOT NULL AND c.tool_allocation<>'reserved'",
             params![e, op],
             |r| {
                 Ok((
@@ -55,24 +85,69 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
                     r.get::<_, String>(2)?,
                     r.get(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, u32>(5)?,
+                    r.get::<_, u32>(5)?,r.get::<_,bool>(6)?,
                 ))
             },
         )
         .optional()?
         .context("reconciliation_unavailable")?;
     let record = store.load(&run)?;
+    ensure!(
+        record.definition.pins == install.pins,
+        "installation_changed"
+    );
+    if tool {
+        let pin = install.pins.tool.as_ref().context("missing tool binding")?;
+        let a = install.tool.as_ref().context("missing tool adapter")?;
+        ensure!(
+            adapter == pin.destination && &a.pin()? == pin,
+            "installation_changed"
+        );
+        let value = status(Session::start(&a.program, &a.args)?, "tool", op, &offer)?;
+        ensure!(
+            value != json!({"schema":"tool.unknown/1","offer_sha":offer}),
+            "tool_evidence_unavailable"
+        );
+        let digest = digest(&value)?;
+        let r: ToolReport = serde_json::from_value(value)?;
+        let valid = match r.terminal.as_str() {
+            "prevented" => r.settlement.as_deref() == Some("returned"),
+            "completed" | "failed" | "cancelled" => {
+                matches!(r.settlement.as_deref(), None | Some("consumed"))
+            }
+            _ => false,
+        };
+        ensure!(
+            valid
+                && r.schema == "tool.effect/1"
+                && r.operation == op
+                && r.offer_sha == offer
+                && r.parameters_sha == parameters
+                && r.destination == pin.destination
+                && crate::catalog::sha(&r.source_sha)
+                && r.result_sha
+                    .as_deref()
+                    .is_none_or(|sha| r.terminal == "completed" && crate::catalog::sha(sha))
+                && r.elapsed_us.is_none_or(|n| r.terminal != "prevented"
+                    && (0..=1000 * i64::from(pin.timeout_ms)).contains(&n)),
+            "invalid tool evidence"
+        );
+        return Ok(Evidence {
+            report: Effect::Tool(r),
+            digest,
+            revision,
+            finish: None,
+            elapsed_us: None,
+        });
+    }
     let pin = record
         .definition
         .pins
         .inference
         .as_ref()
         .context("missing binding")?;
-    ensure!(
-        record.definition.pins == install.pins && adapter == pin.adapter_sha,
-        "installation_changed"
-    );
-    let value = status(install, pin, op, &offer)?;
+    ensure!(adapter == pin.adapter_sha, "installation_changed");
+    let value = status(start(install, pin)?, "chat", op, &offer)?;
     ensure!(
         value != json!({"schema":"chat.unknown/1","offer_sha":offer}),
         "inference_evidence_unavailable"
@@ -99,7 +174,7 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
             "invalid adapter evidence"
         );
         return Ok(Evidence {
-            report: r,
+            report: Effect::Chat(r),
             digest,
             revision,
             finish: None,
@@ -114,7 +189,7 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
         revision,
         finish: Some(o.finish),
         elapsed_us: Some(o.elapsed_us.try_into()?),
-        report: Report {
+        report: Effect::Chat(Report {
             schema: o.schema,
             operation: o.operation,
             offer_sha: o.offer_sha,
@@ -129,33 +204,63 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
                 completion_tokens: o.completion_tokens,
                 response_sha: o.response_sha,
             }),
-        },
+        }),
     })
 }
 
 impl Evidence {
     pub fn apply(self, tx: &Connection, e: &str, op: &str, command: &str) -> Result<(Value, bool)> {
-        let r = self.report;
-        let same = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inference_evidence WHERE operation=? AND report_sha=?)",
-            params![op, self.digest],
-            |row| row.get::<_, bool>(0),
-        )?;
-        let state = if r.terminal == "prevented" {
-            "cancelled"
+        let tool = matches!(self.report, Effect::Tool(_));
+        let (lookup, insert, balance) = if tool {
+            (
+                "SELECT EXISTS(SELECT 1 FROM tool_evidence WHERE operation=? AND report_sha=?)",
+                "INSERT INTO tool_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())",
+                "SELECT tool_slot,tool_allocation FROM agent_calls WHERE experiment=? AND operation=?",
+            )
         } else {
-            r.terminal.as_str()
+            (
+                "SELECT EXISTS(SELECT 1 FROM inference_evidence WHERE operation=? AND report_sha=?)",
+                "INSERT INTO inference_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())",
+                "SELECT slot,allocation FROM inference_calls WHERE experiment=? AND operation=?",
+            )
         };
-        let settlement = match (&r.usage, r.terminal.as_str()) {
-            (Some(_), _) => Some("consumed"),
-            (None, "prevented") => Some("returned"),
-            _ => None,
-        };
-        // A later observation can add a missing fact, never retract or
-        // replace an established outcome, provider identity or charge.
-        if !same {
-            let u = r.usage.as_ref();
-            ensure!(tx.execute(
+        let same = tx.query_row(lookup, params![op, self.digest], |row| {
+            row.get::<_, bool>(0)
+        })?;
+        let (terminal, source, available, settlement) = match &self.report {
+            Effect::Tool(r) => {
+                if !same {
+                    ensure!(tx.execute(
+                        "UPDATE agent_calls SET tool_slot=CASE WHEN ?1 THEN 'released' ELSE tool_slot END,
+                         tool_allocation=coalesce(?2,tool_allocation),result_sha=coalesce(?3,result_sha),
+                         elapsed_us=coalesce(?4,elapsed_us)
+                         WHERE operation=?5 AND experiment=?6 AND offer_sha=?7 AND parameters_sha=?8
+                         AND (?2 IS NULL OR tool_allocation IN ('unresolved',?2))
+                         AND (?3 IS NULL OR result_sha IS NULL OR result_sha=?3)
+                         AND (?4 IS NULL OR elapsed_us IS NULL OR elapsed_us=?4)
+                         AND NOT EXISTS(SELECT 1 FROM tool_evidence
+                             WHERE source_sha=?9 OR (operation=?5 AND terminal<>?10))",
+                         params![r.slot_available,r.settlement,r.result_sha,r.elapsed_us,op,e,r.offer_sha,
+                             r.parameters_sha,r.source_sha,r.terminal])?==1,"tool_evidence_conflict");
+                }
+                (
+                    &r.terminal,
+                    &r.source_sha,
+                    r.slot_available,
+                    r.settlement.as_deref(),
+                )
+            }
+            Effect::Chat(r) => {
+                let settlement = match (&r.usage, r.terminal.as_str()) {
+                    (Some(_), _) => Some("consumed"),
+                    (None, "prevented") => Some("returned"),
+                    _ => None,
+                };
+                // A later observation can add a missing fact, never retract or
+                // replace an established outcome, provider identity or charge.
+                if !same {
+                    let u = r.usage.as_ref();
+                    ensure!(tx.execute(
                 "UPDATE inference_calls SET
                  provider_id=?1, slot=CASE WHEN ?2 THEN 'released' ELSE slot END,
                  allocation=coalesce(?3,allocation), response_sha=coalesce(?4,response_sha),
@@ -173,36 +278,45 @@ impl Evidence {
                 params![r.provider_id,r.slot_available,settlement,u.map(|v|&v.response_sha),
                     u.map(|v|v.prompt_tokens),u.map(|v|v.completion_tokens),self.finish,self.elapsed_us,
                     op,e,r.offer_sha,r.parameters_sha,r.model,r.source_sha,r.terminal])?==1,"inference_evidence_conflict");
+                }
+                (&r.terminal, &r.source_sha, r.slot_available, settlement)
+            }
+        };
+        if !same {
             tx.execute(
-                "INSERT INTO inference_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())",
+                insert,
                 params![
                     op,
                     self.revision + 1,
                     command,
-                    r.terminal,
-                    r.source_sha,
+                    terminal,
+                    source,
                     self.digest,
-                    r.slot_available,
+                    available,
                     settlement
                 ],
             )?;
         }
-        let (slot, allocation): (String, String) = tx.query_row(
-            "SELECT slot,allocation FROM inference_calls WHERE experiment=? AND operation=?",
-            params![e, op],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let state = if terminal == "prevented" {
+            "cancelled"
+        } else {
+            terminal.as_str()
+        };
+        let (slot, allocation): (String, String) =
+            tx.query_row(balance, params![e, op], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
         let closed = slot == "released" && allocation != "unresolved";
         let resolution = if closed { "resolved" } else { "unresolved" };
         if !same {
             ensure!(tx.execute("UPDATE operations SET state=?,reconciliation=? WHERE id=? AND reconciliation='unresolved'
-                AND state IN ('unconfirmed',?)",params![state,resolution,op,state])?==1,"inference_evidence_conflict");
+                AND state IN ('unconfirmed',?)",params![state,resolution,op,state])?==1,"conflicting terminal state");
             ensure!(tx.execute("UPDATE assignments SET state=?,revision=revision+1
                 WHERE id=(SELECT assignment FROM operations WHERE id=?) AND state='closing' AND revision=?",
                 params![if closed {"closed"} else {"closing"},op,self.revision])?==1,"stale assignment");
         }
         Ok((
-            json!({"experiment":e,"operation":op,"terminal":r.terminal,"slot":slot,
+            json!({"experiment":e,"operation":op,"terminal":terminal,"slot":slot,
             "allocation":allocation,"reconciliation":resolution,"report_sha":self.digest}),
             !same,
         ))

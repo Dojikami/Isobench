@@ -91,7 +91,7 @@ SQLite may maintain WAL sidecars. Never remove journals by hand.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 904 and uses SQLite
+writes schema 905 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -305,6 +305,12 @@ slot independently of committed requests. The only reserved resource here
 is the local one-call slot. Manual charge reports remain independent.
 No late report changes method events or turns a cancelled run into a success.
 
+A [tool lookup](agents.md#reconcile-a-tool-operation) uses the same supervisor
+lock, pinned status channel, receipt transaction and revision checks.
+[Tool evidence](../src/tool.sql) records the original operation and each new
+source. Only a positive availability report frees the exclusive tool slot.
+Late evidence cannot create another invocation or furnish input to the agent.
+
 ### Local operation protocol
 
 Offline assignments in this local protocol move from `issued` to `closed` when
@@ -353,7 +359,7 @@ decision. Use a new run for a fresh execution.
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
 | Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. Preview reserves nothing |
 | Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One engine and one optional tool. VM lifecycle remains external |
-| [Agent](agents.md) | Represented actor, serial calls, separate budgets, tool receipt binding, interruption, cancellation and offline journal replay | One controlled harness, no agent login, live stop guarantee or generic tool reconciliation |
+| [Agent](agents.md) | Parent activation, serial reservations, interruption, tool stop, late evidence, independent release and accounting | One represented actor and controlled harness. No agent login, hard live stop or general recovery of external effects |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
@@ -379,6 +385,6 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 904 upgrade](history.md#vertical-test-2) accepts 9, 901, 902 and 903.
+The [schema 905 upgrade](history.md#vertical-test-21) accepts 9 and 901 through 904.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

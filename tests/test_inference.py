@@ -115,7 +115,7 @@ class ServiceFixture(unittest.TestCase):
                                         target=target, rule=rule)))
         return self.cli("governance", "apply", path)
 
-    def hold_reply(self, cancel):
+    def hold_reply(self, cancel, service="inference"):
         # A test-only pipe holds the final line AFTER durable adapter output.
         held = self.root / "held"
         proxy = self.root / "hold.py"
@@ -130,7 +130,7 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
         return json.loads(line)
     first = relay()
     reply = child.stdout.readline()
-    if first["schema"] == "chat.assign/1":
+    if first["schema"] in ("chat.assign/1", "tool.assign/1"):
         sys.stdout.buffer.write(reply)
         sys.stdout.buffer.flush()
         relay()
@@ -144,8 +144,8 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
         sys.stdout.buffer.flush()
     child.stdin.close()
 """)
-        self.binding["inference"]["args"][:0] = ["-I", "-B", str(proxy), str(held)]
-        self.binding["inference"]["dependencies"].append(str(proxy))
+        self.binding[service]["args"][:0] = ["-I", "-B", str(proxy), str(held)]
+        self.binding[service]["dependencies"].append(str(proxy))
         self.profile.write_text(json.dumps(self.binding))
         self.start()
         args = [*getattr(self, "run_agent", self.resume), "--command-id", "5"*32]
@@ -159,9 +159,10 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
             else:
                 p.kill()
             p.communicate(timeout=10)
-        op = json.loads(held.read_bytes())["observation"]["operation"]
+        reply = json.loads(held.read_bytes())
+        op = reply.get("observation", reply)["operation"]
         self.cli(*args)
-        self.assertEqual(self.show()["inference_budget"]["committed"], 1)
+        self.assertEqual(self.show()[service + "_budget"]["committed"], 1)
         return op
 
 

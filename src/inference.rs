@@ -310,6 +310,25 @@ enum Dispatch {
     },
 }
 
+// The collocated harness supervisor and service adapters accept the same
+// single-owner offer. Activation is committed before confirmation.
+fn activate(
+    tx: &Connection,
+    assignment: &str,
+    op: &str,
+    run: &str,
+    scope: &Exchange,
+) -> Result<()> {
+    ensure!(tx.execute("UPDATE assignments SET state='active',revision=2 WHERE id=? AND revision=1 AND ownership=1
+        AND state='issued' AND supervisor='local-restricted' AND EXISTS(
+        SELECT 1 FROM operations o JOIN executions x ON o.run=x.id JOIN activities a ON a.id=o.activity
+        JOIN experiments e ON e.id=x.experiment WHERE o.id=? AND o.assignment=assignments.id
+        AND o.activity=x.activity AND a.experiment=e.id AND o.actor=? AND o.run=? AND o.state='running' AND o.request_sha=? AND x.state='running'
+        AND a.state='running' AND e.id=? AND e.state='active')",
+        params![assignment,op,scope.actor,run,scope.request_sha,scope.target])?==1,"stale assignment");
+    Ok(())
+}
+
 fn dispatch(
     store: &mut Store,
     install: &Installation,
@@ -387,6 +406,19 @@ fn dispatch(
     };
     let tx = store.db.transaction_with_behavior(Immediate)?;
     let h = &store.history;
+    // Execute permission can be restored while an offer is in flight.
+    // That does not reopen a parent already moved to Closing.
+    if r.definition.pins.tool.is_some()
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_calls c JOIN operations p ON c.parent=p.id
+         JOIN assignments a ON a.id=p.assignment WHERE c.operation=? AND p.run=? AND p.actor=?
+         AND p.state='running' AND a.state='active' AND a.revision=2 AND a.ownership=1)",
+            params![op, r.run, h.actor()],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return fail(Failure::Revoked);
+    }
     let ctx = json!({"phase":"activate","offer_sha":sha,"challenge":challenge,"operation":op,"assignment":assignment,"parameters_sha":parameters});
     let execute = governance::decide(&tx, h, h.actor(), "execute", &scope.target, ctx.clone())?;
     let call = governance::decide(&tx, h, h.actor(), request.action, request.destination, ctx)?;
@@ -406,16 +438,10 @@ fn dispatch(
     for d in [&execute, &call] {
         governance::index(&tx, h, assignment, d)?;
     }
-    ensure!(tx.execute("UPDATE assignments SET state='active',revision=2 WHERE id=? AND revision=1 AND ownership=1
-        AND state='issued' AND supervisor='local-restricted' AND EXISTS(
-        SELECT 1 FROM operations o JOIN executions x ON o.run=x.id JOIN activities a ON a.id=o.activity
-        JOIN experiments e ON e.id=x.experiment WHERE o.id=? AND o.assignment=assignments.id
-        AND o.actor=? AND o.run=? AND o.state='running' AND o.request_sha=? AND x.state='running'
-        AND a.state='running' AND e.id=? AND e.state='active')",
-        params![assignment,op,h.actor(),r.run,scope.request_sha,scope.target])?==1,"stale assignment");
+    activate(&tx, assignment, op, &r.run, scope)?;
     if r.definition.pins.tool.is_some() {
-        ensure!(tx.execute("UPDATE agent_calls SET offer_sha=? WHERE operation=? AND parameters_sha=? AND offer_sha IS NULL
-            AND (tool_allocation='reserved' OR tool_allocation IS NULL)",params![sha,op,parameters])?==1,"unbound call");
+        ensure!(tx.execute("UPDATE agent_calls SET offer_sha=?,activated_revision=? WHERE operation=? AND parameters_sha=? AND offer_sha IS NULL
+            AND (tool_allocation='reserved' OR tool_allocation IS NULL)",params![sha,h.next_revision(),op,parameters])?==1,"unbound call");
     }
     if !tool {
         ensure!(tx.execute("UPDATE inference_calls SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
@@ -437,6 +463,9 @@ fn dispatch(
     let confirmation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
         "challenge":challenge,"valid_ms":valid.as_millis(),
         "execution":execute.digest,"authority":call.digest,"expires":expires,"body":request.body});
+    if tool {
+        session.enable_cooperative_stop();
+    }
     if session.send(&confirmation, deadline).is_err() {
         return fail(Failure::Unconfirmed);
     }
@@ -468,11 +497,10 @@ fn dispatch(
     }
 }
 
-fn status(install: &Installation, pin: &Inference, op: &str, sha: &str) -> Result<Value> {
-    let mut session = start(install, pin)?;
+fn status(mut session: Session, protocol: &str, op: &str, sha: &str) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(10);
     session.send(
-        &json!({"schema":"chat.status/1","operation":op,"offer_sha":sha}),
+        &json!({"schema":format!("{protocol}.status/1"),"operation":op,"offer_sha":sha}),
         deadline,
     )?;
     session.receive(deadline, || Ok(()))
@@ -499,7 +527,7 @@ pub fn recover(store: &mut Store, r: &mut Record, install: &Installation) -> Res
             .inference
             .as_ref()
             .context("missing binding")?;
-        let response = status(install, pin, op, &sha)?;
+        let response = status(start(install, pin)?, "chat", op, &sha)?;
         if response != json!({"schema":"chat.unknown/1","offer_sha":sha})
             && response["schema"] != "chat.effect/1"
         {

@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 904. The example uses a POSIX shell. On Windows
+private directory for schema 905. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -114,9 +114,10 @@ in the stated unit. The older `--source` spelling remains an alias.
 required deliverables. Record an external reconciliation with
 `experiment settle EXP OBLIGATION --evidence SHA256`. This records the
 operator's reference without moving money or verifying the external
-settlement. It cannot settle a reserved inference request or release a slot.
-Use [inference reconciliation](inference.md#reconcile-a-terminal-run)
-for that operation. Late changes update the revision and accounting view and leave
+settlement. Manual charges leave service reservations and slots unchanged.
+Use [inference reconciliation](inference.md#reconcile-a-terminal-run) or
+[tool reconciliation](agents.md#reconcile-a-tool-operation) with the original
+service operation ID. Late changes update the revision and accounting view and leave
 recorded findings intact.
 
 ## Recover command outcomes

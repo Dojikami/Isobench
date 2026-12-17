@@ -84,7 +84,7 @@ pub fn issue(
 
 impl Store {
     pub fn exchange(&self, req: &Request, module_sha: &str) -> Result<Exchange> {
-        self.bound_exchange(req, module_sha, &wire::digest(req)?)
+        self.bound_exchange(req, module_sha, None)
     }
     // A continuation retains the initial executor operation. Its new message
     // is independently bound to this dispatch and never replaces the start.
@@ -92,7 +92,7 @@ impl Store {
         &self,
         req: &Request,
         module_sha: &str,
-        initial: &str,
+        initial: Option<&str>,
     ) -> Result<Exchange> {
         let b = &req.binding;
         let target = self.run_scope(&b.run)?;
@@ -106,15 +106,24 @@ impl Store {
             json!({"phase":"dispatch","request_sha":wire::digest(req)?,"destination":module_sha}),
         )?
         .require()?;
+        let (state, revision) = if initial.is_some() {
+            ("active", 2)
+        } else {
+            ("issued", 1)
+        };
+        let request_sha = wire::digest(req)?;
         let link:Option<(String,String)>=self.db.query_row(
             "SELECT o.activity,o.assignment FROM operations o JOIN assignments a ON a.id=o.assignment
             JOIN assignment_authority d ON d.assignment=a.id
             WHERE o.id=? AND o.run=? AND o.request_sha=? AND o.actor=? AND o.state='running'
-            AND a.state='issued' AND a.supervisor='local-restricted' AND a.ownership=1
+            AND a.state=? AND a.revision=? AND a.supervisor='local-restricted' AND a.ownership=1
             AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)
             AND d.permitted AND d.actor=? AND d.action=? AND d.target=?",
-            params![b.operation,b.run,initial,h.actor(),h.actor(),d.action,target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        ensure!(link.is_some() || target == b.run, "inactive_assignment");
+            params![b.operation,b.run,initial.unwrap_or(&request_sha),h.actor(),state,revision,h.actor(),d.action,target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        ensure!(
+            link.is_some() || (initial.is_none() && target == b.run),
+            "inactive_assignment"
+        );
         let (activity, assignment) = link.unzip();
         let at = now()?;
         let expires = d.expires().unwrap_or(at + 30).min(at + 30);
@@ -133,7 +142,7 @@ impl Store {
             actor: h.actor().into(),
             authorization: d.digest,
             target,
-            request_sha: wire::digest(req)?,
+            request_sha,
             module_sha: module_sha.into(),
             activity: activity
                 .map(TryInto::try_into)

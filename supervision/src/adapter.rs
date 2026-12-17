@@ -18,10 +18,22 @@ pub struct Session {
     child: Child,
     input: Option<ChildStdin>,
     replies: Receiver<Vec<u8>>,
+    cooperative_stop: bool,
 }
 impl Drop for Session {
     fn drop(&mut self) {
         self.input.take();
+        if self.cooperative_stop {
+            // Give a worker-owning adapter time to observe EOF and reap its
+            // child. Client exit is never evidence of target termination.
+            let until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < until {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -67,7 +79,12 @@ impl Session {
             child,
             input,
             replies,
+            cooperative_stop: false,
         })
+    }
+
+    pub fn enable_cooperative_stop(&mut self) {
+        self.cooperative_stop = true;
     }
 
     pub fn send(&mut self, message: &Value, deadline: Instant) -> Result<()> {

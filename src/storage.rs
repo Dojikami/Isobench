@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 904;
+const SCHEMA: i64 = 905;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -26,7 +26,10 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 903 {
         db.execute_batch(include_str!("reconciliation.sql"))?;
     }
-    db.execute_batch(include_str!("agent.sql"))?;
+    if from < 904 {
+        db.execute_batch(include_str!("agent.sql"))?;
+    }
+    db.execute_batch(include_str!("tool.sql"))?;
     for (table, check) in [
         (
             "assignments",
@@ -76,7 +79,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?;
     ensure!(
-        matches!(v, 0 | 9 | 901 | 902 | 903 | SCHEMA)
+        matches!(v, 0 | 9 | 901 | 902 | 903 | 904 | SCHEMA)
             && (v >= 901) == migrated
             && (v >= 902)
                 == db.query_row(
@@ -90,9 +93,15 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
                     [],
                     |r| r.get::<_, bool>(0)
                 )?
-            && (v == SCHEMA)
+            && (v >= 904)
                 == db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_calls')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?
+            && (v == SCHEMA)
+                == db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tool_evidence')",
                     [],
                     |r| r.get::<_, bool>(0)
                 )?,
@@ -325,12 +334,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901 | 902 | 903)),
-            "schema 9, 901, 902 or 903 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901 | 902 | 903 | 904)),
+            "schema 9, 901, 902, 903 or 904 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901 | 902 | 903),
-            "expected schema 9, 901, 902 or 903"
+            mode != Write::Upgrade || matches!(version, 9 | 901 | 902 | 903 | 904),
+            "expected schema 9, 901, 902, 903 or 904"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

@@ -212,7 +212,11 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
             )? == 1,
             "operation_closed"
         );
-        tx.execute("UPDATE assignments SET state=?,revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![assignment,reason,op])?;
+        if live && r.definition.pins.tool.is_some() {
+            crate::inference::agent::finish_assignment(tx, op, resolved, reason)?;
+        } else {
+            tx.execute("UPDATE assignments SET state=?,revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![assignment,reason,op])?;
+        }
         if role == Role::Executor {
             ensure!(
                 tx.execute(

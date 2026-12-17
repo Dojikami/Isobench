@@ -119,6 +119,20 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
             "SELECT c.*,o.actor,o.action,o.assignment,o.run FROM agent_calls c JOIN operations o ON c.operation=o.id WHERE c.experiment=? ORDER BY c.rowid",
             key
         )?);
+        if schema >= 905 {
+            v["tool_evidence"] = json!(rows(
+                db,
+                "SELECT e.* FROM tool_evidence e JOIN agent_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid",
+                key
+            )?);
+            for call in v["agent_calls"].as_array_mut().context("missing calls")? {
+                for field in ["controller_us", "reacquire_us"] {
+                    if let Some(data) = call[field].as_str() {
+                        call[field] = serde_json::from_str(data)?;
+                    }
+                }
+            }
+        }
     }
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation

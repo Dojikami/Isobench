@@ -1,6 +1,6 @@
 # Governed single-agent execution
 
-Vertical Test 2 runs a serial agent within one registered experiment. The
+Vertical Test 2.1 runs a serial agent within one registered experiment. The
 [executor module](../methods/repair/src/lib.rs) owns the prompt, action
 grammar, context selection and stopping rule. The
 [controller](../src/inference/agent.rs) accepts a generation request, a
@@ -115,13 +115,16 @@ asks to inspect a fixture, then accepts `TEST` followed by SQL or `SUBMIT`
 for the last tested query. A malformed model action fails the harness.
 
 The controller derives the actor from the authorized invocation. The parent
-operation binds the original request and task. Each continuation has a fresh
+operation binds the original request and task. The local supervisor validates
+the Issued offer under the supervisor lock. Before the first Wasm turn the
+controller rechecks authority, commits Active revision 2 and checks the active
+binding. Every continuation needs that same owner and revision, a fresh
 dispatch decision and a checked message digest. Before launching an adapter,
 the controller assigns a new child operation and assignment, links the
 parent and sequence, checks execution and destination grants, and reserves
 the call in one transaction. The adapter journals the offer and returns a
-one-use challenge. Activation checks both permissions again, binds the
-exact body digest and lease, and commits before sending the body. The
+one-use challenge. Activation checks the active parent and both permissions
+again, binds the exact body digest and lease, and commits before sending the body. The
 adapter recomputes the digest. The controller validates a response against
 the child, offer, request, limits and text digest before settling it.
 Workload events and prospective governance checks cannot authorize calls.
@@ -154,10 +157,10 @@ of its application-level result.
   Pre-activation failure returns the reservation. Unconfirmed activated
   effects keep their commitments. Use [late inference reconciliation](inference.md#reconcile-a-terminal-run)
   with the **child** ID. A late reply cannot change the submitted artifact.
-- An uncertain tool effect holds the installation's tool capacity. No
-  generic tool status, manual release or automatic replay exists. Preserve
-  the journal and contain the environment externally. VM retirement and
-  charge settlement are separate claims.
+- The parent is responsible for the local harness. It passes through Closing
+  to Closed when that work ends. Each child owns its separate obligations.
+  A revoked parent stays closed to new work even if access is restored
+  while an offer is in flight. Resolving a child cannot reopen the parent.
 - The Wasm assessor and checker compare the observed development rows for
   the submitted query with the key. The independent Python audit checks
   journal responses, actions, submission and that calculation without
@@ -166,6 +169,91 @@ of its application-level result.
   that report linked to the run, source hash and seal. The controller
   records neither deployment qualification nor implementation independence
   from a passing development test.
+
+### Reconcile a tool operation
+
+Inspect `experiment obligations EXP` and use the **child** operation ID.
+Keep the original installation, adapter code and protected journal available.
+With read and accounting authority, use the existing status command.
+
+```sh
+"$app" --profile "$installed" experiment reconcile EXP OPERATION
+"$app" experiment show EXP
+```
+
+The controller takes the supervisor lock and checks the original pins.
+Only an activated, unresolved tool under its original Closing assignment
+is eligible. The pinned adapter receives `tool.status/1` with the operation
+and offer digest. It receives no workload body or activation. The supplied
+adapter reads its protected journal without invoking the worker. It checks
+the offer, challenge, intent, response and final receipt. An intact
+synchronous result establishes completion, a released slot and one consumed
+call under the trusted worker contract. It returns digests and elapsed time
+without forwarding result text. A missing final receipt leaves the effect
+unknown. Corrupt or conflicting evidence fails the command.
+
+| Inspect | Meaning |
+| --- | --- |
+| `operations.state` | Confirmed execution outcome, or `unconfirmed` if the effect is unknown |
+| `agent_calls.tool_slot` | A held slot blocks other tool calls across the installation |
+| `agent_calls.tool_allocation` | A reserved or unresolved call remains committed to the experiment |
+| `tool_evidence` | Late reports linked to the child, receipt command, source and assignment revision |
+
+An installed adapter with its own qualified source can report `tool.effect/1`
+with `operation`, `offer_sha`, `parameters_sha`, `destination`, `source_sha`,
+`terminal` and `slot_available`. Only positive availability releases the slot.
+For `completed`, `failed` or `cancelled`, a separate optional `settlement`
+of `consumed` confirms a charge. Only verified prevention uses `prevented`
+and `returned`. A result digest requires completion. Elapsed time is optional.
+Use a distinct source digest for new evidence. These partial reports are
+covered by fixtures. The supplied adapter only resolves complete results.
+The controller preserves established facts, deduplicates reports and closes
+the assignment once all three obligations are resolved. Late status leaves
+the original run, findings, method record and evaluation intact.
+
+### Stop and preserve evidence
+
+On cancellation, revocation or lease expiry, the local supervisor closes
+the pipe and allows up to 500 ms for cooperative tool shutdown before
+terminating the client. The adapter also watches for controller loss. It
+requests termination of the POSIX worker group, escalating after 200 ms
+if the direct child is still alive. Windows targets the direct worker.
+Use an independent environment deadline and verify helper cessation,
+including across privilege and process-group boundaries. A stopped launcher,
+nonzero exit, deadline, missing journal or retired VM cannot settle an
+unknown effect. Keep the slot held and preserve the journal. There is no
+manual release or automatic redelivery.
+
+On failure, cancellation or interruption, inspect `agent_calls` by parent
+and sequence. Each reservation and activation records its controller
+revision. A verified reply commits the result digest, service interval,
+observation revision, first four controller offsets and both reacquisition
+intervals with settlement. Join inference usage by operation ID. Only a
+successful seal carries the fifth offset taken after commit. An absent
+`observed_revision` means the live observation did not commit, even if
+late evidence subsequently supplies a digest. Missing timings remain null.
+Preserve the controller store, checkpoints and protected adapter journals
+together. A failed method record alone cannot reconstruct the trajectory.
+
+### Check the corrective checkpoint
+
+Run the [agent suite](../tests/test_agent.py) above after rebuilding the
+release binaries. Check both the state transition and the effect at the
+worker boundary. Keep deployment evidence separate from the repository.
+
+| Exercise | Evidence to compare |
+| --- | --- |
+| Revoke execution during discovery and restore it before acceptance | The parent goes from Active to Closing. The pending child returns its reservation without submitting input. |
+| Cancel before and after tool activation | Only the former can release automatically. Compare intent, worker exit, parent disposition and child obligations. |
+| Lose the controller or withhold a completed reply | Check the original command, then compare run seals, worker count and the late evidence after status lookup and duplicate receipt delivery. |
+| Stop mid-trajectory or reject an action | Reopen the store and match earlier committed digests and timings to the protected journal. Check the incomplete tail separately. |
+| Supply partial, duplicate or conflicting reports through a pinned fixture | Verify both settlement orders, rejection of mismatched bindings and blocked admission while a slot remains held. |
+
+The counting service and fault injection in the tests are fixtures. Repeat
+containment checks on the actual worker identity with an independent deadline.
+Observe the worker separately from the client and preserve the protected
+journal before retiring the environment. A single passing deployment
+exercise cannot qualify future adapter or isolation changes.
 
 ## Measuring cumulative cost
 

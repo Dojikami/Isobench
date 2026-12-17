@@ -40,9 +40,14 @@ fn issue(
         governance::denial(h, call.action, "budget_exhausted")?;
         return Ok(Err(Failure::BudgetExhausted));
     }
-    if tool && tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_calls WHERE tool_allocation IN ('reserved','unresolved'))",
-        [],|row|row.get::<_,bool>(0))? {
-        governance::denial(h,call.action,"tool_capacity_unavailable")?;
+    if tool
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_calls WHERE tool_slot='held')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        governance::denial(h, call.action, "tool_capacity_unavailable")?;
         return Ok(Err(Failure::Unavailable));
     }
     let activity = scope
@@ -59,9 +64,11 @@ fn issue(
         .into_iter()
         .chain(permit.expires())
         .fold(scope.expires, i64::min);
-    ensure!(tx.execute("INSERT INTO assignments SELECT ?,activity,'local-restricted',?,1,'issued',1,NULL
-        FROM operations WHERE id=? AND run=? AND actor=? AND activity=? AND state='running' AND action='execute'",
-        params![assignment,call.action,b.operation,b.run,h.actor(),activity])?==1,"inactive parent");
+    ensure!(tx.execute("INSERT INTO assignments SELECT ?,p.activity,'local-restricted',?,1,'issued',1,NULL
+        FROM operations p JOIN assignments a ON p.assignment=a.id
+        WHERE p.id=? AND p.run=? AND p.actor=? AND p.activity=? AND p.state='running' AND p.action='execute'
+        AND a.id=? AND a.state='active' AND a.revision=2 AND a.ownership=1",
+        params![assignment,call.action,b.operation,b.run,h.actor(),activity,scope.assignment.as_ref().context("missing parent")?.as_str()])?==1,"inactive parent");
     tx.execute(
         "INSERT INTO operations VALUES(?,?,?,?,?,?,?,'running','pending')",
         params![
@@ -82,15 +89,15 @@ fn issue(
         governance::index(&tx, h, &assignment, d)?;
     }
     tx.execute(
-        "INSERT INTO agent_calls(operation,parent,seq,experiment,parameters_sha,tool_allocation)
-        VALUES(?,?,?,?,?,?)",
+        "INSERT INTO agent_calls(operation,parent,seq,experiment,parameters_sha,tool_allocation,tool_slot,reserved_revision)
+        VALUES(?,?,?,?,?,?,?,?)",
         params![
             op,
             b.operation,
             seq,
             e,
             call.parameters,
-            tool.then_some("reserved")
+            tool.then_some("reserved"),tool.then_some("held"),h.next_revision()
         ],
     )?;
     if !tool {
@@ -110,7 +117,7 @@ fn issue(
 }
 
 fn close(tx: &Connection, op: &str, resolved: bool, reason: &str) -> Result<()> {
-    let (state, disposition, assignment) = if resolved {
+    let (state, disposition) = if resolved {
         (
             if reason == "response" {
                 "completed"
@@ -118,10 +125,9 @@ fn close(tx: &Connection, op: &str, resolved: bool, reason: &str) -> Result<()> 
                 "cancelled"
             },
             "resolved",
-            "closed",
         )
     } else {
-        ("unconfirmed", "unresolved", "closing")
+        ("unconfirmed", "unresolved")
     };
     ensure!(
         tx.execute(
@@ -130,8 +136,41 @@ fn close(tx: &Connection, op: &str, resolved: bool, reason: &str) -> Result<()> 
         )? == 1,
         "child closed"
     );
-    tx.execute("UPDATE assignments SET state=?,reason=?,revision=revision+1 WHERE id=(SELECT assignment FROM operations WHERE id=?)",
-        params![assignment,reason,op])?;
+    finish_assignment(tx, op, resolved, reason)
+}
+
+// Each assignment owns its own effects. The local harness stops at the
+// terminal event. An activated child may still owe evidence or a charge.
+pub fn finish_assignment(tx: &Connection, op: &str, resolved: bool, reason: &str) -> Result<()> {
+    let revision: i64 = tx.query_row(
+        "SELECT a.revision FROM assignments a JOIN operations o ON o.assignment=a.id
+         WHERE o.id=? AND a.ownership=1 AND a.supervisor='local-restricted'
+         AND ((a.state='issued' AND a.revision=1) OR (a.state='active' AND a.revision=2)
+           OR (a.state='closing' AND a.reason='authority_lost' AND a.revision=3))",
+        [op],
+        |row| row.get(0),
+    )?;
+    if revision < 3 {
+        ensure!(
+            tx.execute(
+                "UPDATE assignments SET state='closing',reason=?,revision=revision+1
+             WHERE id=(SELECT assignment FROM operations WHERE id=?) AND revision=?",
+                params![reason, op, revision]
+            )? == 1,
+            "stale assignment"
+        );
+    }
+    if resolved {
+        ensure!(
+            tx.execute(
+                "UPDATE assignments SET state='closed',revision=revision+1
+             WHERE id=(SELECT assignment FROM operations WHERE id=? AND reconciliation='resolved')
+             AND state='closing' AND revision=?",
+                params![op, (revision + 1).min(3)]
+            )? == 1,
+            "stale assignment"
+        );
+    }
     Ok(())
 }
 
@@ -149,8 +188,12 @@ pub fn close_pending(tx: &Connection, parent: &str, event: &Event, reason: &str)
         );
         let resolved = if tool {
             tx.execute(
-                "UPDATE agent_calls SET tool_allocation=? WHERE operation=?",
-                params![if activated { "unresolved" } else { "returned" }, op],
+                "UPDATE agent_calls SET tool_allocation=?,tool_slot=? WHERE operation=?",
+                params![
+                    if activated { "unresolved" } else { "returned" },
+                    if activated { "held" } else { "released" },
+                    op
+                ],
             )?;
             !activated
         } else {
@@ -217,6 +260,31 @@ pub fn run(
     let _guard = supervisor_lock(store)?;
     let tool = install.pins.tool.as_ref().context("missing tool")?;
     let parent = &initial.binding.operation;
+    let assignment = scope
+        .assignment
+        .as_ref()
+        .context("missing parent assignment")?
+        .as_str();
+    let tx = store.db.transaction_with_behavior(Immediate)?;
+    let h = &store.history;
+    let decision = governance::decide(
+        &tx,
+        h,
+        h.actor(),
+        "execute",
+        &scope.target,
+        json!({"phase":"activate","operation":parent,"assignment":assignment,
+               "request_sha":scope.request_sha,"destination":scope.module_sha}),
+    )?
+    .require()?;
+    ensure!(
+        governance::now()? < scope.expires && scope.actor == h.actor(),
+        "stale parent"
+    );
+    governance::index(&tx, h, assignment, &decision)?;
+    activate(&tx, assignment, parent, &r.run, &scope)?;
+    store.history.commit(tx, "agent.activate")?;
+    let original = digest(initial)?;
     let started = Instant::now();
     let elapsed = || started.elapsed().as_micros() as u64;
     let mut req = initial.clone();
@@ -228,6 +296,7 @@ pub fn run(
     let fail = |reason| Ok(Some(Event::Failure { reason }));
     loop {
         let begin = elapsed();
+        scope = store.bound_exchange(&req, &scope.module_sha, Some(&original))?;
         if begin >= 300_000_000 {
             return fail(Failure::Deadline);
         }
@@ -290,9 +359,13 @@ pub fn run(
             consume(&tx, &op, obs)?;
         }
         ensure!(tx.execute("UPDATE agent_calls SET result_sha=?,elapsed_us=?,
-          tool_allocation=CASE WHEN tool_allocation='reserved' THEN 'consumed' END
+          tool_allocation=CASE WHEN tool_allocation='reserved' THEN 'consumed' END,
+          tool_slot=CASE WHEN tool_slot='held' THEN 'released' END,
+          observed_revision=?,controller_us=?,reacquire_us=?
           WHERE operation=? AND parent=? AND offer_sha=? AND parameters_sha=? AND result_sha IS NULL",
-          params![result,i64::try_from(reply.elapsed)?,op,parent,sha,call.parameters])?==1,"invalid child receipt");
+          params![result,i64::try_from(reply.elapsed)?,store.history.next_revision(),
+              serde_json::to_string(&[begin,invoked,reserved,received])?,
+              serde_json::to_string(&reacquire_us)?,op,parent,sha,call.parameters])?==1,"invalid child receipt");
         close(&tx, &op, true, "response")?;
         store.history.commit(tx, "agent.observe")?;
         let settled = elapsed();
@@ -317,6 +390,5 @@ pub fn run(
         if serde_json::to_vec(&req)?.len() > wire::MESSAGE {
             return fail(Failure::InvalidReply);
         }
-        scope = store.bound_exchange(&req, &scope.module_sha, &digest(initial)?)?;
     }
 }
