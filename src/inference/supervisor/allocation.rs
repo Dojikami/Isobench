@@ -45,7 +45,14 @@ impl Work<'_> {
         channels: &mut Channels,
     ) -> Result<Value> {
         self.check()?;
-        let mut message = json!({"scope":self.scope,"request":request});
+        // Only this trusted host enforces wall-clock validity. Pass the
+        // checked admission time to the isolated, import-free guest.
+        let admitted = governance::now()?;
+        ensure!(
+            budget.plan.permits(&self.scope, admitted) && admitted < self.authority.expires,
+            supervision::Deadline
+        );
+        let mut message = json!({"scope":self.scope,"request":request,"admitted_at":admitted});
         let mut generated = false;
         for seq in 1..=65 {
             self.check()?;
@@ -251,11 +258,12 @@ pub(super) fn run(
             json!({"failure":reason})
         }
     };
+    let local_ceased = work.harness.stop_and_wait() && budget.plan.workload_sha.is_none();
     drop(work.harness);
     let elapsed = budget.started.elapsed().as_micros();
     work.journal.append(
         "finished",
-        json!({"digest":digest(&result)?,"elapsed_us":elapsed,"failure":result.get("failure")}),
+        json!({"digest":digest(&result)?,"elapsed_us":elapsed,"local_ceased":local_ceased,"failure":result.get("failure")}),
     )?;
     work.journal.reply(result)
 }

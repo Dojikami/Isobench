@@ -22,20 +22,30 @@ pub struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop_and_wait();
+    }
+}
+impl Session {
+    /// Confirms only the directly owned OS process. A transport client
+    /// cannot establish cessation of a remote workload or worker.
+    pub fn stop_and_wait(&mut self) -> bool {
         self.input.take();
+        if self.child.try_wait().is_ok_and(|s| s.is_some()) {
+            return true;
+        }
         if self.cooperative_stop {
             // Give a worker-owning adapter time to observe EOF and reap its
             // child. Client exit is never evidence of target termination.
             let until = Instant::now() + Duration::from_millis(500);
             while Instant::now() < until {
                 if let Ok(Some(_)) = self.child.try_wait() {
-                    return;
+                    return true;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.wait().is_ok()
     }
 }
 

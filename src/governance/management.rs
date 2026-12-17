@@ -405,7 +405,7 @@ impl Cli {
                 grant,
                 revision,
                 policy,
-            } => assignment::affected(&store.db, grant, revision, policy),
+            } => assignment::affected(store, grant, revision, policy),
             _ => unreachable!(),
         }
     }

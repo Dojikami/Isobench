@@ -699,10 +699,12 @@ impl Store {
             next,
         } = prepared;
         let n = record.log.len();
-        if record.definition.pins.tool.is_some() && record.log.len() == 2 {
-            crate::inference::agent::settle_batch(tx, history, record)?;
-        }
-        crate::experiment::execution::transition(tx, record, history.actor())?;
+        let ceased = if record.definition.pins.tool.is_some() && record.log.len() == 2 {
+            crate::inference::agent::settle_batch(tx, history, record)?
+        } else {
+            false
+        };
+        crate::experiment::execution::transition(tx, record, history.actor(), ceased)?;
         if let Some(Event::Start {
             role,
             operation,

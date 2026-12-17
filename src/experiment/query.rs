@@ -144,6 +144,13 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     }
     if schema >= 908 && v.get("tool_budget").is_some() {
         crate::inference::agent::show_allocation(store, key, &mut v)?;
+        v["execution_evidence"] = json!(rows(
+            db,
+            "SELECT e.* FROM effect_evidence e
+            JOIN operations o ON o.id=e.operation JOIN activities t ON o.activity=t.id
+            WHERE o.action='execute' AND t.experiment=? ORDER BY e.rowid",
+            key
+        )?);
     }
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation

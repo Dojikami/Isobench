@@ -162,7 +162,11 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
         reply = json.loads(held.read_bytes())
         op = reply.get("observation", reply)["operation"]
         self.cli(*args)
-        self.assertEqual(self.show()[service + "_budget"]["committed"], 1)
+        view = self.show()
+        budget = view[service + "_budget"]
+        self.assertEqual(budget["committed"] - budget.get("delegated", 0), 1)
+        self.assertEqual(budget["available"] + budget["committed"] + budget["consumed"],
+                         budget["allocated"])
         return op
 
 

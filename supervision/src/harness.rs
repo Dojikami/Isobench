@@ -131,13 +131,17 @@ mod portable {
         })
     }
     #[unsafe(no_mangle)]
-    pub extern "C" fn turn(now: i64) -> u64 {
+    pub extern "C" fn turn() -> u64 {
         INSTANCE.with_borrow_mut(|s| {
-            let input = wire::decode(&s.input).expect("invalid frame");
+            let input: Value = wire::decode(&s.input).expect("invalid frame");
             if let Some(h) = &mut s.harness {
                 h.resume(input).expect("invalid result");
             } else {
-                s.harness = Some(Harness::open(&s.code, input, now).expect("invalid assignment"));
+                let admitted = input["admitted_at"]
+                    .as_i64()
+                    .expect("missing supervisor time");
+                s.harness =
+                    Some(Harness::open(&s.code, input, admitted).expect("invalid assignment"));
             }
             s.response = s.harness.as_mut().unwrap().turn().expect("executor failed");
             ((s.response.as_ptr() as u64) << 32) | s.response.len() as u64

@@ -283,7 +283,11 @@ flag.write_text("escaped")
         view = self.show()
         allocation = view["supervisor_allocation"]
         self.assertEqual(allocation["last_event"], "call_intent")
-        self.assertEqual(view["inference_budget"]["committed"], 1)
+        self.assertEqual(view["inference_budget"]["committed"], 6)
+        self.assertEqual(view["inference_budget"]["in_flight"], 1)
+        for name in ("inference_budget", "tool_budget"):
+            b = view[name]
+            self.assertEqual(b["allocated"], b["committed"] + b["consumed"] + b["available"])
         path = self.home / "supervisor" / (allocation["operation"] + ".log")
         raw = path.read_bytes()
         first = json.loads(raw[4:4+int.from_bytes(raw[:4], "big")])

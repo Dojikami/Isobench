@@ -33,7 +33,7 @@ for await (const chunk of process.stdin) {
     assert.equal(end, line.length - 1);
     write(line.subarray(0, end), 0);
     line = Buffer.alloc(0);
-    const result = api.turn(BigInt(Math.floor(Date.now() / 1000)));
+    const result = api.turn();
     const length = Number(result & 0xffffffffn);
     assert(length > 0 && length < limit);
     const output = Buffer.from(api.memory.buffer, Number(result >> 32n), length);

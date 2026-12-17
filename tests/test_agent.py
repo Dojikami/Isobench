@@ -54,6 +54,18 @@ class AgentFixture(ServiceFixture):
 
 
 class Agent(AgentFixture):
+    def check_parent(self, view):
+        parent = view["operations"][0]
+        raw = (self.home / "supervisor" / (parent["id"] + ".log")).read_bytes()
+        while raw:
+            size = int.from_bytes(raw[:4], "big")
+            last = json.loads(raw[4:4+size])
+            raw = raw[4+size:]
+        ceased = last["event"] == "finished" and last["data"]["local_ceased"]
+        self.assertEqual(parent["reconciliation"], "resolved" if ceased else "unresolved")
+        self.assertEqual(view["assignments"][0]["state"], "closed" if ceased else "closing")
+        return [r for r in view["unresolved_operations"] if r["id"] != parent["id"]]
+
     def check_observations(self, count):
         state = self.show()
         calls = state["agent_calls"]
@@ -134,7 +146,7 @@ class Agent(AgentFixture):
         self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
         self.assertEqual(self.cli("show", self.run_id)["record_sha"], original["record_sha"])
         self.assertEqual(len(self.server.requests), 1)
-        self.assertFalse(self.show()["unresolved_operations"])
+        self.assertFalse(self.check_parent(self.show()))
         self.cli("integrity")
 
     def test_trajectory(self):
@@ -212,7 +224,8 @@ class Agent(AgentFixture):
         self.assertEqual(state["inference_budget"]["committed"], 1)
         self.assertEqual(state["runs"][0]["state"], "cancelled")
         self.check_observations(1)
-        self.assertEqual(len(state["unresolved_operations"]), 1)
+        self.assertEqual(len(self.check_parent(state)), 1)
+        self.assertEqual(len(state["unresolved_operations"]), 2)
         self.cli("integrity")
 
     def test_parent_revoked_before_child_activation(self):
@@ -231,7 +244,7 @@ class Agent(AgentFixture):
             # adapter responds. A new grant must not revive the old lease.
             self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
             self.policy("allow", "execute", self.e)
-            self.assertEqual(self.show()["assignments"][0]["state"], "closed")
+            self.assertEqual(self.show()["assignments"][0]["state"], "closing")
             self.server.accept.set()
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.show()["inference_calls"][0]["allocation"], "returned")
@@ -290,7 +303,7 @@ runpy.run_path(sys.argv[2], run_name="__main__")
         self.assertEqual(view["agent_calls"][-1]["tool_slot"], "held")
         self.assertEqual(view["operations"][-1]["state"], "unconfirmed")
         self.assertEqual(view["assignments"][-1]["state"], "closing")
-        self.assertEqual(view["assignments"][0]["state"], "closed")
+        self.assertEqual(len(self.check_parent(view)), 1)
         # The adapter's relative lease can end before the controller timer.
         if how == "timeout":
             self.assertIn(self.cli("show", self.run_id)["failure"]["reason"], ("deadline", "unconfirmed"))
@@ -330,7 +343,7 @@ print("private output")
         self.policy("allow", "account", self.e)
         self.cli("experiment", "reconcile", "1"*32, op, error="reconciliation_unavailable")
         self.cli("experiment", "reconcile", self.e, view["operations"][0]["id"],
-                 error="reconciliation_unavailable")
+                 error="execution_evidence_unavailable")
         self.binding["tool"]["calls"] += 1
         self.profile.write_text(json.dumps(self.binding))
         self.cli(*args, error="installation_changed")
@@ -359,7 +372,7 @@ print("private output")
         self.assertNotIn("private output", json.dumps(after))
         self.assertEqual(after["tool_budget"]["consumed"], 1)
         self.assertEqual(len(after["tool_evidence"]), 1)
-        self.assertEqual(after["unresolved_operations"], [])
+        self.assertEqual(self.check_parent(after), [])
         self.assertEqual(initial["record_sha"], self.cli("show", self.run_id)["record_sha"])
         self.assertEqual(counter.read_text(), "x")
         self.cli("integrity")
@@ -432,7 +445,7 @@ print("private output")
         self.e = old
         submit(slot_available=True, source_sha="b"*64)
         self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
-        self.assertEqual(self.show()["unresolved_operations"], [])
+        self.assertEqual(self.check_parent(self.show()), [])
 
     def test_tool_verified_prevention(self):
         submit = self.tool_report()
@@ -441,7 +454,7 @@ print("private output")
         view = self.show()
         self.assertEqual(view["operations"][-1]["state"], "cancelled")
         self.assertEqual(view["tool_budget"]["available"], 6)
-        self.assertEqual(view["unresolved_operations"], [])
+        self.assertEqual(self.check_parent(view), [])
 
     def test_cancel_issued_tool(self):
         block = self.root / "block.py"

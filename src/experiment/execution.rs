@@ -94,7 +94,12 @@ fn advance(
 }
 
 // This hook runs inside the same transaction as the authoritative record pointer.
-pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> {
+pub fn transition(
+    tx: &Transaction<'_>,
+    r: &Record,
+    caller: &str,
+    executor_ceased: bool,
+) -> Result<()> {
     let Some(w) = work(tx, &r.run)? else {
         return Ok(());
     };
@@ -195,12 +200,15 @@ pub fn transition(tx: &Transaction<'_>, r: &Record, caller: &str) -> Result<()> 
         };
         let live = role == Role::Executor && r.definition.pins.inference.is_some();
         let resolved = if live && r.definition.pins.tool.is_some() {
-            true
+            executor_ceased
         } else {
             !live || crate::inference::settle(tx, op, event, reason)?
         };
         let (operation, reconciliation, assignment) = if resolved {
             (status, "resolved", "closed")
+        } else if matches!(event, Event::Seal { .. }) {
+            // The sealed output is verified. Environment cessation is separate.
+            ("completed", "unresolved", "closing")
         } else {
             ("unconfirmed", "unresolved", "closing")
         };
@@ -634,7 +642,7 @@ mod tests {
                 request_sha,
             });
             assert!(
-                transition(&tx, &record, store.history.owner())
+                transition(&tx, &record, store.history.owner(), false)
                     .unwrap_err()
                     .to_string()
                     .contains("unsupported_activity_template")

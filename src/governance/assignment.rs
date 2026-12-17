@@ -143,7 +143,7 @@ impl Store {
 // A waiting call admits control changes. Revocation can interrupt the
 // transport but cannot prove that the service has stopped.
 pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
-    let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target,d.expires FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
+    let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target,d.expires,d.decision FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
         WHERE a.state IN ('issued','active') AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)")?;
     let rows = stmt
         .query_map([], |r| {
@@ -153,17 +153,19 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, actor, action, target, previous_expiry) in &rows {
-        let d = decide(
+    for (id, actor, action, target, previous_expiry, previous) in &rows {
+        let d = decide_with_path(
             db,
             h,
             actor,
             action,
             target,
-            json!({"assignment":id,"revision":h.next_revision(),"phase":"reassessment"}),
+            json!({"assignment":id,"revision":h.next_revision(),"phase":"reassessment","previous":previous}),
+            Some(previous),
         )?;
         index(db, h, id, &d)?;
         // A shorter replacement path must not leave an older, longer
@@ -180,7 +182,7 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
 }
 
 pub fn affected(
-    db: &Connection,
+    store: &Store,
     grant: Option<String>,
     revision: Option<i64>,
     policy: Option<i64>,
@@ -189,9 +191,10 @@ pub fn affected(
         policy.is_none() || revision.is_none(),
         "unexpected_revision"
     );
+    let db = &store.db;
     let mut stmt=db.prepare(
         "SELECT d.assignment,d.decision,d.revision,d.actor,d.action,d.target,d.permitted,a.state,o.id,o.reconciliation,
-         (SELECT permitted FROM assignment_authority WHERE assignment=a.id AND action=d.action ORDER BY revision DESC LIMIT 1)
+         (SELECT permitted FROM assignment_authority WHERE assignment=a.id AND action=d.action ORDER BY revision DESC LIMIT 1),o.state
          FROM assignment_authority d JOIN assignments a ON a.id=d.assignment JOIN operations o ON o.assignment=a.id
          WHERE EXISTS(SELECT 1 FROM assignment_grants g WHERE g.decision=d.decision AND g.grant_id=?1 AND (?2 IS NULL OR g.revision=?2))
          OR EXISTS(SELECT 1 FROM assignment_policies p WHERE p.decision=d.decision AND p.revision=?3) ORDER BY d.revision,a.rowid")?;
@@ -199,9 +202,116 @@ pub fn affected(
         "assignment":r.get::<_,String>(0)?,"decision":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
         "actor":r.get::<_,String>(3)?,"action":r.get::<_,String>(4)?,"target":r.get::<_,String>(5)?,
         "permitted_at_revision":r.get::<_,bool>(6)?,"state":r.get::<_,String>(7)?,
-        "operation":r.get::<_,String>(8)?,"reconciliation":r.get::<_,String>(9)?,"last_decision_permitted":r.get::<_,bool>(10)?
+        "operation":r.get::<_,String>(8)?,"reconciliation":r.get::<_,String>(9)?,"last_decision_permitted":r.get::<_,bool>(10)?,"operation_state":r.get::<_,String>(11)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"decisions":rows,"live_revocation":"unavailable","stop_verified":false}))
+    let mut decisions = Vec::new();
+    for decision in rows {
+        decisions.push(decision.clone());
+        if matches!(decision["action"].as_str(), Some("tool" | "inference"))
+            && crate::storage::version(db)? >= 908
+        {
+            project_children(store, &decision, &mut decisions)?;
+        }
+    }
+    Ok(json!({"decisions":decisions,"live_revocation":"unavailable","stop_verified":false}))
+}
+
+// Decisions stay on the assignment that made them. Project the child
+// identity at query time, including the period before its atomic import.
+fn project_children(store: &Store, d: &Value, out: &mut Vec<Value>) -> Result<()> {
+    let db = &store.db;
+    let parent = d["operation"].as_str().context("parent operation")?;
+    let Some((seq,head,revision))=db.query_row(
+        "SELECT seq,head,revision FROM supervisor_checkpoints WHERE operation=? AND revision IS NOT NULL",
+        [parent],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,i64>(2)?))).optional()? else {return Ok(())};
+    let action = d["action"].as_str().context("decision action")?;
+    let target = d["target"].as_str().context("decision target")?;
+    let mut row = d.clone();
+    row["parent"] = json!(parent);
+    row["parent_assignment"] = d["assignment"].clone();
+    row["allocation_revision"] = json!(revision);
+    row["provenance"] = json!(if d["revision"] == revision {
+        "allocation"
+    } else {
+        "reassessment"
+    });
+    if d["operation_state"] == "running" {
+        use crate::inference::supervisor::{Checkpoint, segment};
+        let segment = segment(
+            &store.root,
+            &store.history.witnesses(),
+            parent,
+            &Checkpoint { seq, head },
+            false,
+        )?;
+        for (i, item) in segment
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v["event"] == "reserved")
+        {
+            let offer = &item["data"]["offer"];
+            if offer["destination"] != target
+                || offer["schema"]
+                    != if action == "tool" {
+                        "tool.assign/1"
+                    } else {
+                        "chat.assign/1"
+                    }
+            {
+                continue;
+            }
+            row["assignment"] = offer["exchange"]["assignment"].clone();
+            row["operation"] = offer["operation"].clone();
+            let next = segment.entries.get(i + 1);
+            let intent = next.is_some_and(|x| x["event"] == "call_intent");
+            let observed = segment
+                .entries
+                .get(i + 2)
+                .is_some_and(|x| x["event"] == "call_observed");
+            row["operation_state"] = json!(if observed {
+                "observed"
+            } else if intent || (next.is_none() && segment.interrupted) {
+                "unconfirmed"
+            } else {
+                "reserved"
+            });
+            row["state"] = json!(if observed {
+                "closing"
+            } else if intent {
+                "active"
+            } else {
+                "issued"
+            });
+            row["reconciliation"] = json!("pending");
+            out.push(row.clone());
+        }
+    } else {
+        let mut stmt = db.prepare_cached(
+            "SELECT o.assignment,o.id,a.state,o.state,o.reconciliation FROM agent_calls c
+            JOIN operations o ON o.id=c.operation JOIN assignments a ON a.id=o.assignment
+            LEFT JOIN inference_calls i ON i.operation=o.id
+            WHERE c.parent=? AND o.action=? AND coalesce(c.tool_resource,i.destination)=?
+            AND c.reserved_revision=? ORDER BY c.seq",
+        )?;
+        let mut rows = stmt.query(params![parent, action, target, revision])?;
+        while let Some(child) = rows.next()? {
+            for (index, key) in [
+                "assignment",
+                "operation",
+                "state",
+                "operation_state",
+                "reconciliation",
+            ]
+            .iter()
+            .enumerate()
+            {
+                row[*key] = json!(child.get::<_, String>(index)?);
+            }
+            out.push(row.clone());
+        }
+    }
+    Ok(())
 }
 
 pub fn check(store: &mut Store, path: &Path) -> Result<Value> {

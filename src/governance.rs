@@ -177,6 +177,7 @@ fn resolve(
     h: &History,
     s: &Scope<'_>,
     p: &mut PathEvidence,
+    preferred: Option<&str>,
 ) -> Result<Option<&'static str>> {
     let local: String = db.query_row(
         "SELECT id FROM actors WHERE principal=?",
@@ -191,8 +192,9 @@ fn resolve(
         let rep:Option<(String,i64,i64)>=db.query_row(
             "SELECT id,revision,expires FROM grants WHERE subject=? AND issuer='local' AND represented=?
              AND action IN ('*',?) AND target IN ('*',?) AND expires>? AND NOT EXISTS(SELECT 1 FROM revocations WHERE grant_id=grants.id)
-             ORDER BY expires DESC,id LIMIT 1",
-             params![local,s.actor,s.action,s.target,s.at],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+             ORDER BY EXISTS(SELECT 1 FROM assignment_grants WHERE decision=? AND grant_id=grants.id) DESC,
+             expires DESC,id LIMIT 1",
+             params![local,s.actor,s.action,s.target,s.at,preferred],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((key, rev, until)) = rep else {
             return Ok(Some("representation_denied"));
         };
@@ -205,8 +207,10 @@ fn resolve(
     if !eligible(db, s.actor, s.action)? {
         return Ok(Some("role_denied"));
     }
-    let mut stmt=db.prepare("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?) ORDER BY revision DESC,id")?;
-    let mut rows = stmt.query(params![s.actor, s.action, s.target])?;
+    let mut stmt=db.prepare("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
+         ORDER BY EXISTS(SELECT 1 FROM assignment_grants WHERE decision=? AND grant_id=grants.id) DESC,
+                  revision DESC,id")?;
+    let mut rows = stmt.query(params![s.actor, s.action, s.target, preferred])?;
     while let Some(row) = rows.next()? {
         let mut candidate = p.clone();
         if path(db, s, &row.get::<_, String>(0)?, &mut candidate)? {
@@ -244,6 +248,20 @@ pub(super) fn decide(
     target: &str,
     context: Value,
 ) -> Result<Decision> {
+    decide_with_path(db, h, actor, action, target, context, None)
+}
+
+// Preserve the selected chain on reassessment only if it still satisfies
+// every identity, scope, policy, expiry and revocation check.
+fn decide_with_path(
+    db: &Connection,
+    h: &History,
+    actor: &str,
+    action: &str,
+    target: &str,
+    context: Value,
+    preferred: Option<&str>,
+) -> Result<Decision> {
     let s = Scope {
         actor,
         action,
@@ -251,7 +269,7 @@ pub(super) fn decide(
         at: now()?,
     };
     let mut p = PathEvidence::default();
-    let denied = resolve(db, h, &s, &mut p)?;
+    let denied = resolve(db, h, &s, &mut p, preferred)?;
     let digest = h.access(
         &json!({"actor":actor,"action":action,"target":target,"time":s.at,
         "allowed":denied.is_none(),"reason":denied,"authority":p,"context":context}),
@@ -381,6 +399,7 @@ mod tests {
                     at,
                 },
                 &mut PathEvidence::default(),
+                None,
             )
             .unwrap()
         };

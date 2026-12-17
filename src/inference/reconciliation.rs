@@ -53,7 +53,20 @@ struct Availability {
     source_sha: String,
     available: bool,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cessation {
+    schema: String,
+    operation: String,
+    assignment: String,
+    ownership: u32,
+    request_sha: String,
+    run: String,
+    source_sha: String,
+    terminal: String,
+}
 enum Effect {
+    Execution(Cessation),
     Available(Availability, bool),
     Chat(Report),
     Tool(ToolReport),
@@ -71,6 +84,66 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
     // The writer excludes new launches. A concurrent supervisor awaiting
     // its cancelled client must finish cleanup before we inspect status.
     let _guard = supervisor_lock(store)?;
+    let parent = store
+        .db
+        .query_row(
+            "SELECT o.run,o.assignment,o.request_sha,a.revision,o.state FROM operations o
+        JOIN assignments a ON a.id=o.assignment JOIN activities t ON t.id=a.activity
+        JOIN supervisor_checkpoints s ON s.operation=o.id
+        WHERE t.experiment=? AND o.id=? AND o.action='execute' AND o.reconciliation='unresolved'
+        AND a.state='closing' AND a.ownership=1 AND s.revision IS NOT NULL",
+            params![e, op],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((run, assignment, request, revision, state)) = parent {
+        let record = store.load(&run)?;
+        let pins = &record.definition.pins;
+        ensure!(
+            pins.tool.is_some() && pins.observer_sha.is_some(),
+            "execution_evidence_unavailable"
+        );
+        let mut observer = Installation::status_channel(profile, pins, false)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        observer.send(
+            &json!({"schema":"execution.status/1","operation":op,"assignment":assignment,
+            "request_sha":request,"run":run,"ownership":1}),
+            deadline,
+        )?;
+        let value = observer.receive(deadline, || Ok(()))?;
+        let digest = digest(&value)?;
+        let fact: Cessation = serde_json::from_value(value)?;
+        ensure!(
+            fact.schema == "execution.ceased/1"
+                && fact.run == run
+                && fact.operation == op
+                && fact.assignment == assignment
+                && fact.request_sha == request
+                && fact.ownership == 1
+                && crate::catalog::sha(&fact.source_sha)
+                && match state.as_str() {
+                    "completed" => fact.terminal == "completed",
+                    "unconfirmed" => matches!(fact.terminal.as_str(), "failed" | "cancelled"),
+                    _ => false,
+                },
+            "invalid execution evidence"
+        );
+        return Ok(Evidence {
+            report: Effect::Execution(fact),
+            digest,
+            revision,
+            finish: None,
+            elapsed_us: None,
+        });
+    }
     let (run, offer, parameters, revision, adapter, limit, tool) = store
         .db
         .query_row(
@@ -281,15 +354,43 @@ impl Evidence {
             row.get::<_, bool>(0)
         })?;
         let (terminal, source, available, settlement) = match &self.report {
+            Effect::Execution(r) => {
+                ensure!(!same && r.operation==op && tx.execute(
+                    "INSERT INTO effect_evidence SELECT ?,?,?,?, ?,?,0,NULL,unixepoch()
+                     WHERE NOT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?5 OR operation=?1)",
+                    params![op,self.revision+1,command,r.terminal,r.source_sha,self.digest])?==1,
+                    "execution_evidence_conflict");
+                ensure!(tx.execute("UPDATE operations SET state=?,reconciliation='resolved'
+                    WHERE id=? AND assignment=? AND reconciliation='unresolved' AND action='execute'",
+                    params![r.terminal,op,r.assignment])?==1,"stale execution");
+                ensure!(
+                    tx.execute(
+                        "UPDATE assignments SET state='closed',revision=revision+1
+                    WHERE id=? AND revision=? AND state='closing' AND ownership=1",
+                        params![r.assignment, self.revision]
+                    )? == 1,
+                    "stale assignment"
+                );
+                return Ok((
+                    json!({"experiment":e,"operation":op,"terminal":r.terminal,
+                    "reconciliation":"resolved","report_sha":self.digest}),
+                    true,
+                ));
+            }
             Effect::Available(r, _) => {
                 if !same {
                     let update = if tool {
-                        "UPDATE agent_calls SET tool_slot='released' WHERE operation=? AND experiment=? AND tool_resource=? AND tool_slot='held'"
+                        "UPDATE agent_calls SET tool_slot='released' WHERE operation=? AND experiment=? AND coalesce(tool_resource, (SELECT destination FROM tool_budgets WHERE experiment=?2))=?3
+                            AND offer_sha=?4 AND parameters_sha=?5 AND tool_slot='held'"
                     } else {
-                        "UPDATE inference_calls SET slot='released' WHERE operation=? AND experiment=? AND resource=? AND slot='held'"
+                        "UPDATE inference_calls SET slot='released' WHERE operation=? AND experiment=? AND coalesce(resource,destination)=?3 AND destination=?3
+                            AND offer_sha=?4 AND parameters_sha=?5 AND slot='held'"
                     };
                     ensure!(
-                        tx.execute(update, params![op, e, r.destination])? == 1
+                        tx.execute(
+                            update,
+                            params![op, e, r.destination, r.offer_sha, r.parameters_sha]
+                        )? == 1
                             && !tx.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?)",
                                 [&r.source_sha],

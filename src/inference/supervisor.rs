@@ -302,11 +302,12 @@ impl Pending {
         request: &wire::Request,
         scope: &Exchange,
         authority: &Authority,
+        deadline: Instant,
     ) -> Result<()> {
         self.session.send(
             &json!({"schema":"agent.activate/1","challenge":self.challenge,"scope":scope,
             "authority":authority,"request":request}),
-            Instant::now() + Duration::from_secs(10),
+            deadline,
         )
     }
 }

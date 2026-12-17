@@ -181,7 +181,16 @@ pub fn run(
         params![plan.requests, plan.calls, revision, parent],
     )?;
     store.history.commit(tx, "agent.allocate")?;
-    if governance::now()? >= scope.expires || pending.activate(initial, &scope, &authority).is_err()
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let remaining = |end: i64| Duration::from_secs(end.max(0) as u64).saturating_sub(now);
+    let instant = Instant::now();
+    let activation =
+        instant + remaining(scope.expires.min(authority.expires)).min(Duration::from_secs(10));
+    let deadline = instant + remaining(authority.expires).min(Duration::from_secs(300));
+    if activation <= instant
+        || pending
+            .activate(initial, &scope, &authority, activation)
+            .is_err()
     {
         supervisor::segment(
             &store.root,
@@ -194,9 +203,12 @@ pub fn run(
     }
     let anchor = pending.cursor;
     let session = pending.session;
-    let deadline = Instant::now() + Duration::from_secs(300);
     let waiting = store.wait_for_service(|db| {
         session.receive(deadline, || {
+            ensure!(
+                governance::now()? < authority.expires,
+                supervision::Deadline
+            );
             if db.runtime.is_some() {
                 db.check_session()?;
                 if db.poll_controls()? {
@@ -220,6 +232,9 @@ pub fn run(
             return Ok(None);
         }
         return fail(Failure::Revoked);
+    }
+    if Instant::now() >= deadline || governance::now()? >= authority.expires {
+        return fail(Failure::Deadline);
     }
     let Ok(report) = response else {
         return fail(Failure::Interrupted);
@@ -266,7 +281,7 @@ fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 // Normal completion, interruption, cancellation and staged-event recovery
 // converge here. The parent, all observed charges and any outstanding
 // commitment are published in the same controller transaction.
-pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<()> {
+pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<bool> {
     let Event::Start {
         operation: parent, ..
     } = &r.log[0]
@@ -274,7 +289,8 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<(
         anyhow::bail!("missing start")
     };
     let Some(anchor) = head(tx, parent)? else {
-        return Ok(());
+        // No activation decision was committed.
+        return Ok(true);
     };
     ensure!(anchor.seq == 2, "allocation already processed");
     let segment = supervisor::segment(h.root(), &h.witnesses(), parent, &anchor, true)?;
@@ -467,7 +483,15 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<(
     } else if end.seq > 2 {
         end.commit(tx, parent)?;
     }
-    Ok(())
+    // No authority after the fence, but a workload already admitted can
+    // outlive both the controller and its transport. Only the local
+    // private harness has a directly verifiable process wait.
+    Ok(!segment.interrupted
+        && (items.len() == 2
+            || (r.definition.pins.workload_sha.is_none()
+                && items.last().is_some_and(|v| {
+                    v["event"] == "finished" && v["data"]["local_ceased"] == true
+                }))))
 }
 
 // While the assignment owns its units the controller cannot offer them
@@ -524,8 +548,11 @@ pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<(
                     consumed += 1;
                 }
             }
-            b["committed"] = json!(b["committed"].as_i64().context("commitments")? + committed);
+            b["committed"] =
+                json!(b["committed"].as_i64().context("commitments")? + amount - consumed);
             b["consumed"] = json!(b["consumed"].as_i64().context("consumption")? + consumed);
+            // Both outstanding effects and unused shares are commitments.
+            b["in_flight"] = json!(committed);
             b["delegated"] = json!(amount - committed - consumed);
         }
     }
