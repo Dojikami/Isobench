@@ -116,6 +116,14 @@ impl History {
                 .context("outcome_unknown: changed integrity store")?
             {
                 let (key, ext) = name.split_once('.').context("invalid entry")?;
+                if kind == 3 {
+                    crate::inference::supervisor::verify_operation(
+                        db,
+                        self.archive.parent().context("no store")?,
+                        key,
+                    )?;
+                    continue;
+                }
                 if kind == 2 {
                     self.read_access(key)?;
                     continue;
@@ -483,6 +491,7 @@ impl History {
             };
             ensure!(matches, "authority reference mismatch");
         }
+        crate::inference::supervisor::verify_all(db, root)?;
         // Check for extra objects (including a later intent or checkpoint) before
         // writing anything. A valid prefix alone cannot authorize a repair.
         if let Access::Abandon(_, digest) = access {

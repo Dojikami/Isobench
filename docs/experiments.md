@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 905. The example uses a POSIX shell. On Windows
+private directory for schema 907. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -89,8 +89,8 @@ Run these commands only when they match the intended decision.
 - `experiment cancel EXP` closes outstanding activities and pending runs.
   It preserves terminal states, published evidence, attempts and charges.
   Offline methods hold the writer during each invocation. Use short batches.
-  A [live adapter](inference.md) yields the writer during discovery and the
-  response wait. Cancelling a dispatched call can leave an unknown effect.
+  During [service discovery](inference.md) and response waits the resident
+  writer processes controls. The one-shot writer releases its lock. Cancelling a dispatched call can leave an unknown effect.
 - `experiment conclude EXP --findings "Your findings and limitations"`
   requires nonblank findings and terminal required activities. It records
   findings and the concluded state together. Include evidence gaps and

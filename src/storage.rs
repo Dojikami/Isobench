@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 906;
+const SCHEMA: i64 = 907;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -32,7 +32,10 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 905 {
         db.execute_batch(include_str!("tool.sql"))?;
     }
-    db.execute_batch(include_str!("runtime.sql"))?;
+    if from < 906 {
+        db.execute_batch(include_str!("runtime.sql"))?;
+    }
+    db.execute_batch(include_str!("supervision.sql"))?;
     for (table, check) in [
         (
             "assignments",
@@ -76,46 +79,27 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
 }
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let migrated: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='validate_operations_INSERT')",
-        [],
-        |r| r.get(0),
-    )?;
     ensure!(
-        matches!(v, 0 | 9 | 901 | 902 | 903 | 904 | 905 | SCHEMA)
-            && (v >= 901) == migrated
-            && (v >= 902)
-                == db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inference_calls')",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )?
-            && (v >= 903)
-                == db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inference_evidence')",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )?
-            && (v >= 904)
-                == db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_calls')",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )?
-            && (v == SCHEMA)
-                == db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='held_inference_resource')",
-                    [],
-                    |r| r.get::<_,bool>(0)
-                )?
-            && (v >= 905)
-                == db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tool_evidence')",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )?,
+        matches!(v, 0 | 9 | 901..=SCHEMA),
         "incompatible controller schema"
     );
+    let mut present =
+        db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?)")?;
+    for (name, expected) in [
+        ("validate_operations_INSERT", v >= 901),
+        ("inference_calls", v >= 902),
+        ("inference_evidence", (903..907).contains(&v)),
+        ("agent_calls", v >= 904),
+        ("tool_evidence", (905..907).contains(&v)),
+        ("held_inference_resource", v >= 906),
+        ("supervisor_checkpoints", v >= 907),
+        ("effect_evidence", v >= 907),
+    ] {
+        ensure!(
+            expected == present.query_row([name], |r| r.get::<_, bool>(0))?,
+            "incompatible controller schema"
+        );
+    }
     Ok(v)
 }
 
@@ -377,12 +361,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901 | 902 | 903 | 904 | 905)),
-            "schema 9, 901, 902, 903, 904 or 905 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901 | 902 | 903 | 904 | 905 | 906)),
+            "schema 9, 901, 902, 903, 904, 905 or 906 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901 | 902 | 903 | 904 | 905),
-            "expected schema 9, 901, 902, 903, 904 or 905"
+            mode != Write::Upgrade || matches!(version, 9 | 901 | 902 | 903 | 904 | 905 | 906),
+            "expected schema 9, 901, 902, 903, 904, 905 or 906"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

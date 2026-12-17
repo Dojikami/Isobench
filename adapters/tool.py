@@ -10,7 +10,6 @@ import runpy
 import signal
 import subprocess
 import sys
-import threading
 import time
 
 protocol = runpy.run_path(str(Path(__file__).with_name("chat.py")))
@@ -64,15 +63,7 @@ def status(root, op, digest, destination):
 def execute(command, body, root, deadline):
     # Keep the adapter alive on EOF so it can stop the direct worker. The
     # deployment must independently bound helpers and supervisor failure.
-    disconnected = threading.Event()
-
-    def watch():
-        try:
-            os.read(0, 1)
-        finally:
-            disconnected.set()
-
-    threading.Thread(target=watch, daemon=True).start()
+    disconnected = protocol["disconnected"]
     require(not disconnected.is_set() and time.monotonic() < deadline)
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, start_new_session=os.name == "posix") as worker:
@@ -108,9 +99,8 @@ def execute(command, body, root, deadline):
         return result
 
 
-def run(destination, journal, *command):
+def handle(raw, destination, journal, *command):
     os.umask(0o077)
-    raw = protocol["read"]()
     offer = decode(raw)
     op = offer["operation"]
     require(re.fullmatch("[a-f0-9]{32}", op))
@@ -129,6 +119,10 @@ def run(destination, journal, *command):
     save(root / "response", result)
     save(root / "finished", final)
     send(final)
+
+
+def run(*args):
+    protocol["serve"](handle, *args)
 
 
 if __name__ == "__main__":

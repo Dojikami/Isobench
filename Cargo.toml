@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "isobench"
-version = "0.9.3-vertical.2.1"
+version = "0.9.4-consolidation.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Run, verify and compare bounded AI experiments"

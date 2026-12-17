@@ -22,11 +22,12 @@ A missing input stays missing.
 | vertical-test-1 | Schema 902 adds governed one-request inference. Unresolved allocations also hold the installation slot. |
 | vertical-test-1.1 | Schema 903 separates inference effect, slot release and accounting evidence. |
 | vertical-test-2 | Schema 904 adds a represented agent, serial service calls and a tool budget. |
+| vertical-test-2.1 | Schema 905 tracks tool slot release and tool evidence separately from settlement. |
 
 ## Controller consolidation
 
-Schema 906 requires an explicit offline `integrity --upgrade` for verified
-schema 9 and 901–905 stores. Preserve the original binaries and a verified
+Schema 907 requires an explicit offline `integrity --upgrade` for verified
+schema 9 and 901–906 stores. Preserve the original binaries and a verified
 backup first. Reconcile running work with its original build. A new build
 does not acquire the right to resume old pinned plans. The upgrade checks
 the original history and appends the new logical state. Keep prior entries,
@@ -38,9 +39,16 @@ An older held slot with no resource identifier blocks that kind across all
 destinations until reconciled. An unresolved cost alone does not occupy a
 released slot.
 
+Schema 906 introduced the incremental recovery digest. Schema 907 also
+preserves the original reports from both service ledgers in a single
+[effect ledger](../src/supervision.sql). The historical readers use their
+original tables. Back up the entire home including the supervisor directory,
+the independent checkpoints and the external adapter journals. Preserve any
+unacknowledged journal tail for investigation.
+
 ## Vertical Test 2.1
 
-This build writes schema 905. It reads schemas 9 and 901 through 904.
+The Vertical Test 2.1 build writes schema 905. It reads schemas 9 and 901 through 904.
 Back up and verify the private installation, checkpoints, protected journals
 and matching executables. Finish busy operations with the original controller.
 On the original paths run `integrity --upgrade`, then `integrity`. Compare

@@ -97,7 +97,8 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         v["inference_budget"]=budget;
         v["inference_calls"]=json!(rows(db,"SELECT * FROM inference_calls WHERE experiment=? ORDER BY rowid",key)?);
         if schema >= 903 {
-            v["inference_evidence"]=json!(rows(db,"SELECT e.* FROM inference_evidence e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid",key)?);
+            let table=if schema>=907 {"effect_evidence"}else{"inference_evidence"};
+            v["inference_evidence"]=json!(rows(db,&format!("SELECT e.* FROM {table} e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid"),key)?);
         }
     }
     if schema >= 904
@@ -120,9 +121,16 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
             key
         )?);
         if schema >= 905 {
+            let table = if schema >= 907 {
+                "effect_evidence"
+            } else {
+                "tool_evidence"
+            };
             v["tool_evidence"] = json!(rows(
                 db,
-                "SELECT e.* FROM tool_evidence e JOIN agent_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid",
+                &format!(
+                    "SELECT e.* FROM {table} e JOIN agent_calls c ON c.operation=e.operation WHERE c.experiment=? AND c.tool_allocation IS NOT NULL ORDER BY e.rowid"
+                ),
                 key
             )?);
             for call in v["agent_calls"].as_array_mut().context("missing calls")? {

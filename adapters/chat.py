@@ -1,4 +1,4 @@
-"""Single-use trusted chat/1 adapter for a protected local inference gateway.
+"""Trusted chat/1 adapter for a protected local inference gateway.
 
 Run on a private pipe. The operator supplies the destination and journal,
 never the workload. No URL handling, redirects, retries, shell or environment
@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import queue
 import sys
 import threading
 import time
@@ -35,10 +36,42 @@ def decode(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=unique)
 
 
+# One reader owns stdin for the lifetime of the authenticated channel.
+# Do not leave a per-call EOF watcher competing for the next request.
+incoming = queue.Queue(maxsize=2)
+disconnected = threading.Event()
+
+
+def receive():
+    buf = bytearray()
+    try:
+        while chunk := os.read(0, 65536):
+            buf.extend(chunk)
+            while (end := buf.find(b"\n")) >= 0:
+                require(0 < end < 1048576)
+                incoming.put_nowait(bytes(buf[:end]))
+                del buf[:end+1]
+            require(len(buf) < 1048576)
+    finally:
+        disconnected.set()
+        incoming.put(None)
+
+
 def read():
-    line = sys.stdin.buffer.readline(1048577)
-    require(0 < len(line) <= 1048576 and line.endswith(b"\n"))
-    return line[:-1]
+    line = incoming.get()
+    require(line is not None)
+    return line
+
+
+def serve(handle, *args):
+    threading.Thread(target=receive, daemon=True).start()
+    raw = read()
+    if raw != b'{"schema":"session.open/1"}':
+        return handle(raw, *args)
+    send(b'{"schema":"session.ready/1"}')
+    while (raw := incoming.get()) is not None:
+        require(not disconnected.is_set())
+        handle(raw, *args)
 
 
 def encode(obj):
@@ -183,28 +216,10 @@ def activate(raw, offer, journal, destination, model=None, discover=None):
     return body, digest, raw, started + active["valid_ms"] / 1000
 
 
-def arm(root, raw, deadline):
-    save(root / "dispatch_intent", raw)
-    # The controller keeps the channel open until it has the receipt. Losing
-    # it ends this client. Neither EOF nor a deadline confirms backend stop.
-    def watch():
-        os.read(0, 1)
-        os._exit(1)
-
-    threading.Thread(target=watch, daemon=True).start()
-    timeout = deadline - time.monotonic()
-    require(timeout > 0)
-    timer = threading.Timer(timeout, os._exit, args=(1,))
-    timer.daemon = True
-    timer.start()
-    return timeout
-
-
-def run(address, port, destination, model, journal):
+def handle(raw, address, port, destination, model, journal):
     ip = ipaddress.IPv4Address(address)
     require(ip.is_private and not ip.is_unspecified and not ip.is_link_local)
     os.umask(0o077)
-    raw = read()
     offer = decode(raw)
     op = offer["operation"]
     require(re.fullmatch("[a-f0-9]{32}", op))
@@ -224,14 +239,34 @@ def run(address, port, destination, model, journal):
     require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
     require(request == dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=False,
                             messages=[dict(role="user", content=prompt)]))
-    timeout = arm(root, raw, deadline)
-    start = time.monotonic_ns()
-    data = exchange(address, port, timeout, body)
-    elapsed = (time.monotonic_ns() - start) // 1000
+    save(root / "dispatch_intent", raw)
+    # A disconnected client cannot establish whether a submitted POST ran.
+    done = threading.Event()
+
+    def interrupt():
+        while not done.wait(0.02):
+            if disconnected.is_set() or time.monotonic() >= deadline:
+                os._exit(1)
+
+    monitor = threading.Thread(target=interrupt, daemon=True)
+    monitor.start()
+    try:
+        timeout = deadline - time.monotonic()
+        require(timeout > 0 and not disconnected.is_set())
+        start = time.monotonic_ns()
+        data = exchange(address, port, timeout, body)
+        elapsed = (time.monotonic_ns() - start) // 1000
+    finally:
+        done.set()
+        monitor.join()
     save(root / "response", data)
     finished = encode(observation(data, offer, digest, elapsed))
     save(root / "finished", finished)
     send(finished)
+
+
+def run(*args):
+    serve(handle, *args)
 
 
 if __name__ == "__main__":

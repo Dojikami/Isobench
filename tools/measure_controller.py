@@ -1,5 +1,6 @@
 """Local controller cost including process launch. Uses disposable state and public fixtures."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,8 @@ import tempfile
 import time
 
 
-def measure(controller, module, scale):
-    with tempfile.TemporaryDirectory() as temp:
+def measure(controller, module, scale, resident=False):
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
         root = Path(temp)
         home, guard = root / "state", root / "checkpoints"
         env = dict(os.environ, ISOBENCH_HOME=str(home), ISOBENCH_CHECKPOINTS=str(guard))
@@ -27,6 +28,16 @@ def measure(controller, module, scale):
         roles = call("bind", "bind", "classification.1", module, "--checker-key")
         profile.write_text(json.dumps(roles))
         call("register", "catalog", "register", "examples/catalog/definitions.json")
+        if resident:
+            start = time.perf_counter_ns()
+            process = stack.enter_context(subprocess.Popen([controller, "serve"], env=env, stdout=subprocess.PIPE))
+            def retire():
+                if process.poll() is None:
+                    process.kill()
+            stack.callback(retire)
+            assert json.loads(process.stdout.readline())["ready"]
+            times["serve"] = [round((time.perf_counter_ns()-start)/1e6, 3)]
+            env["ISOBENCH_CONNECT"] = "true"
         matrix = json.loads(Path("examples/catalog/preview.json").read_text())
         if scale:
             item = matrix["axes"][1]["values"][1][0]
@@ -64,10 +75,14 @@ def measure(controller, module, scale):
                     v = sample(str(n*6))
                     assert len(v["operations"]) == n*18
             assert not v["open_deliverables"]
+        if resident:
+            assert call("shutdown", "shutdown")["shutdown"]
+            assert process.wait(10) == 0
+
         def size(path):
             sizes = [p.stat().st_size for p in path.rglob("*") if p.is_file()]
             return len(sizes), sum(sizes)
-        print(json.dumps({"scale":scale,"ms":times,
+        print(json.dumps({"resident":resident,"scale":scale,"ms":times,
                           "median":{k:median(v) for k,v in times.items()},
                           "files_bytes":{p.name:size(p) for p in
                            (home, home/"records", guard, guard/"access")}}), flush=True)
@@ -77,6 +92,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("controller")
     cli.add_argument("module")
+    cli.add_argument("--resident", action="store_true")
     args = cli.parse_args()
     for large in [False, True]:
-        measure(args.controller, args.module, large)
+        measure(args.controller, args.module, large, args.resident)

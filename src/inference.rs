@@ -19,6 +19,7 @@ use wire::{Generation, Submission, authority::Exchange, digest, hash};
 
 pub mod agent;
 mod reconciliation;
+pub mod supervisor;
 pub use reconciliation::{Evidence, reconcile};
 
 fn capacity(db: &Connection, e: &str) -> Result<()> {
@@ -102,6 +103,8 @@ struct Observation {
     prompt_tokens: u32,
     completion_tokens: u32,
     text_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervisor: Option<supervisor::Checkpoint>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +135,9 @@ pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<
                 && e.seq == 1,
             "invalid inference observation"
         );
+        if let Some(cursor) = &obs.supervisor {
+            cursor.commit(tx, op)?;
+        }
         consume(tx, op, &obs)?;
         return Ok(true);
     }
@@ -181,17 +187,37 @@ fn checked_reply(
     parameters: &str,
     data: Value,
 ) -> Result<Reply> {
-    let answer: Reply = serde_json::from_value(data)?;
-    let obs = &answer.observation;
     let pin = r
         .definition
         .pins
         .inference
         .as_ref()
         .context("no inference")?;
+    validate_chat(
+        pin,
+        r.definition.plan.config["limit"]["value"]
+            .as_u64()
+            .context("invalid limit")?,
+        op,
+        offer,
+        parameters,
+        data,
+    )
+}
+fn validate_chat(
+    pin: &Inference,
+    limit: u64,
+    op: &str,
+    offer: &str,
+    parameters: &str,
+    data: Value,
+) -> Result<Reply> {
+    let answer: Reply = serde_json::from_value(data)?;
+    let obs = &answer.observation;
     ensure!(
         answer.text.len() <= 65536
             && obs.schema == "chat.observation/1"
+            && obs.supervisor.is_none()
             && obs.operation == op
             && obs.offer_sha == offer
             && obs.parameters_sha == parameters
@@ -201,17 +227,22 @@ fn checked_reply(
             && crate::catalog::sha(&obs.response_sha)
             && obs.elapsed_us <= u64::from(pin.timeout_ms) * 1000
             && matches!(obs.finish.as_str(), "stop" | "length")
-            && u64::from(obs.completion_tokens)
-                <= r.definition.plan.config["limit"]["value"]
-                    .as_u64()
-                    .context("invalid limit")?,
+            && u64::from(obs.completion_tokens) <= limit,
         "invalid adapter receipt"
     );
     Ok(answer)
 }
 
-fn result(r: &Record, op: &str, offer: &str, parameters: &str, data: Value) -> Result<Event> {
-    let answer = checked_reply(r, op, offer, parameters, data)?;
+fn result(
+    r: &Record,
+    op: &str,
+    offer: &str,
+    parameters: &str,
+    data: Value,
+    checkpoint: Option<supervisor::Checkpoint>,
+) -> Result<Event> {
+    let mut answer = checked_reply(r, op, offer, parameters, data)?;
+    answer.observation.supervisor = checkpoint;
     let obs = &answer.observation;
     let task = &r.definition.plan.tasks[0];
     let submission = Submission {
@@ -251,15 +282,25 @@ pub fn execute(
             reason: Failure::InvalidReply,
         }));
     };
-    Ok(match dispatch(store, install, r, op, scope, &call)? {
-        Dispatch::Cancelled => None,
-        Dispatch::Failed(reason) => Some(Event::Failure { reason }),
-        Dispatch::Reply { sha, value, .. } => Some(
-            result(r, op, &sha, &call.parameters, value).unwrap_or(Event::Failure {
-                reason: Failure::InvalidReply,
-            }),
-        ),
-    })
+    let allocation = supervisor::Allocation::issue(&store.db, r, scope, op)?;
+    Ok(
+        match dispatch(store, install, r, op, scope, &call, &allocation)? {
+            Dispatch::Cancelled => None,
+            Dispatch::Failed(reason) => Some(Event::Failure { reason }),
+            Dispatch::Reply {
+                sha,
+                value,
+                checkpoint,
+                ..
+            } => Some(
+                result(r, op, &sha, &call.parameters, value, checkpoint).unwrap_or(
+                    Event::Failure {
+                        reason: Failure::InvalidReply,
+                    },
+                ),
+            ),
+        },
+    )
 }
 
 struct Call<'a> {
@@ -279,10 +320,19 @@ impl<'a> Call<'a> {
             .inference
             .as_ref()
             .context("missing inference binding")?;
+        Self::generation(
+            pin,
+            r.definition.plan.config["limit"]["value"]
+                .as_u64()
+                .context("missing limit")?,
+            g,
+        )
+    }
+    fn generation(pin: &'a Inference, limit: u64, g: Generation) -> Result<Option<Self>> {
         if g.prompt.trim().is_empty()
             || g.prompt.len() > 32768
             || !(1..=pin.max_tokens).contains(&g.max_tokens)
-            || r.definition.plan.config["limit"]["value"] != g.max_tokens
+            || limit != u64::from(g.max_tokens)
         {
             return Ok(None);
         }
@@ -308,6 +358,7 @@ enum Dispatch {
         sha: String,
         value: Value,
         reacquire_us: [u64; 2],
+        checkpoint: Option<supervisor::Checkpoint>,
     },
 }
 
@@ -337,6 +388,7 @@ fn dispatch(
     op: &str,
     scope: &Exchange,
     request: &Call<'_>,
+    allocation: &supervisor::Allocation,
 ) -> Result<Dispatch> {
     let pin = r
         .definition
@@ -370,9 +422,12 @@ fn dispatch(
             .history
             .commit(tx, &format!("inference.offer {sha}"))?;
     }
-    let prepare = |db: &mut Store| -> Result<(Session, String)> {
+    let supervised = store.runtime.is_some();
+    let prepare = |db: &mut Store| -> Result<(Session, String, Option<supervisor::Checkpoint>)> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut session = if tool {
+        let mut session = if let Some(runtime) = &mut db.runtime {
+            runtime.channel(&db.root)?
+        } else if tool {
             let a = install.tool.as_ref().context("tool adapter required")?;
             ensure!(
                 a.pin()?.adapter_sha == request.adapter_sha,
@@ -382,8 +437,24 @@ fn dispatch(
         } else {
             start(install, pin)?
         };
-        session.send(&offer, deadline)?;
+        let frame = if supervised {
+            let adapter = if tool {
+                serde_json::to_value(&install.tool)?
+            } else {
+                serde_json::to_value(&install.adapter)?
+            };
+            json!({"offer":offer,"adapter":adapter,"allocation":allocation})
+        } else {
+            offer.clone()
+        };
+        session.send(&frame, deadline)?;
         let accepted = session.receive(deadline, || db.poll_controls())?;
+        let (cursor, accepted) = if supervised {
+            let (cursor, v) = supervisor::Checkpoint::read(db, op, accepted, 2, &sha)?;
+            (Some(cursor), v)
+        } else {
+            (None, accepted)
+        };
         let challenge = accepted["challenge"]
             .as_str()
             .context("missing challenge")?;
@@ -393,7 +464,7 @@ fn dispatch(
                     == json!({"schema":format!("{protocol}.accept/1"),"offer_sha":sha,"challenge":challenge}),
             "adapter refused offer"
         );
-        Ok((session, challenge.into()))
+        Ok((session, challenge.into(), cursor))
     };
     // Discovery can block on a remote command. Permit cancellation and
     // policy changes while the assignment is still Issued, before sending
@@ -402,7 +473,7 @@ fn dispatch(
     if !store.load(&r.run)?.verify()?.running() {
         return Ok(Dispatch::Cancelled);
     }
-    let Ok((mut session, challenge)) = acceptance else {
+    let Ok((mut session, challenge, cursor)) = acceptance else {
         return fail(Failure::Unavailable);
     };
     let tx = store.db.transaction_with_behavior(Immediate)?;
@@ -449,6 +520,9 @@ fn dispatch(
         WHERE operation=? AND allocation='reserved' AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
         params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
     }
+    if let Some(cursor) = cursor {
+        cursor.commit(&tx, op)?;
+    }
     store
         .history
         .commit(tx, &format!("{}.activate", request.action))?;
@@ -478,7 +552,11 @@ fn dispatch(
             ensure!(now >= scope.issued && now < expires, supervision::Deadline);
             Ok(())
         });
-        drop(session);
+        if response.is_ok()
+            && let Some(runtime) = &mut db.runtime
+        {
+            runtime.supervisor = Some(session);
+        }
         response
     })?;
     if !active(&store.db, op)? {
@@ -489,11 +567,20 @@ fn dispatch(
         return fail(Failure::Revoked);
     }
     match response {
-        Ok(value) => Ok(Dispatch::Reply {
-            sha,
-            value,
-            reacquire_us: [after_offer, after_result],
-        }),
+        Ok(value) => {
+            let (checkpoint, value) = if supervised {
+                let (cursor, v) = supervisor::Checkpoint::read(store, op, value, 4, &sha)?;
+                (Some(cursor), v)
+            } else {
+                (None, value)
+            };
+            Ok(Dispatch::Reply {
+                sha,
+                value,
+                checkpoint,
+                reacquire_us: [after_offer, after_result],
+            })
+        }
         Err(err) if err.is::<supervision::Deadline>() => fail(Failure::Deadline),
         Err(_) => fail(Failure::Unconfirmed),
     }
@@ -533,7 +620,7 @@ pub fn recover(store: &mut Store, r: &mut Record, install: &Installation) -> Res
         if response != json!({"schema":"chat.unknown/1","offer_sha":sha})
             && response["schema"] != "chat.effect/1"
         {
-            let event = result(r, op, &sha, &parameters, response)?;
+            let event = result(r, op, &sha, &parameters, response, None)?;
             return store.advance(r, event);
         }
     }

@@ -1,6 +1,6 @@
 # Governed single-agent execution
 
-Vertical Test 2.1 runs a serial agent within one registered experiment. The
+Isobench runs a serial agent within one registered experiment. The
 [executor module](../methods/repair/src/lib.rs) owns the prompt, action
 grammar, context selection and stopping rule. The
 [controller](../src/inference/agent.rs) accepts a generation request, a
@@ -104,8 +104,9 @@ can be the only per-call evidence. Archive them before retiring a guest.
 
 ## What crosses each boundary
 
-The first executor message contains the visible plan. Each subsequent
-invocation starts a fresh supervised Wasm instance with the plan and an
+The first executor message contains the visible plan. The [Isobench harness](../supervision/src/harness.rs) runs in a separate
+workload process for the trajectory. It compiles the pinned module once.
+Each invocation starts a fresh supervised Wasm instance with the plan and an
 ordered `turns` array of `{action, result}`, both strings. An executor reply
 can request `generate` with the same bounded generation as chat, or
 `tool` with a nonempty UTF-8 string up to 32,768 bytes. A submission
@@ -118,8 +119,9 @@ The controller derives the actor from the authorized invocation. The parent
 operation binds the original request and task. The local supervisor validates
 the Issued offer under the supervisor lock. Before the first Wasm turn the
 controller rechecks authority, commits Active revision 2 and checks the active
-binding. Every continuation needs that same owner and revision, a fresh
-dispatch decision and a checked message digest. Before launching an adapter,
+binding. The supervisor forwards verified results on the private harness pipe.
+Each external dispatch requires the active parent, a fresh authorization
+decision and a checked message digest. Before launching an adapter,
 the controller assigns a new child operation and assignment, links the
 parent and sequence, checks execution and destination grants, and reserves
 the call in one transaction. The adapter journals the offer and returns a
@@ -146,8 +148,8 @@ of its application-level result.
   storage wait can extend past it. Individual adapter leases are at most
   30 seconds. Token usage is provider-reported. There is no hard total
   token or monetary cap.
-- The controller yields its writer during offer and response waits. A
-  separate operation lock excludes competing recovery. Cancellation or
+- The resident controller serves controls on the same writer during waits.
+  A separate operation lock excludes competing recovery. Cancellation or
   revocation can interrupt a wait. Wasm and publication still serialize
   writes. Mandatory live stop bounds remain unsupported.
 - Cancel with `experiment cancel EXP`. After a crash inspect the original
@@ -195,7 +197,7 @@ unknown. Corrupt or conflicting evidence fails the command.
 | Inspect | Meaning |
 | --- | --- |
 | `operations.state` | Confirmed execution outcome, or `unconfirmed` if the effect is unknown |
-| `agent_calls.tool_slot` | A held slot blocks other tool calls across the installation |
+| `agent_calls.tool_slot` | A held slot blocks this tool destination across budgets |
 | `agent_calls.tool_allocation` | A reserved or unresolved call remains committed to the experiment |
 | `tool_evidence` | Late reports linked to the child, receipt command, source and assignment revision |
 
@@ -259,10 +261,10 @@ exercise cannot qualify future adapter or isolation changes.
 
 Each sealed `agent.observation/1` gives the service interval and five
 controller offsets in microseconds from one monotonic clock. In order they
-mark turn start, executor return, reservation commit, adapter return after
-reopening, and settlement commit. `reacquire_us` contains the two writer
+mark turn start, executor return, reservation commit, adapter return, and settlement commit. `reacquire_us` contains the two writer
 reacquisition durations inside the adapter interval, including lock waits,
-full history verification and actor restoration. Never add nested times to
+full history verification and actor restoration in one-shot mode. Both
+values are zero in resident mode. Never add nested times to
 the total. The tool measures worker execution, while chat measures the POST
 through response receipt. The remaining time includes launch, discovery,
 transport, journal writes, durable decisions and harness work.
@@ -277,12 +279,9 @@ differences and compare like positions in the trajectory across history
 sizes. Use a single longer pair to study growth within a run. Repeated test
 actions here are synthetic load, independent of live agent quality.
 
-Each completed call adds three transactions and normally five decisions.
-Two full writer reopens per call make repeated prefix verification grow
-with prior history. Summing a linear per-call verification cost over a
-growing trajectory can give quadratic cumulative work. This is a consequence
-of the current writer protocol. A proposed optimization must preserve checks
-for changed historical evidence, ownership, grants, revocation and unfinished
-publication. An unchanged database head alone cannot establish those facts.
+Each completed service call still has a reservation, activation and
+observation transaction. Use `--resident` with the timing control to
+include supervisor and adapter reuse. The one-shot path reopens the
+writer twice per call. Explicit full verification is timed separately.
 Keep measurements, private configuration and operational reports outside
 the public checkout.

@@ -26,8 +26,12 @@ print(json.loads(exchange(*address,body))['choices'][0]['message']['content'],en
 """
 
 
-def measure(pairs, generations):
-    case = AgentFixture()
+def measure(pairs, generations, resident=False):
+    if resident:
+        from test_runtime import Governed
+        case = Governed()
+    else:
+        case = AgentFixture()
     try:
         case.setUp()
         case.actions = ["TEST\nSELECT 1"] * (generations-2) + ["TEST\n" + QUERY, "SUBMIT"]
@@ -100,7 +104,9 @@ def measure(pairs, generations):
         state = case.show()
         if any(state[k]["consumed"] != generations * pairs for k in ["tool_budget", "inference_budget"]):
             raise ValueError("wrong charges")
-        return dict(unit="us", generations=generations, pairs=rows,
+        if resident:
+            case.stop()
+        return dict(unit="us", resident=resident, generations=generations, pairs=rows,
                     hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                             for p in [BIN, case.module, ADAPTER, ADAPTER.with_name("tool.py"), case.example / "query.py"]})
     finally:
@@ -111,5 +117,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=4, choices=range(1, 17))
     parser.add_argument("--generations", type=int, default=6, choices=range(2, 33))
+    parser.add_argument("--resident", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(measure(args.pairs, args.generations), indent=2))
+    print(json.dumps(measure(args.pairs, args.generations, resident=args.resident), indent=2))

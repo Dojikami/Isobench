@@ -1,5 +1,7 @@
 """Controller lifetimes, integrity invalidation and concurrent commands."""
 import json
+import time
+import hashlib
 import sqlite3
 import subprocess
 
@@ -10,6 +12,10 @@ from test_agent import AgentFixture
 class Resident:
     def setUp(self):
         super().setUp()
+        for name in ("inference", "tool"):
+            if name in self.binding:
+                self.binding[name]["persistent"] = True
+        self.profile.write_text(json.dumps(self.binding))
         self.offline = self.cmd.copy()
         self.cmd.insert(1, "--connect")
         self.serve()
@@ -51,7 +57,6 @@ class Controller(Resident, ServiceFixture):
         p.wait(5)
         self.assertEqual(self.cli("command", "get", cmd)["command_id"], cmd)
         self.server.release.set()
-        import time
         until = time.monotonic() + 10
         while self.show()["inference_budget"]["consumed"] == 0:
             self.assertLess(time.monotonic(), until)
@@ -61,6 +66,46 @@ class Controller(Resident, ServiceFixture):
         self.cli(*self.resume)
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(self.cli("show", self.run_id)["stage"], "agreed")
+        self.cli("integrity")
+
+    def test_resource_released_with_external_execution_unknown(self):
+        self.binding["inference"]["persistent"] = False
+        original = self.server.result
+        self.server.result = lambda n: dict(original, id=f"reply-{n}")
+        self.hold_reply(True)
+        call = self.show()["inference_calls"][0]
+        args = ["experiment", "reconcile", self.e, call["operation"]]
+        report = {k: call[k] for k in ("operation", "offer_sha", "parameters_sha", "destination")}
+        report.update(schema="resource.available/1", source_sha="b"*64, available=True)
+        def send(value, error=None):
+            (self.root / "held.status").write_text(json.dumps(value))
+            return self.cli(*args, error=error)
+        for bad in (dict(destination="other"), dict(available=False), dict(offer_sha="0"*64)):
+            send(dict(report, **bad), "invalid availability evidence")
+        self.assertEqual(self.show()["inference_calls"][0]["slot"], "held")
+        send(report)
+        send(report)
+        first = self.show()
+        self.assertEqual(len(first["inference_evidence"]), 1)
+        self.assertIsNone(first["inference_evidence"][0]["terminal"])
+        self.assertEqual(first["operations"][0]["state"], "unconfirmed")
+        self.assertEqual(first["inference_calls"][0]["slot"], "released")
+        self.assertEqual(first["inference_budget"]["committed"], 1)
+        old = self.e
+        pinned = self.profile.read_bytes()
+        self.binding["inference"]["args"] = self.binding["inference"]["args"][4:]
+        self.profile.write_text(json.dumps(self.binding))
+        self.start()
+        self.cli(*self.resume, "--steps", "1")
+        self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
+        self.e = old
+        self.assertEqual(self.show()["operations"][0]["state"], "unconfirmed")
+        self.profile.write_bytes(pinned)
+        (self.root / "held.status").unlink()
+        self.cli(*args)
+        self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
+        self.assertEqual(len(self.show()["inference_evidence"]), 2)
+        self.assertEqual(len(self.server.requests), 2)
         self.cli("integrity")
 
     def test_cancel_and_restart(self):
@@ -112,4 +157,74 @@ class Governed(Resident, AgentFixture):
         self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "revoked")
         self.assertFalse(self.server.requests)
         self.assertEqual(self.show()["inference_budget"]["committed"], 0)
+        self.cli("integrity")
+
+    def test_reuse_and_journal_verification(self):
+        self.start(2)
+        for _ in range(2):
+            self.cli(*self.run_agent)
+            self.cli(*self.resume, "--steps", "3")
+        rows = self.show()["agent_calls"]
+        self.assertEqual(len(rows), 12)
+        supervisors = set()
+        adapters = set()
+        for call in rows:
+            path = self.home / "supervisor" / (call["operation"] + ".log")
+            data = path.read_bytes()
+            previous = hashlib.sha256(call["operation"].encode()).hexdigest()
+            for i, kind in enumerate(["received", "accepted", "dispatch_intent", "observed"], 1):
+                n = int.from_bytes(data[:4], "big")
+                raw, data = data[4:4+n], data[4+n:]
+                item = json.loads(raw)
+                self.assertEqual((item["sequence"], item["event"], item["previous"]), (i, kind, previous))
+                previous = hashlib.sha256(raw).hexdigest()
+                if i == 1:
+                    supervisors.add(item["data"]["supervisor_pid"])
+                    adapters.add(item["data"]["adapter_pid"])
+            self.assertFalse(data)
+        self.assertEqual(len(supervisors), 1)
+        self.assertNotIn(self.controller.pid, supervisors)
+        self.assertEqual(len(adapters), 2)
+        with sqlite3.connect(self.home / "controller.sqlite") as db:
+            self.assertEqual(db.execute("SELECT seq,count(*) FROM supervisor_checkpoints GROUP BY seq").fetchall(), [(4, 14)])
+        db.close()
+        self.cli("integrity")
+        path.write_bytes(path.read_bytes()[:-1])
+        self.cli("experiment", "show", self.e, error="outcome_unknown")
+        self.assertNotEqual(self.controller.wait(5), 0)
+
+    def test_controller_loss_stops_worker_and_retains_commitment(self):
+        marker = self.root / "active"
+        args = self.binding["tool"]["args"]
+        args[-1:] = ["-c", """
+import sys,time
+from pathlib import Path
+flag=Path(sys.argv[1])
+flag.touch()
+time.sleep(15)
+flag.write_text("escaped")
+""", str(marker)]
+        self.start()
+        p = self.background(*self.run_agent)
+        end = time.monotonic()+8
+        while not marker.exists():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.02)
+        op = self.show()["agent_calls"][0]["operation"]
+        self.controller.kill()
+        self.controller.wait(5)
+        self.assertNotEqual(p.wait(5), 0)
+        stopped = self.journal / op / "stopped"
+        end = time.monotonic()+3
+        while not stopped.exists() or not stopped.stat().st_size:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.02)
+        self.assertTrue(json.loads(stopped.read_bytes())["disconnected"])
+        self.assertEqual(marker.read_bytes(), b"")
+        self.serve()
+        self.cli(*self.resume)
+        state = self.show()
+        self.assertEqual(state["tool_budget"]["committed"], 1)
+        self.assertEqual(state["agent_calls"][0]["tool_slot"], "held")
+        self.assertFalse(self.server.requests)
         self.cli("integrity")

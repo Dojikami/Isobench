@@ -23,8 +23,12 @@ print(json.loads(http(*args, request))["choices"][0]["message"]["content"].strip
 """
 
 
-def measure(n=10):
-    case = fixture.Inference()
+def measure(n=10, resident=False):
+    if resident:
+        from test_runtime import Controller
+        case = Controller()
+    else:
+        case = fixture.Inference()
     try:
         case.setUp()
         case.binding["inference"]["requests"] = n
@@ -58,7 +62,9 @@ def measure(n=10):
             pairs.append(row)
         if case.server.requests != [body] * (2 * n) or case.show()["inference_budget"]["consumed"] != n:
             raise ValueError("unmatched observations")
-        return dict(unit="us", pairs=pairs, sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        if resident:
+            case.stop()
+        return dict(unit="us", resident=resident, pairs=pairs, sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in (fixture.BIN,fixture.ADAPTER,fixture.MODULE)}, median_paired_delta=statistics.median(
             row["governed"] - row["direct"] for row in pairs))
     finally:
@@ -71,7 +77,8 @@ if __name__ == "__main__":
     cli.add_argument("--controller", type=Path, default=fixture.BIN)
     cli.add_argument("--module", type=Path, default=fixture.MODULE)
     cli.add_argument("--adapter", type=Path, default=fixture.ADAPTER)
+    cli.add_argument("--resident", action="store_true")
     args = cli.parse_args()
     fixture.BIN, fixture.MODULE, fixture.ADAPTER = (
         p.resolve(strict=True) for p in (args.controller, args.module, args.adapter))
-    print(json.dumps(measure(args.pairs), indent=2))
+    print(json.dumps(measure(args.pairs, resident=args.resident), indent=2))

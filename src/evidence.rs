@@ -10,10 +10,14 @@ use wire::{LIMIT, hash};
 // Stage on the destination volume. Existing evidence is never replaced.
 pub fn publish(path: &Path, data: &[u8]) -> Result<String> {
     ensure!(data.len() as u64 <= LIMIT, "oversized evidence");
-    publish_large(path, data)
+    publish_large(path, data)?;
+    ensure!(
+        read_file(path, LIMIT, false)? == data,
+        "publication readback failed"
+    );
+    Ok(hash(data))
 }
-pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<String> {
-    let sha = hash(data);
+pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path.parent().context("no evidence directory")?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
@@ -25,8 +29,7 @@ pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<String> {
     tmp.persist_noclobber(path)?;
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
-    ensure!(fs::read(path)? == data, "publication readback failed");
-    Ok(sha)
+    Ok(())
 }
 // Temporary names never confer authority. A process exit before the
 // no-replace operation may leave a regular staging file for offline cleanup.

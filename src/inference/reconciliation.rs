@@ -42,7 +42,19 @@ struct ToolReport {
     elapsed_us: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Availability {
+    schema: String,
+    operation: String,
+    offer_sha: String,
+    parameters_sha: String,
+    destination: String,
+    source_sha: String,
+    available: bool,
+}
 enum Effect {
+    Available(Availability, bool),
     Chat(Report),
     Tool(ToolReport),
 }
@@ -108,6 +120,17 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
             value != json!({"schema":"tool.unknown/1","offer_sha":offer}),
             "tool_evidence_unavailable"
         );
+        if value["schema"] == "resource.available/1" {
+            return Evidence::available(
+                value,
+                revision,
+                op,
+                &offer,
+                &parameters,
+                &pin.destination,
+                true,
+            );
+        }
         let digest = digest(&value)?;
         let r: ToolReport = serde_json::from_value(value)?;
         let valid = match r.terminal.as_str() {
@@ -152,6 +175,17 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
         value != json!({"schema":"chat.unknown/1","offer_sha":offer}),
         "inference_evidence_unavailable"
     );
+    if value["schema"] == "resource.available/1" {
+        return Evidence::available(
+            value,
+            revision,
+            op,
+            &offer,
+            &parameters,
+            &pin.destination,
+            false,
+        );
+    }
     let digest = digest(&value)?;
     if value["schema"] == "chat.effect/1" {
         let r: Report = serde_json::from_value(value)?;
@@ -209,25 +243,69 @@ pub fn reconcile(store: &Store, e: &str, op: &str, install: &Installation) -> Re
 }
 
 impl Evidence {
+    fn available(
+        value: Value,
+        revision: i64,
+        op: &str,
+        offer: &str,
+        parameters: &str,
+        destination: &str,
+        tool: bool,
+    ) -> Result<Self> {
+        let digest = digest(&value)?;
+        let r: Availability = serde_json::from_value(value)?;
+        ensure!(
+            r.schema == "resource.available/1"
+                && r.available
+                && r.operation == op
+                && r.offer_sha == offer
+                && r.parameters_sha == parameters
+                && r.destination == destination
+                && crate::catalog::sha(&r.source_sha),
+            "invalid availability evidence"
+        );
+        Ok(Self {
+            report: Effect::Available(r, tool),
+            revision,
+            digest,
+            finish: None,
+            elapsed_us: None,
+        })
+    }
+
     pub fn apply(self, tx: &Connection, e: &str, op: &str, command: &str) -> Result<(Value, bool)> {
-        let tool = matches!(self.report, Effect::Tool(_));
-        let (lookup, insert, balance) = if tool {
-            (
-                "SELECT EXISTS(SELECT 1 FROM tool_evidence WHERE operation=? AND report_sha=?)",
-                "INSERT INTO tool_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())",
-                "SELECT tool_slot,tool_allocation FROM agent_calls WHERE experiment=? AND operation=?",
-            )
+        let tool = matches!(self.report, Effect::Tool(_) | Effect::Available(_, true));
+        let lookup =
+            "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE operation=? AND report_sha=?)";
+        let insert = "INSERT INTO effect_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())";
+        let balance = if tool {
+            "SELECT tool_slot,tool_allocation FROM agent_calls WHERE experiment=? AND operation=?"
         } else {
-            (
-                "SELECT EXISTS(SELECT 1 FROM inference_evidence WHERE operation=? AND report_sha=?)",
-                "INSERT INTO inference_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())",
-                "SELECT slot,allocation FROM inference_calls WHERE experiment=? AND operation=?",
-            )
+            "SELECT slot,allocation FROM inference_calls WHERE experiment=? AND operation=?"
         };
         let same = tx.query_row(lookup, params![op, self.digest], |row| {
             row.get::<_, bool>(0)
         })?;
         let (terminal, source, available, settlement) = match &self.report {
+            Effect::Available(r, _) => {
+                if !same {
+                    let update = if tool {
+                        "UPDATE agent_calls SET tool_slot='released' WHERE operation=? AND experiment=? AND tool_resource=? AND tool_slot='held'"
+                    } else {
+                        "UPDATE inference_calls SET slot='released' WHERE operation=? AND experiment=? AND resource=? AND slot='held'"
+                    };
+                    ensure!(
+                        tx.execute(update, params![op, e, r.destination])? == 1
+                            && !tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?)",
+                                [&r.source_sha],
+                                |r| r.get::<_, bool>(0)
+                            )?,
+                        "availability_conflict"
+                    );
+                }
+                (None, &r.source_sha, true, None)
+            }
             Effect::Tool(r) => {
                 if !same {
                     ensure!(tx.execute(
@@ -238,13 +316,13 @@ impl Evidence {
                          AND (?2 IS NULL OR tool_allocation IN ('unresolved',?2))
                          AND (?3 IS NULL OR result_sha IS NULL OR result_sha=?3)
                          AND (?4 IS NULL OR elapsed_us IS NULL OR elapsed_us=?4)
-                         AND NOT EXISTS(SELECT 1 FROM tool_evidence
+                         AND NOT EXISTS(SELECT 1 FROM effect_evidence
                              WHERE source_sha=?9 OR (operation=?5 AND terminal<>?10))",
                          params![r.slot_available,r.settlement,r.result_sha,r.elapsed_us,op,e,r.offer_sha,
                              r.parameters_sha,r.source_sha,r.terminal])?==1,"tool_evidence_conflict");
                 }
                 (
-                    &r.terminal,
+                    Some(r.terminal.as_str()),
                     &r.source_sha,
                     r.slot_available,
                     r.settlement.as_deref(),
@@ -270,7 +348,7 @@ impl Evidence {
                  AND (provider_id IS NULL OR provider_id=?1)
                  AND (?3 IS NULL OR allocation='unresolved' OR
                     (allocation=?3 AND response_sha IS ?4 AND prompt_tokens IS ?5 AND completion_tokens IS ?6))
-                 AND NOT EXISTS(SELECT 1 FROM inference_evidence
+                 AND NOT EXISTS(SELECT 1 FROM effect_evidence
                     WHERE (source_sha=?14 AND operation<>?9) OR (operation=?9 AND terminal<>?15))
                  AND NOT EXISTS(SELECT 1 FROM inference_calls c WHERE c.operation<>?9
                     AND c.destination=inference_calls.destination AND c.model=?13
@@ -279,7 +357,12 @@ impl Evidence {
                     u.map(|v|v.prompt_tokens),u.map(|v|v.completion_tokens),self.finish,self.elapsed_us,
                     op,e,r.offer_sha,r.parameters_sha,r.model,r.source_sha,r.terminal])?==1,"inference_evidence_conflict");
                 }
-                (&r.terminal, &r.source_sha, r.slot_available, settlement)
+                (
+                    Some(r.terminal.as_str()),
+                    &r.source_sha,
+                    r.slot_available,
+                    settlement,
+                )
             }
         };
         if !same {
@@ -297,11 +380,7 @@ impl Evidence {
                 ],
             )?;
         }
-        let state = if terminal == "prevented" {
-            "cancelled"
-        } else {
-            terminal.as_str()
-        };
+        let state = terminal.map(|t| if t == "prevented" { "cancelled" } else { t });
         let (slot, allocation): (String, String) =
             tx.query_row(balance, params![e, op], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -309,8 +388,8 @@ impl Evidence {
         let closed = slot == "released" && allocation != "unresolved";
         let resolution = if closed { "resolved" } else { "unresolved" };
         if !same {
-            ensure!(tx.execute("UPDATE operations SET state=?,reconciliation=? WHERE id=? AND reconciliation='unresolved'
-                AND state IN ('unconfirmed',?)",params![state,resolution,op,state])?==1,"conflicting terminal state");
+            ensure!(tx.execute("UPDATE operations SET state=coalesce(?,state),reconciliation=? WHERE id=? AND reconciliation='unresolved'
+                AND (?1 IS NULL OR state IN ('unconfirmed',?))",params![state,resolution,op,state])?==1,"conflicting terminal state");
             ensure!(tx.execute("UPDATE assignments SET state=?,revision=revision+1
                 WHERE id=(SELECT assignment FROM operations WHERE id=?) AND state='closing' AND revision=?",
                 params![if closed {"closed"} else {"closing"},op,self.revision])?==1,"stale assignment");

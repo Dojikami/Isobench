@@ -22,9 +22,11 @@ type Reply = std::result::Result<Value, String>;
 struct Job {
     request: Request,
     send: SyncSender<Reply>,
+    drained: Receiver<()>,
 }
 pub struct Runtime {
     queue: Receiver<Job>,
+    pub supervisor: Option<supervision::adapter::Session>,
 }
 
 fn read(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
@@ -140,10 +142,20 @@ pub fn client(mut cli: Cli) -> Result<()> {
 fn receive(mut stream: channel::Stream, queue: SyncSender<Job>) -> Result<()> {
     let request = serde_json::from_slice(&read(&mut stream, 2 * wire::commands::FRAME)?)?;
     let (send, rx) = mpsc::sync_channel(1);
-    if queue.try_send(Job { request, send }).is_err() {
+    let (ack, drained) = mpsc::channel();
+    if queue
+        .try_send(Job {
+            request,
+            send,
+            drained,
+        })
+        .is_err()
+    {
         return write(&mut stream, &Reply::Err("controller_busy".into()));
     }
-    write(&mut stream, &rx.recv()?)
+    write(&mut stream, &rx.recv()?)?;
+    let _ = ack.send(());
+    Ok(())
 }
 impl Store {
     pub fn check_session(&mut self) -> Result<()> {
@@ -245,6 +257,9 @@ impl Store {
         self.check_session()?;
         let stop = shutdown && result.is_ok();
         let _ = job.send.send(result.map_err(|err| format!("{err:#}")));
+        if stop {
+            let _ = job.drained.recv_timeout(std::time::Duration::from_secs(1));
+        }
         Ok(stop)
     }
     pub fn poll_controls(&mut self) -> Result<()> {
@@ -266,7 +281,10 @@ pub fn serve(root: &Path) -> Result<()> {
     store.permit("administer", "*")?;
     let mut listener = channel::Listener::bind(&store.root)?;
     let (send, queue) = mpsc::sync_channel(32);
-    store.runtime = Some(Runtime { queue });
+    store.runtime = Some(Runtime {
+        queue,
+        supervisor: None,
+    });
     thread::spawn(move || {
         let mut clients = Vec::<thread::JoinHandle<()>>::new();
         loop {
@@ -295,8 +313,6 @@ pub fn serve(root: &Path) -> Result<()> {
             .queue
             .recv()?;
         if store.handle(job, false)? {
-            // Allow the final reply to drain before process exit.
-            thread::sleep(std::time::Duration::from_millis(25));
             return Ok(());
         }
     }

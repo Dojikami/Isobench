@@ -109,7 +109,7 @@ Use `shutdown` while idle. Offline CLI operation remains available when the
 server is stopped. An unavailable server never triggers automatic fallback.
 
 Startup performs full recovery verification. Directory watches cover the
-archive, checkpoints and permission evidence. Changes to published files
+archive, checkpoints, supervisor segments and permission evidence. Changes to published files
 require revalidation. A lost notification stream, unexpected inventory,
 external SQLite commit or failed publication invalidates the writer.
 Keep the database on a local volume with reliable notifications. Protect
@@ -122,7 +122,7 @@ Stop the service before upgrading, repairing or resolving an intent.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 906 and uses SQLite
+writes schema 907 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -244,7 +244,7 @@ expected files and a full match between recovered rows and current state.
 It accepts at most the last committed entry. No independent intent can
 establish that an absent SQLite decision committed.
 
-Schema 906 records logical row changes in `recovery/4`. The SQLite update
+From schema 906 the writer records logical row changes in `recovery/4`. The SQLite update
 hook collects rowids. The writer reads only those rows in the transaction
 and uses an in-memory rowid to primary key mapping to identify removals.
 The mapping is rebuilt at open. All tables must have rowids. Avoid
@@ -261,7 +261,7 @@ numbers and raw group hashes. The root uses `state/1`, one-byte branch
 numbers and raw branch hashes. Updating a row rehashes that group and its
 ancestors. Older entries retain their original encoding and checks.
 
-Experiment monitoring and receipt lookup under the current schema verify the
+Offline experiment monitoring and receipt lookup under the current schema verify the
 owner, current checkpoint, tail archive, intent, head checks, sequence
 coverage, file inventory and all live rows against that digest. This
 detects a changed policy or receipt even without replaying older entries.
@@ -280,33 +280,36 @@ plans, starts and cancels a 640-run matrix without dispatching it.
 
 ### Why a service call changes the writer protocol
 
-An offline role can finish under one writer. Keeping that lock over a slow
-service would prevent a second command from cancelling or revoking access.
-The controller commits the single chat offer or the agent child reservation
-with exact parameter digest before releasing the writer for discovery.
-This links dispatch checks to the original transaction even when a policy
-change intervenes. Activation binds the exact offer and checks both
-permissions at the new head. A separate lock excludes recovery of a call
-still under supervision. The writer is released again for the response.
+The resident writer interleaves commands at durable boundaries. Before
+discovery it commits the single chat offer or agent child reservation.
+A fresh decision after acceptance binds the one-use challenge and exact
+request to current authority. Removing this confirmation would allow a
+revocation during discovery to miss dispatch. A separate lock excludes
+competing recovery. The one-shot CLI still releases the writer during
+each wait and verifies the store again after reacquiring it. Compare
+the two modes using the same timing tools with and without `--resident`.
 
-Reopening verifies the full installation each time. This retains the
-existing integrity checks and increases latency as history grows. Compare
-repeated calls on one store with fresh stores and time integrity checks
-separately when [measuring the path](inference.md#qualification). A bounded
-verified continuation would need to handle a changed head, interrupted
-publication, revocation and replaced files before it could be used here.
+### Execution supervision
 
-Profiling identified repeated file operations during the three full writer
-checks as the main source of growth. The [reader](../src/evidence.rs) now
-checks type, length and protection on the same open handle it reads. It
-rejects final symlinks and bounds the read. Only an interrupted publication
-needs extra checks to distinguish absent from partially published files.
-Within one [replay](../src/integrity.rs), a verified decision digest can
-also establish the actor for a database reference. Older unindexed
-references still require a protected file read. Nothing is cached across
-writer acquisitions. All entry bytes, changes, referenced decisions,
-inventories, publication witnesses and live rows remain subject to verification.
-This reduces per-entry cost. Total work still grows with history.
+A [supervisor](../src/inference/supervisor.rs) process owns the resident
+controller's adapter sessions and the private harness process. Its local
+allocation binds the installation, generation, caller, actor, experiment,
+activity, run, parent operation, executor digest and installed services.
+It enforces remaining calls, per-request token limits, channel ownership,
+activation and deadlines. The single writer serializes workloads. There
+is no disconnected authority to start new effects. An independent pipe
+reader observes controller loss. A stop can interrupt a client without
+establishing anything about remote completion.
+
+The [journal](../src/inference/supervisor/journal.rs) uses a length-prefixed
+hash chain per operation. Receipt and acceptance precede confirmation.
+The controller checks and pins that prefix in the activation transaction.
+A dispatch intent precedes the effect. A validated observation advances
+the checkpoint in the settlement or handoff transaction. The supervisor
+retains the whole segment, including any unconfirmed suffix. Recovery
+uses only the acknowledged prefix, a verified staged handoff or the
+original adapter's evidence. An unacknowledged suffix cannot establish
+completion. There is no journal pruning or remote supervisor failover.
 
 The [adapter](../adapters/chat.py) treats activation as the point after
 which a request may have escaped. An assignment challenge and a relative
@@ -337,20 +340,28 @@ adapter can establish completion from a synchronous reply. Separate status
 reports for prevention or subsequent usage require a source with those
 capabilities and have only been exercised with controlled fixtures.
 
-The [ledger](../src/reconciliation.sql) associates late reports with the
+The shared [ledger](../src/supervision.sql) associates late reports with the
 original operation, receipt and assignment revision. Each report can add a
 fact once. Conflicting outcomes, identities and charges fail the transaction.
 The assignment stays closing until execution, slot release and request
 settlement are all confirmed. A unique partial index enforces one held
-slot independently of committed requests. The only reserved resource here
+slot per service destination independently of committed requests. The only reserved resource here
 is the local one-call slot. Manual charge reports remain independent.
 No late report changes method events or turns a cancelled run into a success.
 
 A [tool lookup](agents.md#reconcile-a-tool-operation) uses the same supervisor
 lock, pinned status channel, receipt transaction and revision checks.
-[Tool evidence](../src/tool.sql) records the original operation and each new
+[Tool evidence](../src/supervision.sql) records the original operation and each new
 source. Only a positive availability report frees the exclusive tool slot.
 Late evidence cannot create another invocation or furnish input to the agent.
+
+An operator-pinned status adapter with independent evidence of reclaimed
+capacity may return `resource.available/1` with `operation`, `offer_sha`,
+`parameters_sha`, `destination`, `source_sha` and `available: true`.
+Only the original held slot can change. The report supplies no outcome
+or usage. Later evidence can still establish these. Command callers cannot
+provide the report themselves. Neither stock adapter infers availability
+from a transport failure.
 
 ### Local operation protocol
 

@@ -41,7 +41,16 @@ impl Drop for Session {
 
 impl Session {
     pub fn start(program: &Path, args: &[String]) -> Result<Self> {
+        Self::spawn(program, args, None)
+    }
+    pub fn private(role: &str, dir: &Path) -> Result<Self> {
+        Self::spawn(&std::env::current_exe()?, &[role.into()], Some(dir))
+    }
+    fn spawn(program: &Path, args: &[String], private: Option<&Path>) -> Result<Self> {
         let mut command = Command::new(program);
+        if let Some(dir) = private {
+            command.current_dir(dir);
+        }
         command
             .args(args)
             .env_clear()
@@ -50,7 +59,9 @@ impl Session {
             .stderr(Stdio::null());
         #[cfg(windows)]
         for name in ["SystemRoot", "ProgramData", "USERPROFILE", "PATH"] {
-            if let Some(value) = std::env::var_os(name) {
+            if (private.is_none() || args == ["__supervisor"] || name == "SystemRoot")
+                && let Some(value) = std::env::var_os(name)
+            {
                 command.env(name, value);
             }
         }
@@ -60,7 +71,7 @@ impl Session {
         let (send, replies) = mpsc::sync_channel(2);
         thread::spawn(move || {
             let mut src = BufReader::new(stdout);
-            for _ in 0..2 {
+            loop {
                 let mut data = vec![];
                 if src
                     .by_ref()
@@ -83,6 +94,9 @@ impl Session {
         })
     }
 
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
     pub fn enable_cooperative_stop(&mut self) {
         self.cooperative_stop = true;
     }

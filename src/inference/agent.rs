@@ -2,7 +2,7 @@
 //! Each effect has a fresh operation, reservation and one-use activation.
 use super::*;
 use rusqlite::OptionalExtension;
-use wire::{Continuation, Output, Request, Role, Turn};
+use wire::{Output, Request, Role};
 
 fn issue(
     store: &mut Store,
@@ -59,11 +59,12 @@ fn issue(
     child.assignment = Some(assignment.clone().try_into().map_err(anyhow::Error::msg)?);
     child.request_sha = call.parameters.clone();
     child.authorization = permit.digest.clone();
+    child.issued = governance::now()?;
     child.expires = execute
         .expires()
         .into_iter()
         .chain(permit.expires())
-        .fold(scope.expires, i64::min);
+        .fold(child.issued + 30, i64::min);
     ensure!(tx.execute("INSERT INTO assignments SELECT ?,p.activity,'local-restricted',?,1,'issued',1,NULL
         FROM operations p JOIN assignments a ON p.assignment=a.id
         WHERE p.id=? AND p.run=? AND p.actor=? AND p.activity=? AND p.state='running' AND p.action='execute'
@@ -177,6 +178,14 @@ pub fn finish_assignment(tx: &Connection, op: &str, resolved: bool, reason: &str
 // Parent failure, crash and cancellation use the same atomic disposition.
 // Never replay a tool. An activated effect without a receipt stays committed.
 pub fn close_pending(tx: &Connection, parent: &str, event: &Event, reason: &str) -> Result<()> {
+    if let Event::Seal { submission, .. } = event
+        && let Some(cursor) = submission
+            .events
+            .last()
+            .and_then(|event| event.data.get("harness_checkpoint"))
+    {
+        serde_json::from_value::<supervisor::Checkpoint>(cursor.clone())?.commit(tx, parent)?;
+    }
     let pending:Option<(String,bool,bool)>=tx.query_row(
         "SELECT c.operation,c.tool_allocation IS NOT NULL,c.offer_sha IS NOT NULL
         FROM agent_calls c JOIN operations o ON o.id=c.operation WHERE c.parent=? AND o.state='running'",
@@ -216,13 +225,19 @@ struct ToolReply {
     text_sha: String,
 }
 
-struct Receipt {
-    text: String,
+pub(super) struct Receipt {
+    pub(super) text: String,
     elapsed: u64,
     chat: Option<Observation>,
 }
 
-fn verify(r: &Record, op: &str, call: &Call<'_>, sha: &str, value: Value) -> Result<Receipt> {
+pub(super) fn verify(
+    allocation: &supervisor::Allocation,
+    op: &str,
+    call: &Call<'_>,
+    sha: &str,
+    value: Value,
+) -> Result<Receipt> {
     if call.action == "tool" {
         let a: ToolReply = serde_json::from_value(value)?;
         ensure!(
@@ -241,7 +256,14 @@ fn verify(r: &Record, op: &str, call: &Call<'_>, sha: &str, value: Value) -> Res
             chat: None,
         })
     } else {
-        let reply = checked_reply(r, op, sha, &call.parameters, value)?;
+        let reply = validate_chat(
+            &allocation.chat,
+            allocation.limit.into(),
+            op,
+            sha,
+            &call.parameters,
+            value,
+        )?;
         Ok(Receipt {
             text: reply.text,
             elapsed: reply.observation.elapsed_us,
@@ -255,16 +277,38 @@ pub fn run(
     install: &Installation,
     r: &Record,
     initial: &Request,
-    mut scope: Exchange,
+    scope: Exchange,
+) -> Result<Option<Event>> {
+    let result = trajectory(store, install, r, initial, scope);
+    if !matches!(&result, Ok(Some(Event::Seal { .. })))
+        && let Some(runtime) = &mut store.runtime
+    {
+        runtime.supervisor.take();
+    }
+    result
+}
+fn trajectory(
+    store: &mut Store,
+    install: &Installation,
+    r: &Record,
+    initial: &Request,
+    scope: Exchange,
 ) -> Result<Option<Event>> {
     let _guard = supervisor_lock(store)?;
-    let tool = install.pins.tool.as_ref().context("missing tool")?;
+    ensure!(install.pins.tool.is_some(), "missing tool");
     let parent = &initial.binding.operation;
     let assignment = scope
         .assignment
         .as_ref()
         .context("missing parent assignment")?
         .as_str();
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("executor.wasm"),
+        install.code(Role::Executor)?,
+    )?;
+    let allocation = supervisor::Allocation::issue(&store.db, r, &scope, parent)?;
+    let pending = supervisor::prepare(store, &allocation, &scope, dir.path())?;
     let tx = store.db.transaction_with_behavior(Immediate)?;
     let h = &store.history;
     let decision = governance::decide(
@@ -283,39 +327,93 @@ pub fn run(
     );
     governance::index(&tx, h, assignment, &decision)?;
     activate(&tx, assignment, parent, &r.run, &scope)?;
-    store.history.commit(tx, "agent.activate")?;
-    let original = digest(initial)?;
+    if let Some(p) = &pending {
+        p.cursor.commit(&tx, parent)?;
+    }
+    store
+        .history
+        .commit(tx, &format!("agent.activate {}", digest(&allocation)?))?;
     let started = Instant::now();
     let elapsed = || started.elapsed().as_micros() as u64;
-    let mut req = initial.clone();
-    let mut history = Continuation {
-        plan: r.definition.plan.clone(),
-        turns: vec![],
-    };
     let mut events = vec![];
+    let mut generated = false;
     let fail = |reason| Ok(Some(Event::Failure { reason }));
+    let offer = pending.as_ref().map(|p| p.offer.clone());
+    let mut terminal = None;
+    let mut harness = if let Some(mut pending) = pending {
+        pending.activate(initial, &scope, &decision.digest)?;
+        store
+            .runtime
+            .as_mut()
+            .context("lost controller")?
+            .supervisor = Some(pending.session);
+        None
+    } else {
+        Some(Session::private("__harness", dir.path())?)
+    };
+    let mut message = json!({"scope":scope,"request":initial});
     loop {
         let begin = elapsed();
-        scope = store.bound_exchange(&req, &scope.module_sha, Some(&original))?;
         if begin >= 300_000_000 {
             return fail(Failure::Deadline);
         }
-        let output = install.invoke_bound(&req, &scope);
+        if !active(&store.db, parent)? {
+            return fail(Failure::Revoked);
+        }
+        let deadline =
+            (Instant::now() + Duration::from_secs(10)).min(started + Duration::from_secs(300));
+        let output = (|| -> Result<Output> {
+            let mut channel = if harness.is_none() {
+                store.runtime.as_mut().and_then(|r| r.supervisor.take())
+            } else {
+                None
+            };
+            let role = if let Some(h) = &mut harness {
+                h.send(&message, deadline)?;
+                h
+            } else {
+                channel.as_mut().context("supervisor lost")?
+            };
+            let response = role.receive(deadline, || {
+                store.poll_controls()?;
+                ensure!(active(&store.db, parent)?, "inactive assignment");
+                Ok(())
+            })?;
+            if let Some(s) = channel {
+                store
+                    .runtime
+                    .as_mut()
+                    .context("missing controller")?
+                    .supervisor = Some(s);
+            }
+            let response = if let Some(sha) = &offer
+                && response.get("sequence").is_some()
+            {
+                let (cursor, reply) =
+                    supervisor::Checkpoint::read(store, parent, response, 4, sha)?;
+                terminal = Some(cursor);
+                reply
+            } else {
+                response
+            };
+            ensure!(response["seq"] == events.len() + 1, "out of order reply");
+            Ok(serde_json::from_value(response["output"].clone())?)
+        })();
+        if !active(&store.db, parent)? {
+            if !store.load(&r.run)?.verify()?.running() {
+                return Ok(None);
+            }
+            return fail(Failure::Revoked);
+        }
         let invoked = elapsed();
         let call = match output {
-            Ok(Output::Generate(g)) => Call::chat(r, g)?,
-            Ok(Output::Tool(body)) if !body.is_empty() && body.len() <= 32768 => Some(Call {
-                action: "tool",
-                destination: &tool.destination,
-                adapter_sha: &tool.adapter_sha,
-                timeout_ms: tool.timeout_ms,
-                parameters: hash(body.as_bytes()),
-                body,
-            }),
-            Ok(Output::Submission(mut sub))
-                if history.turns.iter().any(|t| t.action == "inference")
-                    && sub.events.is_empty() =>
-            {
+            Ok(output @ (Output::Generate(_) | Output::Tool(_))) => allocation.call(output)?,
+            Ok(Output::Submission(mut sub)) if generated && sub.events.is_empty() => {
+                if offer.is_some() {
+                    let last: &mut wire::Event = events.last_mut().context("missing final call")?;
+                    last.data["harness_checkpoint"] =
+                        json!(terminal.context("missing workload receipt")?);
+                }
                 sub.events = events;
                 return match crate::finish(r, parent, Output::Submission(sub)) {
                     Ok(event) => Ok(Some(event)),
@@ -340,21 +438,26 @@ pub fn run(
             Err(reason) => return fail(reason),
         };
         let reserved = elapsed();
-        let (sha, value, reacquire_us) = match dispatch(store, install, r, &op, &child, &call)? {
-            Dispatch::Cancelled => return Ok(None),
-            Dispatch::Failed(reason) => return fail(reason),
-            Dispatch::Reply {
-                sha,
-                value,
-                reacquire_us,
-            } => (sha, value, reacquire_us),
-        };
+        let (sha, value, reacquire_us, checkpoint) =
+            match dispatch(store, install, r, &op, &child, &call, &allocation)? {
+                Dispatch::Cancelled => return Ok(None),
+                Dispatch::Failed(reason) => return fail(reason),
+                Dispatch::Reply {
+                    sha,
+                    value,
+                    reacquire_us,
+                    checkpoint,
+                } => (sha, value, reacquire_us, checkpoint),
+            };
         let received = elapsed();
-        let Ok(reply) = verify(r, &op, &call, &sha, value) else {
+        let Ok(reply) = verify(&allocation, &op, &call, &sha, value) else {
             return fail(Failure::InvalidReply);
         };
         let result = hash(reply.text.as_bytes());
         let tx = store.db.transaction_with_behavior(Immediate)?;
+        if let Some(cursor) = checkpoint {
+            cursor.commit(&tx, &op)?;
+        }
         if let Some(obs) = &reply.chat {
             consume(&tx, &op, obs)?;
         }
@@ -376,19 +479,7 @@ pub fn run(
             "tool_result":if call.action=="tool" {Some(&reply.text)} else {None},
             "controller_us":[begin,invoked,reserved,received,settled],"reacquire_us":reacquire_us,
             "revision":store.history.next_revision()-1})});
-        history.turns.push(Turn {
-            action: call.action.into(),
-            result: reply.text,
-        });
-        req = Request::new(
-            Role::Executor,
-            &install.pins.method,
-            &r.run,
-            parent,
-            &history,
-        )?;
-        if serde_json::to_vec(&req)?.len() > wire::MESSAGE {
-            return fail(Failure::InvalidReply);
-        }
+        generated |= call.action == "inference";
+        message = json!({"action":call.action,"seq":seq,"result":reply.text});
     }
 }

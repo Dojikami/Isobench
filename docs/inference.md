@@ -9,6 +9,17 @@ See [agent execution](agents.md) for a binding with both inference and a tool.
 
 ## Configure the path
 
+For repeated work [start the controller](implementation.md#resident-controller)
+and use `--connect` for stateful commands. Set `"persistent": true` in
+each compatible service binding before planning. The supervisor then
+negotiates `session.open/1` and `session.ready/1` on the private pipe
+and can reuse the pinned adapter, including its command transport, across
+operations. Omit the field for a single-use command. Each call retains
+its own discovery, challenge, deadline and journal. The supplied HTTP
+adapter opens a fresh HTTP connection per request. A changed pin requires
+a new binding and plan.
+
+
 Use a fresh private installation with the [release builds](../README.md#build).
 The following example uses a trusted loopback service with model discovery
 at `GET /v1/models` and non-streaming `POST /v1/chat/completions`. Confirm
@@ -92,7 +103,7 @@ the answer as code. The assessment can fail even when the checker agrees.
 2. At resume, recheck execution permission for the experiment and inference
    permission for the destination, including representation and delegation.
    Issue and reserve in one immediate transaction. A partial unique index
-   holds one installation slot across all budgets. The one-call activity
+   holds one slot per destination across budgets. The one-call activity
    and assignment share a single allocation row keyed by operation. Count
    each non-returned row once against the experiment's fixed request limit,
    including retries. A refusal leaves pending work without a dispatchable
@@ -128,10 +139,10 @@ new experiments. This is unsuitable for a shared spending pool.
 ## Recovery
 
 Use `experiment cancel EXP` or change authority through [governance](governance.md).
-The controller yields the writer while waiting for discovery and response.
-A separate operation lock prevents another resume from performing recovery
-during this interval. After reacquiring the writer it verifies the installation
-again. A cancellation before activation returns the request. A cancelled
+The resident controller processes controls on the original writer while
+waiting for discovery and the response. The one-shot path releases and
+reopens it. A separate operation lock excludes competing recovery.
+A cancellation before activation returns the request. A cancelled
 run can still have a closing assignment and an unconfirmed provider effect.
 The controller interrupts the client after observing a stop. The example
 adapter closes on channel loss or its local deadline. A receipt, process exit
@@ -182,7 +193,7 @@ Client death, a stop request, an expired lease, an idle gateway or a journal
 ending at dispatch intent supplies neither termination nor settlement proof.
 
 The assignment remains `closing` until all three checks succeed. A held slot
-blocks other inference even if accounting is complete. A released slot permits
+blocks that destination even if accounting is complete. A released slot permits
 other funded work while an unpaid commitment still counts against the original
 experiment. The original run cannot be retried while reconciliation remains
 open. Cancelled and concluded experiments stay terminal.
@@ -240,7 +251,7 @@ timing control alternates a fresh direct Python client with a governed
 one-step resume using a counting loopback fixture, compares exact POST bytes
 and checks the final request total. Each row also times a separate full
 integrity check before the pair and publication, assessment and checking
-after it. Use `--controller`, `--module` and `--adapter` together to compare
+after it. Add `--resident` to measure a resident installation. Use `--controller`, `--module` and `--adapter` together to compare
 an archived build on a fresh store. Compare signed within-pair differences
 at matching history sizes. No model or lab access is needed.
 

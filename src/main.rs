@@ -161,6 +161,10 @@ enum Command {
         #[arg(long)]
         expect: String,
     },
+    #[command(hide = true, name = "__supervisor")]
+    Supervisor,
+    #[command(hide = true, name = "__harness")]
+    Harness,
     #[command(hide = true, name = "__role")]
     Role {
         #[arg(hide = true)]
@@ -552,11 +556,19 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             Ok(result)
         }
         Command::Check { dir, expect } => check(&dir, &expect, cli.profile.as_deref()),
-        Command::Role { .. } => unreachable!(),
+        Command::Role { .. } | Command::Harness | Command::Supervisor => {
+            bail!("internal execution role")
+        }
     }
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(cli.action, Command::Supervisor) {
+        return inference::supervisor::run();
+    }
+    if matches!(cli.action, Command::Harness) {
+        return supervision::harness::run();
+    }
     if matches!(cli.action, Command::Role { .. }) {
         return supervision::child();
     }

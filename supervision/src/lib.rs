@@ -1,6 +1,7 @@
 //! The trusted child interprets one module. Only the request and linear memory
 //! cross the boundary. No WASI, native plugins, inherited role handles or imports.
 pub mod adapter;
+pub mod harness;
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -24,11 +25,18 @@ impl std::error::Error for Deadline {}
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn interpret(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
+    let (engine, module) = compile(code)?;
+    invoke(&engine, &module, input)
+}
+fn compile(code: &[u8]) -> Result<(Engine, Module)> {
     let mut cfg = Config::default();
     cfg.consume_fuel(true);
     let engine = Engine::new(&cfg);
     let module = Module::new(&engine, code)?;
     ensure!(module.imports().next().is_none(), "host imports prohibited");
+    Ok((engine, module))
+}
+fn invoke(engine: &Engine, module: &Module, input: &[u8]) -> Result<Vec<u8>> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(32 * 1024 * 1024)
         .table_elements(16384)
@@ -36,10 +44,10 @@ fn interpret(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
         .memories(1)
         .instances(1)
         .build();
-    let mut store = Store::new(&engine, limits);
+    let mut store = Store::new(engine, limits);
     store.limiter(|s| s);
     store.set_fuel(200_000_000)?;
-    let instance = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
+    let instance = Linker::new(engine).instantiate_and_start(&mut store, module)?;
     let memory = instance
         .get_memory(&store, "memory")
         .context("missing role memory")?;

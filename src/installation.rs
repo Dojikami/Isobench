@@ -32,6 +32,8 @@ struct Profile {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Adapter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
     pub program: PathBuf,
     pub args: Vec<String>,
     dependencies: Vec<PathBuf>,
@@ -54,6 +56,8 @@ pub struct Inference {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolAdapter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
     pub program: PathBuf,
     pub args: Vec<String>,
     dependencies: Vec<PathBuf>,
@@ -223,7 +227,7 @@ impl Installation {
             .collect()
     }
 
-    fn code(&self, role: Role) -> Result<Vec<u8>> {
+    pub fn code(&self, role: Role) -> Result<Vec<u8>> {
         let code = evidence::bytes(&self.modules[&role])?;
         ensure!(
             hash(&code) == self.pins.roles[&role],
