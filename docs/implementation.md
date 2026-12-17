@@ -90,7 +90,7 @@ SQLite may maintain WAL sidecars. Never remove journals by hand.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 902 and uses SQLite
+writes schema 903 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -253,11 +253,55 @@ separately when [measuring the path](inference.md#qualification). A bounded
 verified continuation would need to handle a changed head, interrupted
 publication, revocation and replaced files before it could be used here.
 
+Profiling identified repeated file operations during the three full writer
+checks as the main source of growth. The [reader](../src/evidence.rs) now
+checks type, length and protection on the same open handle it reads. It
+rejects final symlinks and bounds the read. Only an interrupted publication
+needs extra checks to distinguish absent from partially published files.
+Within one [replay](../src/integrity.rs), a verified decision digest can
+also establish the actor for a database reference. Older unindexed
+references still require a protected file read. Nothing is cached across
+writer acquisitions. All entry bytes, changes, referenced decisions,
+inventories, publication witnesses and live rows remain subject to verification.
+This reduces per-entry cost. Total work still grows with history.
+
 The [adapter](../adapters/chat.py) treats activation as the point after
 which a request may have escaped. An assignment challenge and a relative
 lease avoid depending on synchronized clocks for dispatch. An incomplete
 journal cannot prove the absence of a charge, even if the process exited.
 The corresponding allocation stays committed.
+
+### Resolving late effects
+
+The [reconciliation path](../src/inference/reconciliation.rs) operates
+only on an unresolved operation under its original closing assignment.
+The controller checks the stored plan and adapter pin before status
+lookup and rechecks access inside the receipt transaction. The authenticated
+offer digest binds the assignment, actor, ownership, installation and exact
+request. The adapter is trusted to check evidence from the original service.
+A digest alone grants no authority.
+
+The normal final response uses the same binding, text, elapsed time and
+usage checks as live execution. A pinned adapter can instead return
+`chat.effect/1` to a `chat.status/1` lookup. This report binds `operation`,
+`offer_sha`, `parameters_sha`, `model` and `source_sha` to a terminal
+observation. A completed, failed or cancelled operation requires a provider
+ID. Only proof of prevention before dispatch permits `prevented`, without
+a provider ID or usage. A positive `slot_available` asserts cleanup and
+availability. Optional final `usage` carries prompt and completion counts and
+the response digest. An absent fact provides no new authority. The example
+adapter can establish completion from a synchronous reply. Separate status
+reports for prevention or subsequent usage require a source with those
+capabilities and have only been exercised with controlled fixtures.
+
+The [ledger](../src/reconciliation.sql) associates late reports with the
+original operation, receipt and assignment revision. Each report can add a
+fact once. Conflicting outcomes, identities and charges fail the transaction.
+The assignment stays closing until execution, slot release and request
+settlement are all confirmed. A unique partial index enforces one held
+slot independently of committed requests. The only reserved resource here
+is the local one-call slot. Manual charge reports remain independent.
+No late report changes method events or turns a cancelled run into a success.
 
 ### Local operation protocol
 
@@ -332,6 +376,6 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 902 upgrade](history.md#vertical-test-1) accepts 9 and 901.
+The [schema 903 upgrade](history.md#vertical-test-11) accepts 9, 901 and 902.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

@@ -14,12 +14,15 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 902;
+const SCHEMA: i64 = 903;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
 fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("inference.sql"))?;
+    if version(db)? < 902 {
+        db.execute_batch(include_str!("inference.sql"))?;
+    }
+    db.execute_batch(include_str!("reconciliation.sql"))?;
     for (table, check) in [
         (
             "assignments",
@@ -27,7 +30,7 @@ fn migrate(db: &Connection) -> Result<()> {
         ),
         (
             "operations",
-            "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state='unconfirmed' AND NEW.reconciliation='unresolved') OR (NEW.state IN ('completed','failed','timed_out','cancelled') AND NEW.reconciliation='resolved')",
+            "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state='unconfirmed' AND NEW.reconciliation='unresolved') OR (NEW.state IN ('completed','failed','timed_out','cancelled') AND NEW.reconciliation IN ('unresolved','resolved'))",
         ),
         (
             "planned_tasks",
@@ -61,7 +64,7 @@ fn migrate(db: &Connection) -> Result<()> {
 pub(super) fn current(db: &Connection) -> Result<bool> {
     Ok(version(db)? == SCHEMA)
 }
-fn version(db: &Connection) -> Result<i64> {
+pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let migrated: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='validate_operations_INSERT')",
@@ -69,11 +72,17 @@ fn version(db: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?;
     ensure!(
-        matches!(v, 0 | 9 | 901 | SCHEMA)
+        matches!(v, 0 | 9 | 901 | 902 | SCHEMA)
             && (v >= 901) == migrated
-            && (v == SCHEMA)
+            && (v >= 902)
                 == db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inference_calls')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?
+            && (v == SCHEMA)
+                == db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inference_evidence')",
                     [],
                     |r| r.get::<_, bool>(0)
                 )?,
@@ -306,12 +315,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901)),
-            "schema 9 or 901 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901 | 902)),
+            "schema 9, 901 or 902 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901),
-            "expected schema 9 or 901"
+            mode != Write::Upgrade || matches!(version, 9 | 901 | 902),
+            "expected schema 9, 901 or 902"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

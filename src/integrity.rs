@@ -217,11 +217,8 @@ impl History {
             "bad audit id"
         );
         let path = self.guard.join("access").join(format!("{sha}.json"));
-        let bytes = evidence::bytes(&path)?;
-        ensure!(
-            hash(&bytes) == sha && path.metadata()?.permissions().readonly(),
-            "access audit mismatch"
-        );
+        let bytes = evidence::read_file(&path, wire::LIMIT, true)?;
+        ensure!(hash(&bytes) == sha, "access audit mismatch");
         let log: Value = wire::decode(&bytes)?;
         ensure!(
             log["source"] == self.owner()
@@ -393,6 +390,9 @@ impl History {
             return Ok(h);
         }
         let mut tail = None;
+        // This map lives for one verification only. A reassessment can
+        // represent a different actor from the writer of the transaction.
+        let mut verified = BTreeMap::new();
         let mut stmt =
             db.prepare("SELECT seq,entry,sha,length(entry) FROM history ORDER BY seq")?;
         let mut rows = stmt.query([])?;
@@ -416,7 +416,7 @@ impl History {
                     && wire::id(&entry.actor),
                 "audit mismatch"
             );
-            h.verify_checks(&entry)?;
+            h.verify_checks(&entry, &mut verified)?;
             if entry.abandoned.is_some() {
                 ensure!(
                     canonical(&serde_json::to_value(&entry)?)? == bytes,
@@ -447,23 +447,19 @@ impl History {
                 canonical(&h.checkpoint_for(seq, entry.abandoned.as_deref().unwrap_or(&h.head)))?;
             verify_protected(&h.intent(seq), &pin)?;
             let (path, witness) = h.paths();
-            let stage = match (present(&path)?, present(&witness)?) {
-                (false, false) => Publication::Pending,
-                (false, true) => bail!("checkpoint without archive"),
-                (true, false) => Publication::Archived,
-                (true, true) => Publication::Checkpointed,
-            };
             if seq == last
                 && matches!(access, Access::Finish(_))
                 && let Some(marker) = &marker
             {
                 ensure!(*marker == pin, "publication marker mismatch");
+                let stage = match (present(&path)?, present(&witness)?) {
+                    (false, false) => Publication::Pending,
+                    (false, true) => bail!("checkpoint without archive"),
+                    (true, false) => Publication::Archived,
+                    (true, true) => Publication::Checkpointed,
+                };
                 tail = Some((bytes, stage, pin));
             } else {
-                ensure!(
-                    stage == Publication::Checkpointed,
-                    "missing confirmed publication"
-                );
                 verify_archive(&path, &bytes)?;
                 verify_protected(&witness, &expected)?;
             }
@@ -482,11 +478,13 @@ impl History {
         )?;
         let mut referenced = audit.query([])?;
         while let Some(row) = referenced.next()? {
-            ensure!(
-                h.read_access(&row.get::<_, String>(0)?)?["decision"]["actor"]
-                    == row.get::<_, String>(1)?,
-                "authority reference mismatch"
-            );
+            let digest: String = row.get(0)?;
+            let actor: String = row.get(1)?;
+            let matches = match verified.get(&digest) {
+                Some(seen) => seen == &actor,
+                None => h.read_access(&digest)?["decision"]["actor"] == actor,
+            };
+            ensure!(matches, "authority reference mismatch");
         }
         // Check for extra objects (including a later intent or checkpoint) before
         // writing anything. A valid prefix alone cannot authorize a repair.
@@ -511,7 +509,7 @@ impl History {
         h.inventory(None)?;
         Ok(h)
     }
-    fn verify_checks(&self, entry: &Entry) -> Result<()> {
+    fn verify_checks(&self, entry: &Entry, verified: &mut BTreeMap<String, String>) -> Result<()> {
         if let Some(ref digest) = entry.abandoned {
             ensure!(
                 entry.schema == "recovery/3"
@@ -558,6 +556,13 @@ impl History {
                         || decision["context"]["phase"] == "reassessment"),
                 "authority mismatch"
             );
+            verified.insert(
+                sha.clone(),
+                decision["actor"]
+                    .as_str()
+                    .context("missing decision actor")?
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -595,7 +600,7 @@ impl History {
                 && entry.caller == self.owner(),
             "head binding mismatch"
         );
-        self.verify_checks(&entry)?;
+        self.verify_checks(&entry, &mut BTreeMap::new())?;
         verify_protected(
             &self.intent(last),
             &canonical(
@@ -804,15 +809,14 @@ fn count(path: &Path) -> Result<usize> {
 }
 fn verify_protected(path: &Path, expected: &[u8]) -> Result<()> {
     ensure!(
-        fs::symlink_metadata(path)?.permissions().readonly() && evidence::bytes(path)? == expected,
+        evidence::read_file(path, expected.len() as u64, true)? == expected,
         "protected digest mismatch"
     );
     Ok(())
 }
 fn verify_archive(path: &Path, expected: &[u8]) -> Result<()> {
-    let m = fs::symlink_metadata(path)?;
     ensure!(
-        m.is_file() && m.len() == expected.len() as u64 && fs::read(path)? == expected,
+        evidence::read_file(path, expected.len() as u64, false)? == expected,
         "archive mismatch"
     );
     Ok(())

@@ -1,4 +1,6 @@
 """Matched local overhead control, using the counting fixture, no model or lab."""
+import argparse
+import hashlib
 import json
 from pathlib import Path
 import statistics
@@ -7,7 +9,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from test_inference import ADAPTER, Inference
+import test_inference as fixture
 
 
 DIRECT = """
@@ -15,13 +17,14 @@ import runpy, sys, json
 request = sys.stdin.buffer.read()
 http = runpy.run_path(sys.argv[1])["exchange"]
 args = ("127.0.0.1", int(sys.argv[2]), 5)
-assert json.loads(http(*args))["data"][0]["id"] == json.loads(request)["model"]
+if json.loads(http(*args))["data"][0]["id"] != json.loads(request)["model"]:
+    raise ValueError("wrong model")
 print(json.loads(http(*args, request))["choices"][0]["message"]["content"].strip())
 """
 
 
 def measure(n=10):
-    case = Inference()
+    case = fixture.Inference()
     try:
         case.setUp()
         case.binding["inference"]["requests"] = n
@@ -33,7 +36,7 @@ def measure(n=10):
 
         def direct():
             data = subprocess.check_output([sys.executable, "-I", "-B", "-c", DIRECT,
-                                            ADAPTER, str(case.server.server_port)], input=body, timeout=15)
+                                            fixture.ADAPTER, str(case.server.server_port)], input=body, timeout=15)
             if data.strip() != b"BLUE":
                 raise ValueError("unexpected baseline reply")
 
@@ -42,20 +45,33 @@ def measure(n=10):
 
         pairs = []
         for i in range(n):
-            row = {}
+            start = time.monotonic_ns()
+            head = case.cli("integrity")
+            row = dict(integrity=(time.monotonic_ns()-start)//1000, sequence=int(head["sequence"]))
             for call in ((direct, governed) if i % 2 == 0 else (governed, direct)):
                 start = time.monotonic_ns()
                 call()
                 row[call.__name__] = (time.monotonic_ns() - start) // 1000
-            pairs.append(row)
+            start = time.monotonic_ns()
             case.cli(*case.resume, "--steps", "3")
+            row["publish_assess_check"] = (time.monotonic_ns()-start)//1000
+            pairs.append(row)
         if case.server.requests != [body] * (2 * n) or case.show()["inference_budget"]["consumed"] != n:
             raise ValueError("unmatched observations")
-        return dict(unit="us", pairs=pairs, median_paired_delta=statistics.median(
+        return dict(unit="us", pairs=pairs, sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in (fixture.BIN,fixture.ADAPTER,fixture.MODULE)}, median_paired_delta=statistics.median(
             row["governed"] - row["direct"] for row in pairs))
     finally:
         case.doCleanups()
 
 
 if __name__ == "__main__":
-    print(json.dumps(measure(), indent=2))
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--pairs", type=int, default=10)
+    cli.add_argument("--controller", type=Path, default=fixture.BIN)
+    cli.add_argument("--module", type=Path, default=fixture.MODULE)
+    cli.add_argument("--adapter", type=Path, default=fixture.ADAPTER)
+    args = cli.parse_args()
+    fixture.BIN, fixture.MODULE, fixture.ADAPTER = (
+        p.resolve(strict=True) for p in (args.controller, args.module, args.adapter))
+    print(json.dumps(measure(args.pairs), indent=2))

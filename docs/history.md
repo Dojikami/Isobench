@@ -19,12 +19,32 @@ A missing input stays missing.
 | milestone-8.1 | Version 0.8.1 uses schema 801, independent pre-commit intents and verified publication completion. |
 | milestone-9 | Schema 9 adds local governance, role and policy checks and protected access decisions. The history entry can reference only the last actor check. |
 | milestone-9.1 | Schema 901 adds event storage, ordered access checks and authenticated publication recovery. |
+| vertical-test-1 | Schema 902 adds governed one-request inference. Unresolved allocations also hold the installation slot. |
+
+## Vertical Test 1.1
+
+This build reads schemas 9, 901 and 902. It writes schema 903. Keep the
+original installation, checkpoint directory, binding, journal and binaries.
+Verify the original store with its matching controller and take a verified
+backup. Finish any busy operation with the original controller before
+upgrading. A frozen plan still requires that controller for execution.
+An upgrade provides no authority to resume it under a different build.
+
+Use `integrity --upgrade` with the original home and checkpoint paths.
+Run `integrity` and check receipts, open operations and obligations.
+The upgrade creates an empty late evidence table. It maps every unresolved
+request to a held slot and every settled request to a released slot. It
+preserves prior records and never infers cessation from elapsed time.
+For [reconciliation](inference.md#reconcile-a-terminal-run) keep the exact
+pinned adapter. Replacing the script changes its identity. A retired
+connection without a trusted status path can leave the original obligation
+unresolved. No upgrade writes to the original adapter journal.
 
 ## Vertical Test 1
 
-Prefer a fresh private home. This build reads schemas 9 and 901 and writes
+Prefer a fresh private home. The Vertical Test 1 build reads schemas 9 and 901 and writes
 schema 902. Use the three steps below with the original matching binaries
-and a verified backup. The current `integrity --upgrade` goes directly to
+and a verified backup. Its `integrity --upgrade` goes directly to
 902 from either supported source. It refuses busy operations. Finish or
 cancel all old work with its original release first. A controller change
 still invalidates resume even if the store has been upgraded.

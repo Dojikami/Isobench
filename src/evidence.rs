@@ -84,10 +84,44 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<String> {
     publish(path, &data)
 }
 pub fn bytes(path: &Path) -> Result<Vec<u8>> {
-    let m = fs::symlink_metadata(path).with_context(|| format!("missing {}", path.display()))?;
-    ensure!(m.is_file() && m.len() <= LIMIT, "invalid evidence file");
-    let mut bytes = vec![];
-    File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    read_file(path, LIMIT, false)
+}
+
+// Inspect the same open object we read. Avoid repeated pathname lookups
+// for each protected object during replay. Never follow a final symlink.
+pub(super) fn read_file(path: &Path, limit: u64, protected: bool) -> Result<Vec<u8>> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("missing {}", path.display()))?;
+    let m = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(
+            m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "invalid evidence link"
+        );
+    }
+    ensure!(
+        m.is_file() && m.len() <= limit && (!protected || m.permissions().readonly()),
+        "invalid evidence file"
+    );
+    let mut bytes = Vec::with_capacity(m.len() as usize);
+    file.take(m.len() + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 == m.len(), "file changed during read");
     Ok(bytes)
 }

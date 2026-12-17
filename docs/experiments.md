@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 902. The example uses a POSIX shell. On Windows
+private directory for schema 903. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -95,7 +95,8 @@ Run these commands only when they match the intended decision.
   requires nonblank findings and terminal required activities. It records
   findings and the concluded state together. Include evidence gaps and
   limitations of any incomplete accounting. Cancelled or concluded
-  experiments cannot be resumed or retried.
+  experiments cannot be resumed or retried. They still accept authorized
+  [late evidence](inference.md#reconcile-a-terminal-run) on the original operation.
 
 Use `--work-funding` and `--evaluation-funding` at start to select separate
 reference labels. Defaults are `local-work` and `local-evaluation`.
@@ -112,7 +113,9 @@ in the stated unit. The older `--source` spelling remains an alias.
 required deliverables. Record an external reconciliation with
 `experiment settle EXP OBLIGATION --evidence SHA256`. This records the
 operator's reference without moving money or verifying the external
-settlement. Late changes update the revision and accounting view and leave
+settlement. It cannot settle a reserved inference request or release a slot.
+Use [inference reconciliation](inference.md#reconcile-a-terminal-run)
+for that operation. Late changes update the revision and accounting view and leave
 recorded findings intact.
 
 ## Recover command outcomes

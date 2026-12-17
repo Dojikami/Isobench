@@ -86,7 +86,8 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     let mut v=rows(db,"SELECT e.id AS experiment,e.state, CAST(e.revision AS TEXT) AS revision, e.objective,e.findings,p.preview AS preview_sha
         FROM experiments e JOIN plans p ON p.experiment=e.id WHERE e.id=?",key)?.pop().context("experiment_missing")?;
     v["checkpoint"] = store.history.status();
-    if crate::storage::current(db)? && let Some(budget)=rows(db,
+    let schema = crate::storage::version(db)?;
+    if schema >= 902 && let Some(budget)=rows(db,
         "SELECT b.requests AS allocated,'requests' AS unit,COUNT(c.operation) FILTER(WHERE c.allocation='consumed') AS consumed,
           COUNT(c.operation) FILTER(WHERE c.allocation IN ('reserved','unresolved')) AS committed,
           b.requests-COUNT(c.operation) FILTER(WHERE c.allocation<>'returned') AS available,
@@ -95,6 +96,9 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
          WHERE b.experiment=? GROUP BY b.experiment",key)?.pop() {
         v["inference_budget"]=budget;
         v["inference_calls"]=json!(rows(db,"SELECT * FROM inference_calls WHERE experiment=? ORDER BY rowid",key)?);
+        if schema >= 903 {
+            v["inference_evidence"]=json!(rows(db,"SELECT e.* FROM inference_evidence e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid",key)?);
+        }
     }
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation

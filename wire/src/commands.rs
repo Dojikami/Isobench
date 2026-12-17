@@ -84,6 +84,11 @@ pub enum Action {
     },
     #[serde(rename = "experiment.cancel/1")]
     Cancel { experiment: ExperimentId },
+    #[serde(rename = "inference.reconcile/1")]
+    Reconcile {
+        experiment: ExperimentId,
+        operation: OperationId,
+    },
     #[serde(rename = "experiment.retry/1")]
     Retry {
         experiment: ExperimentId,

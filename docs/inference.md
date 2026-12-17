@@ -1,6 +1,6 @@
 # Governed text generation
 
-Vertical Test 1 supports a single bounded chat request for a single text
+Vertical Test 1.1 supports a single bounded chat request for a single text
 artifact in each registered workload execution. The existing experiment
 owns the run, activity, task, assignment, operation and evaluation. No agent
 or general scheduling service is required. The controller remains Rust.
@@ -143,10 +143,56 @@ with a new command ID and unchanged profile. A staged result takes precedence.
 After activation the only remote recovery request is a status lookup against
 the original operation and offer digest. A matching journaled reply can
 finish settlement. Recovery never resends a completion. Missing final evidence,
-malformed usage or uncertain delivery can leave the request and slot held,
-blocking further inference and unsafe retries. Preserve the store, journal
-and authority evidence for review. There is no general late reconciliation
-or administrative override for an unresolved call in this slice.
+malformed usage or uncertain delivery can leave the request and slot held.
+Preserve the store, original adapter, journal and authority evidence.
+
+### Reconcile a terminal run
+
+After the run stops, use the operation ID in `inference_calls` and the
+original installed profile. This also works after cancellation or conclusion.
+If the controller died while the run was still executing, use the recovery
+procedure above first. Wait for any supervising process to finish.
+
+```sh
+"$app" experiment obligations EXP
+"$app" --profile "$roles" experiment reconcile EXP OPERATION
+"$app" experiment show EXP
+"$app" integrity
+```
+
+The command requires `account` and `read` on the experiment. It invokes
+only the original pinned adapter's status query with the original operation
+and offer digest. It sends no prompt or activation. The adapter checks the
+offer, challenge, dispatch intent, raw reply and final journal entry.
+Only the original trusted adapter and its protected evidence can establish
+facts. There is no manual override, time-based release or operator-supplied
+status file. Preserve the response journal for independent inspection.
+
+| Check | Positive evidence | What remains open |
+| --- | --- | --- |
+| Operation | A verified final outcome replaces `unconfirmed` on the operation. | The original run, activities, failure reason, findings and method record stay unchanged. A late answer earns no credit. |
+| Resource | The supervisor has relinquished control and the adapter confirms the single-call slot can be released. | No physical accelerator reservation or guarantee of remote capacity is implied. |
+| Accounting | Verified final usage consumes the original request. Only verified prevention can return an activated request unused. | Incomplete or invalid usage leaves the request committed even after slot release. Separate reported charges keep their own identities. |
+
+For this synchronous adapter a valid final response establishes completion
+and frees the logical slot. A valid answer without usable counts can establish
+those two facts alone. The adapter cannot supply a missing provider receipt.
+Client death, a stop request, an expired lease, an idle gateway or a journal
+ending at dispatch intent supplies neither termination nor settlement proof.
+
+The assignment remains `closing` until all three checks succeed. A held slot
+blocks other inference even if accounting is complete. A released slot permits
+other funded work while an unpaid commitment still counts against the original
+experiment. The original run cannot be retried while reconciliation remains
+open. Cancelled and concluded experiments stay terminal.
+
+Inspect `inference_evidence` for the evidence digests, command, assignment
+revision and controller observation time (Unix seconds). Replaying an accepted
+command ID returns its receipt subject to read authority. Use a fresh command
+ID to request newer evidence. Missing or conflicting status cannot free a
+commitment. Preserve conflicts for investigation.
+
+### Verify a completed submission
 
 For a completed run, export and verify using the record digest from `show`.
 Keep that digest independently. Use the original method-only binding after
@@ -166,24 +212,36 @@ remain in the authenticated installation.
 
 ## Qualification
 
-The live exercise covered a successful assessment and offline journal
-replay, denial before reservation, revocation during discovery, rejection
-of a retry after budget exhaustion, interruption after a durable reply and
-cancellation during an active request. Recovery obtained the original reply
-without another generation. Cancellation stopped the client and left the
-effect unconfirmed. The counting fixture additionally covers invalid usage,
-timeouts, failed discovery, capacity exclusion and missing final evidence.
+The live checks covered successful assessment and offline journal replay,
+denial before reservation, revocation during discovery, budget exhaustion,
+interruption after a durable reply and cancellation during an active request.
+Recovery obtained the original reply without another generation. In a second
+case cancellation won the race with a durable answer. A later status query
+settled that request once while the cancelled method record stayed fixed.
+Cancellation before a reply left an unconfirmed effect. A failed offer
+during discovery returned its reservation without dispatch.
 
-Live paired times varied enough to obscure the cost of the controller.
-The counting fixture consistently measured additional time and showed
-growth across calls in the same installation. See the [writer protocol](implementation.md#why-a-service-call-changes-the-writer-protocol)
+The counting fixture also covers invalid usage, timeouts, capacity exclusion,
+missing evidence and independent release and settlement. With a real adapter
+binding, mandatory unsupported controls on the workload, benchmark and
+profile block both preview and experiment creation. A live revocation
+requirement at the service destination blocks admission before discovery.
+
+Live timings varied enough to obscure the cost of the controller.
+Matched local tests showed lower overhead after reducing redundant file
+checks, with continuing growth across calls in the same installation.
+See the [writer protocol](implementation.md#why-a-service-call-changes-the-writer-protocol)
 for the design tradeoff. No service latency or throughput guarantee follows.
 
 Run [the integration tests](../tests/test_inference.py) and
-`python -I -B tools/measure_inference.py` after the release build. The local
+`python -I -B tools/measure_inference.py --pairs 24` after the release build. The local
 timing control alternates a fresh direct Python client with a governed
 one-step resume using a counting loopback fixture, compares exact POST bytes
-and checks the final request total. No model or lab access is needed.
+and checks the final request total. Each row also times a separate full
+integrity check before the pair and publication, assessment and checking
+after it. Use `--controller`, `--module` and `--adapter` together to compare
+an archived build on a fresh store. Compare signed within-pair differences
+at matching history sizes. No model or lab access is needed.
 
 For live qualification, use the same deployed route, model, message bytes,
 sampling, upper bound and connection lifetime on both arms. Alternate order,

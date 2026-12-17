@@ -5,10 +5,10 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
-**Vertical Test 1 adds [governed inference](docs/inference.md).** A registered
+**Vertical Test 1.1 adds [late inference reconciliation](docs/inference.md#reconcile-a-terminal-run).** A registered
 experiment can use a trusted chat adapter for one text request per workload.
-The controller budgets requests and records reported tokens. An uncertain
-effect holds the request and the installation's inference slot.
+The controller budgets requests and records reported tokens. It tracks
+execution, the installation's inference slot and accounting independently.
 
 Inspect a running experiment through a confirmed SQLite snapshot. Use `show RUN` to see
 the workload, evaluation and method evidence together. See the
@@ -22,7 +22,7 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For an existing 0.9 or 0.9.1 installation, read the [upgrade procedure](docs/history.md#vertical-test-1).
+For an existing 0.9 or Vertical Test 1 installation, read the [upgrade procedure](docs/history.md#vertical-test-11).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 

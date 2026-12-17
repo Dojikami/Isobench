@@ -17,6 +17,9 @@ use std::{
 use supervision::adapter::Session;
 use wire::{Generation, Submission, authority::Exchange, digest, hash};
 
+mod reconciliation;
+pub use reconciliation::{Evidence, reconcile};
+
 fn capacity(db: &Connection, e: &str) -> Result<()> {
     ensure!(
         db.query_row(
@@ -27,8 +30,14 @@ fn capacity(db: &Connection, e: &str) -> Result<()> {
         )?,
         "inference_budget_exhausted"
     );
-    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM inference_calls WHERE allocation IN ('reserved','unresolved'))",
-        [],|r|r.get::<_,bool>(0))?,"inference_capacity_unavailable");
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE slot='held')",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "inference_capacity_unavailable"
+    );
     Ok(())
 }
 
@@ -107,7 +116,7 @@ pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<
                 && e.seq == 1,
             "invalid inference observation"
         );
-        ensure!(tx.execute("UPDATE inference_calls SET allocation='consumed',response_sha=?,provider_id=?,finish=?,elapsed_us=?,
+        ensure!(tx.execute("UPDATE inference_calls SET allocation='consumed',slot='released',response_sha=?,provider_id=?,finish=?,elapsed_us=?,
                 prompt_tokens=?,completion_tokens=?,outcome='response' WHERE operation=? AND allocation='reserved'
                 AND offer_sha=? AND parameters_sha=? AND model=? AND max_tokens>=?",
                 params![obs.response_sha,obs.provider_id,obs.finish,i64::try_from(obs.elapsed_us)?,obs.prompt_tokens,
@@ -118,6 +127,7 @@ pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<
     // durable, even a local timeout or a lost pipe can hide a real effect.
     let resolved = tx.query_row(
         "UPDATE inference_calls SET outcome=?,
+        slot=CASE WHEN offer_sha IS NULL THEN 'released' ELSE 'held' END,
         allocation=CASE WHEN offer_sha IS NULL THEN 'returned' ELSE 'unresolved' END
         WHERE operation=? AND allocation='reserved' RETURNING allocation='returned'",
         params![reason, op],
@@ -143,7 +153,13 @@ fn start(install: &Installation, pin: &Inference) -> Result<Session> {
     Session::start(&a.program, &a.args)
 }
 
-fn result(r: &Record, op: &str, offer: &str, parameters: &str, data: Value) -> Result<Event> {
+fn checked_reply(
+    r: &Record,
+    op: &str,
+    offer: &str,
+    parameters: &str,
+    data: Value,
+) -> Result<Reply> {
     let answer: Reply = serde_json::from_value(data)?;
     let obs = &answer.observation;
     let pin = r
@@ -170,6 +186,12 @@ fn result(r: &Record, op: &str, offer: &str, parameters: &str, data: Value) -> R
                     .context("invalid limit")?,
         "invalid adapter receipt"
     );
+    Ok(answer)
+}
+
+fn result(r: &Record, op: &str, offer: &str, parameters: &str, data: Value) -> Result<Event> {
+    let answer = checked_reply(r, op, offer, parameters, data)?;
+    let obs = &answer.observation;
     let task = &r.definition.plan.tasks[0];
     let submission = Submission {
         items: vec![wire::Item {
@@ -337,6 +359,16 @@ pub fn execute(
     }
 }
 
+fn status(install: &Installation, pin: &Inference, op: &str, sha: &str) -> Result<Value> {
+    let mut session = start(install, pin)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    session.send(
+        &json!({"schema":"chat.status/1","operation":op,"offer_sha":sha}),
+        deadline,
+    )?;
+    session.receive(deadline, || Ok(()))
+}
+
 // Only a status lookup is permitted after a crash. It has no request body
 // or activation. An intact staged result takes precedence over the transport.
 pub fn recover(store: &mut Store, r: &mut Record, install: &Installation) -> Result<()> {
@@ -358,14 +390,10 @@ pub fn recover(store: &mut Store, r: &mut Record, install: &Installation) -> Res
             .inference
             .as_ref()
             .context("missing binding")?;
-        let mut session = start(install, pin)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        session.send(
-            &json!({"schema":"chat.status/1","operation":op,"offer_sha":sha}),
-            deadline,
-        )?;
-        let response = session.receive(deadline, || Ok(()))?;
-        if response != json!({"schema":"chat.unknown/1","offer_sha":sha}) {
+        let response = status(install, pin, op, &sha)?;
+        if response != json!({"schema":"chat.unknown/1","offer_sha":sha})
+            && response["schema"] != "chat.effect/1"
+        {
             let event = result(r, op, &sha, &parameters, response)?;
             return store.advance(r, event);
         }

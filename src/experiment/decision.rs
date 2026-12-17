@@ -72,6 +72,7 @@ pub fn apply(
     tx: &Transaction<'_>,
     action: &Action,
     prepared: Option<&planning::Prepared>,
+    effect: Option<crate::inference::Evidence>,
     origin: (&str, &CommandId),
 ) -> Result<Value> {
     match action {
@@ -181,6 +182,22 @@ pub fn apply(
                 WHERE id=? AND NOT EXISTS(SELECT 1 FROM activities WHERE experiment=? AND required AND state IN ('pending','running','finalizing'))",
                 params![findings,e.as_str(),e.as_str()])?==1,"required_activity_open");
             Ok(json!({"experiment":e,"state":"concluded"}))
+        }
+        Action::Reconcile {
+            experiment,
+            operation,
+        } => {
+            let evidence = effect.context("inference_evidence_unavailable")?;
+            let (references, changed) = evidence.apply(
+                tx,
+                experiment.as_str(),
+                operation.as_str(),
+                origin.1.as_str(),
+            )?;
+            if changed {
+                bump(tx, experiment)?;
+            }
+            Ok(references)
         }
         Action::Charge {
             experiment: e,

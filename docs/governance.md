@@ -84,7 +84,7 @@ grants to remove authority. Use a new identity for a different set of roles.
 | Evaluator | `evaluate` | Experiment or standalone run ID |
 | Researcher, Evaluator, Administrator | `read`, `resume`, `export` | Experiment or standalone run ID |
 | Researcher, Evaluator, Administrator | `catalog_read` | `*` |
-| Administrator | `account`, `integrity` | Experiment for accounting, `*` for integrity |
+| Administrator | `account`, `integrity` | Experiment for accounting, `*` for integrity. Inference reconciliation requires both `account` and `read` on that experiment. |
 | Local owner | `administer`, `backup` | `*` |
 | Researcher | `inference`, `tool` | Logical destination ID. Only [inference](inference.md) has a dispatch path. |
 

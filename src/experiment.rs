@@ -47,6 +47,11 @@ pub enum Cli {
     Cancel {
         experiment: ExperimentId,
     },
+    /// Check late status with the original trusted adapter. Never redispatch.
+    Reconcile {
+        experiment: ExperimentId,
+        operation: OperationId,
+    },
     Retry {
         experiment: ExperimentId,
         run: RunId,
@@ -142,6 +147,13 @@ impl Cli {
                 findings,
             },
             Self::Cancel { experiment } => Action::Cancel { experiment },
+            Self::Reconcile {
+                experiment,
+                operation,
+            } => Action::Reconcile {
+                experiment,
+                operation,
+            },
             Self::Charge {
                 experiment,
                 operation,
@@ -251,12 +263,13 @@ fn accept(
         Action::Cancel { experiment } => ("cancel", experiment.as_str()),
         Action::Retry { experiment, .. } => ("retry", experiment.as_str()),
         Action::Conclude { experiment, .. } => ("conclude", experiment.as_str()),
-        Action::Charge { experiment, .. } | Action::Settle { experiment, .. } => {
-            ("account", experiment.as_str())
-        }
+        Action::Charge { experiment, .. }
+        | Action::Settle { experiment, .. }
+        | Action::Reconcile { experiment, .. } => ("account", experiment.as_str()),
     };
     store.permit(action, scope)?;
     let mut cancellation = None;
+    let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
     let prepared = match &cmd.request {
         Action::Start { input, key, .. } => Some(planning::prepare_input(
@@ -271,6 +284,19 @@ fn accept(
             decision::active(&store.db, experiment)?;
             execution::permit_next(store, experiment)?;
             execution::validate(store, experiment, &load()?)?;
+            None
+        }
+        Action::Reconcile {
+            experiment,
+            operation,
+        } => {
+            store.permit("read", scope)?;
+            effect = Some(crate::inference::reconcile(
+                store,
+                experiment.as_str(),
+                operation.as_str(),
+                &load()?,
+            )?);
             None
         }
         Action::Cancel { experiment } => {
@@ -301,6 +327,9 @@ fn accept(
         "concurrent_delivery"
     );
     crate::governance::authorize(&tx, &store.history, action, scope)?;
+    if effect.is_some() {
+        crate::governance::authorize(&tx, &store.history, "read", scope)?;
+    }
     if let Some((record, event)) = cancellation {
         Store::stage(&tx, &store.history, &record, event)?;
     }
@@ -308,6 +337,7 @@ fn accept(
         &tx,
         &cmd.request,
         prepared.as_ref(),
+        effect,
         (&owner, &cmd.command_id),
     )?;
     let result = json!({"schema":"receipt/1","command_id":cmd.command_id,"fingerprint":sha,"references":references});
@@ -414,6 +444,8 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
         let code = e.to_string();
         let public = if code.starts_with("outcome_unknown") {
             "outcome_unknown"
+        } else if code.starts_with("capability_unverified ") {
+            "capability_unverified"
         } else if matches!(
             code.as_str(),
             "command_conflict"
@@ -432,6 +464,9 @@ pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
                 | "inference_budget_exhausted"
                 | "inference_capacity_unavailable"
                 | "inference_in_progress"
+                | "inference_evidence_unavailable"
+                | "inference_evidence_conflict"
+                | "reconciliation_unavailable"
         ) {
             &code
         } else {
@@ -495,7 +530,7 @@ mod tests {
         };
         // The deferred receipt foreign key also prevents an incomplete start.
         let tx = store.db.transaction_with_behavior(Immediate).unwrap();
-        decision::apply(&tx, &action, Some(&p), (&owner, &cmd)).unwrap();
+        decision::apply(&tx, &action, Some(&p), None, (&owner, &cmd)).unwrap();
         assert!(tx.commit().is_err());
         for table in [
             "experiments",
@@ -516,7 +551,7 @@ mod tests {
             );
         }
         let tx = store.db.transaction_with_behavior(Immediate).unwrap();
-        let refs = decision::apply(&tx, &action, Some(&p), (&owner, &cmd)).unwrap();
+        let refs = decision::apply(&tx, &action, Some(&p), None, (&owner, &cmd)).unwrap();
         tx.execute(
             "INSERT INTO receipts VALUES(?,?,?,?)",
             params![
