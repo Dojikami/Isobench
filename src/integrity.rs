@@ -111,12 +111,18 @@ impl History {
             self.failed = true;
             // NTFS can report an attribute write after a successful rename.
             // Check every such object against its independent digest.
+            let mut checked = std::collections::BTreeSet::new();
             for (kind, name) in watch
                 .check(self.seq)
                 .context("outcome_unknown: changed integrity store")?
             {
                 let (key, ext) = name.split_once('.').context("invalid entry")?;
                 if kind >= 3 {
+                    // Both directory notifications validate the same pair
+                    // under one lock. Never carry this set across polls.
+                    if !checked.insert(key.to_owned()) {
+                        continue;
+                    }
                     crate::inference::supervisor::verify_operation(
                         db,
                         self.root(),

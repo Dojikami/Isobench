@@ -183,12 +183,19 @@ pub fn run(
     store.history.commit(tx, "agent.allocate")?;
     if governance::now()? >= scope.expires || pending.activate(initial, &scope, &authority).is_err()
     {
+        supervisor::segment(
+            &store.root,
+            &store.history.witnesses(),
+            parent,
+            &pending.cursor,
+            true,
+        )?;
         return fail(Failure::Interrupted);
     }
     let anchor = pending.cursor;
     let session = pending.session;
     let deadline = Instant::now() + Duration::from_secs(300);
-    let (response, _) = store.wait_for_service(|db| {
+    let waiting = store.wait_for_service(|db| {
         session.receive(deadline, || {
             if db.runtime.is_some() {
                 db.check_session()?;
@@ -198,7 +205,16 @@ pub fn run(
             }
             Ok(())
         })
-    })?;
+    });
+    // Fence while the session is still owned, including receive errors.
+    let segment = supervisor::segment(
+        &store.root,
+        &store.history.witnesses(),
+        parent,
+        &anchor,
+        true,
+    )?;
+    let (response, _) = waiting?;
     if !active(&store.db, parent)? {
         if !store.load(&r.run)?.verify()?.running() {
             return Ok(None);
@@ -208,13 +224,9 @@ pub fn run(
     let Ok(report) = response else {
         return fail(Failure::Interrupted);
     };
-    let (cursor, entries) = supervisor::segment(
-        &store.root,
-        &store.history.witnesses(),
-        parent,
-        &anchor,
-        true,
-    )?;
+    let cursor = segment.cursor;
+    let entries = segment.entries;
+    ensure!(!segment.interrupted, "interrupted supervisor report");
     let last = entries.last().context("empty journal")?;
     let value = &report["value"];
     ensure!(
@@ -265,7 +277,9 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<(
         return Ok(());
     };
     ensure!(anchor.seq == 2, "allocation already processed");
-    let (end, items) = supervisor::segment(h.root(), &h.witnesses(), parent, &anchor, true)?;
+    let segment = supervisor::segment(h.root(), &h.witnesses(), parent, &anchor, true)?;
+    let end = segment.cursor;
+    let items = segment.entries;
     let plan: supervisor::Allocation =
         serde_json::from_value(items[0]["data"]["allocation"].clone())?;
     let (experiment,actor,activity,revision):(String,String,String,i64)=tx.query_row(
@@ -340,6 +354,9 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<(
             );
             index += 1;
         }
+        // A torn intent cannot prove prevention. Preserve the original
+        // reservation and offer for status, never dispatch it again.
+        let activated = activated || (segment.interrupted && index == items.len());
         let obs = items
             .get(index)
             .filter(|i| activated && i["event"] == "call_observed")
@@ -443,7 +460,11 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<(
         index == items.len() || index + 1 == items.len(),
         "journal suffix"
     );
-    if end.seq > 2 {
+    if segment.interrupted {
+        ensure!(seal.is_none(), "interrupted sealed result");
+        ensure!(tx.execute("UPDATE supervisor_checkpoints SET seq=?,head=? WHERE operation=? AND seq=2 AND head=?",
+            params![end.seq,end.head,parent,anchor.head])?==1,"stale interruption");
+    } else if end.seq > 2 {
         end.commit(tx, parent)?;
     }
     Ok(())
@@ -471,9 +492,11 @@ pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<(
         .optional()?;
     if let Some((op, requests, calls, revision)) = row {
         let anchor = head(&store.db, &op)?.context("allocation missing")?;
-        let (cursor, items) =
+        let segment =
             supervisor::segment(&store.root, &store.history.witnesses(), &op, &anchor, false)?;
-        v["supervisor_allocation"] = json!({"operation":op,"requests":requests,"calls":calls,"revision":revision,
+        let cursor = segment.cursor;
+        let items = segment.entries;
+        v["supervisor_allocation"] = json!({"interrupted":segment.interrupted,"operation":op,"requests":requests,"calls":calls,"revision":revision,
             "sequence":cursor.seq,"head":cursor.head,"last_event":items.last().context("empty segment")?["event"],
             "latest_call":items.iter().rev().find(|v|v["event"]=="reserved").map(|v|&v["data"]["offer"]["operation"])});
         for (name, amount) in [("inference_budget", requests), ("tool_budget", calls)] {

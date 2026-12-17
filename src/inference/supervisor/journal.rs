@@ -114,12 +114,20 @@ fn lock(path: &Path, write: bool) -> Result<File> {
     crate::storage::publication_lock(&f, !write)?;
     Ok(f)
 }
-fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
+fn entry(raw: &[u8], op: &str, seq: u32, previous: &str) -> Result<Value> {
+    let item: Value = wire::decode(raw)?;
+    ensure!(
+        item["schema"] == "supervision/1"
+            && item["sequence"] == seq
+            && item["previous"] == previous
+            && item["operation"] == op,
+        "invalid supervisor chain"
+    );
+    Ok(item)
+}
+
+fn prefix(src: &mut File, op: &str, n: u32, head: &str, pins: Option<&[u8]>) -> Result<Vec<Value>> {
     ensure!((1..=200).contains(&n), "invalid supervisor sequence");
-    // The supervisor may append an unconfirmed suffix during a control
-    // command. Read exactly the pinned frames from the same open handle.
-    let (mut src, _) =
-        crate::evidence::open_file(&path(root, op)?, (MAX_FRAME as u64 + 4) * 200, false)?;
     let mut previous = hash(op.as_bytes());
     let mut entries = vec![];
     for i in 1..=n {
@@ -129,33 +137,97 @@ fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
         ensure!(len <= MAX_FRAME, "supervisor journal gap");
         let mut raw = vec![0; len];
         src.read_exact(&mut raw)?;
-        let item: Value = wire::decode(&raw)?;
-        ensure!(
-            item["schema"] == "supervision/1"
-                && item["sequence"] == i
-                && item["previous"] == previous
-                && item["operation"] == op,
-            "invalid supervisor chain"
-        );
+        let item = entry(&raw, op, i, &previous)?;
         previous = hash(&raw);
+        if let Some(pins) = pins {
+            ensure!(
+                previous.as_bytes() == pins.as_chunks::<64>().0[i as usize - 1]
+                    && canonical(&item)? == raw,
+                "allocation witness mismatch"
+            );
+        }
         entries.push(item);
     }
+    ensure!(previous == head, "supervisor checkpoint mismatch");
+    Ok(entries)
+}
+
+fn journal(root: &Path, op: &str) -> Result<File> {
+    Ok(crate::evidence::open_file(&path(root, op)?, (MAX_FRAME as u64 + 4) * 200, false)?.0)
+}
+
+fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
+    let mut src = journal(root, op)?;
+    let entries = prefix(&mut src, op, n, head, None)?;
     ensure!(
-        previous == head && (n < 4 || src.read(&mut [0u8])? == 0),
+        n < 4 || src.read(&mut [0u8])? == 0,
         "supervisor checkpoint mismatch"
     );
     Ok(entries)
 }
 
-// The second store contains exactly one SHA-256 per flushed frame.
-// A fence is irreversible. A torn write on either side blocks import.
+// A writer cannot begin another frame before completing this witness.
+// Keep the original bytes in place. No observation in this suffix is evidence
+// of settlement. The import checkpoint binds both fragments to the prefix.
+fn interrupted_head(op: &str, n: u32, head: &str, tail: &[u8], partial: &[u8]) -> Result<String> {
+    ensure!(
+        n < 200 && !tail.is_empty() && tail.len() <= MAX_FRAME + 4,
+        "allocation journal gap"
+    );
+    if tail.len() >= 4 {
+        let len = u32::from_be_bytes(tail[..4].try_into()?) as usize;
+        ensure!(
+            len > 0 && len <= MAX_FRAME && tail.len() <= len + 4,
+            "invalid journal suffix"
+        );
+        if tail.len() == len + 4 {
+            let raw = &tail[4..];
+            let item = entry(raw, op, n + 1, head)?;
+            ensure!(
+                canonical(&item)? == raw && hash(raw).as_bytes().starts_with(partial),
+                "invalid interrupted witness"
+            );
+        } else {
+            ensure!(partial.is_empty(), "witness ahead of journal");
+        }
+    } else {
+        ensure!(partial.is_empty(), "witness ahead of journal");
+    }
+    digest(&(
+        "supervision.interruption/1",
+        op,
+        n,
+        head,
+        hash(tail),
+        hash(partial),
+    ))
+}
+
+pub(crate) struct Segment {
+    pub cursor: Checkpoint,
+    pub entries: Vec<Value>,
+    pub interrupted: bool,
+}
+
+// The admission lock also protects recovery. Only an active allocation can
+// acquire a new suffix. A settled head must match exactly, even at seq 2.
 pub(crate) fn segment(
     root: &Path,
     dir: &Path,
     op: &str,
     anchor: &Checkpoint,
     stop: bool,
-) -> Result<(Checkpoint, Vec<Value>)> {
+) -> Result<Segment> {
+    read_segment(root, dir, op, anchor, stop, false)
+}
+fn read_segment(
+    root: &Path,
+    dir: &Path,
+    op: &str,
+    anchor: &Checkpoint,
+    stop: bool,
+    settled: bool,
+) -> Result<Segment> {
     let mut pin = lock(&witness(dir, op)?, stop)?;
     let mut bytes = Vec::new();
     (&mut pin).take(200 * 64 + 2).read_to_end(&mut bytes)?;
@@ -163,77 +235,69 @@ pub(crate) fn segment(
     if stopped {
         bytes.pop();
     }
+    let n = bytes.len() / 64;
+    ensure!(
+        (2..=200).contains(&n)
+            && if settled {
+                stopped && n == anchor.seq as usize
+            } else {
+                anchor.seq == 2
+            },
+        "allocation journal gap"
+    );
+    if !settled {
+        ensure!(
+            &bytes[64..128] == anchor.head.as_bytes(),
+            "allocation anchor mismatch"
+        );
+    }
     if !stopped && stop {
         pin.write_all(b"!")?;
         pin.sync_all()?;
     }
-    let n = bytes.len() / 64;
-    ensure!(
-        bytes.len().is_multiple_of(64)
-            && n >= anchor.seq as usize
-            && n <= 200
-            && (anchor.seq == 2 || (n == anchor.seq as usize && stopped)),
-        "allocation journal gap"
-    );
-    ensure!(
-        bytes.as_chunks::<64>().0[anchor.seq as usize - 1].as_slice() == anchor.head.as_bytes(),
-        "allocation anchor mismatch"
-    );
-    let head = std::str::from_utf8(&bytes[(n - 1) * 64..])?.to_owned();
-    let items = verify(root, op, n as u32, &head)?;
-    let mut expected = 0;
-    for (item, digest) in items.iter().zip(bytes.as_chunks::<64>().0) {
-        let raw = canonical(item)?;
+    let (pins, partial) = bytes.split_at(n * 64);
+    let mut head = std::str::from_utf8(&pins[pins.len() - 64..])?.to_owned();
+    let mut src = journal(root, op)?;
+    let seq = n as u32;
+    let entries = prefix(&mut src, op, seq, &head, Some(pins))?;
+    let mut tail = Vec::new();
+    src.take(MAX_FRAME as u64 + 5).read_to_end(&mut tail)?;
+    let interrupted = !tail.is_empty() || !partial.is_empty();
+    if interrupted {
         ensure!(
-            hash(&raw).as_bytes() == digest,
-            "allocation witness mismatch"
+            entries.last().is_some_and(|e| e["event"] != "finished"),
+            "suffix after finish"
         );
-        expected += 4 + raw.len() as u64;
+        head = interrupted_head(op, seq, &head, &tail, partial)?;
     }
     ensure!(
-        path(root, op)?.metadata()?.len() == expected,
-        "unwitnessed supervisor suffix"
+        !settled || head == anchor.head,
+        "allocation checkpoint mismatch"
     );
-    Ok((
-        Checkpoint {
-            seq: n as u32,
-            head,
-        },
-        items,
-    ))
+    Ok(Segment {
+        cursor: Checkpoint { seq, head },
+        entries,
+        interrupted,
+    })
 }
-pub fn verify_operation(db: &Connection, root: &Path, dir: &Path, op: &str) -> Result<()> {
-    use rusqlite::OptionalExtension;
-    let sql = if crate::storage::version(db)? >= 908 {
-        "SELECT seq,head,revision IS NOT NULL FROM supervisor_checkpoints WHERE operation=?"
-    } else {
-        "SELECT seq,head,0 FROM supervisor_checkpoints WHERE operation=?"
-    };
-    if let Some((seq, head, delegated)) = db
-        .query_row(sql, [op], |r| {
-            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
-        })
-        .optional()?
-    {
-        if delegated {
-            segment(root, dir, op, &Checkpoint { seq, head }, false)?;
-        } else {
-            verify(root, op, seq, &head)?;
-        }
-    }
-    Ok(())
-}
-pub fn verify_all(db: &Connection, root: &Path, dir: &Path) -> Result<()> {
+
+fn verify_heads(db: &Connection, root: &Path, dir: &Path, only: Option<&str>) -> Result<()> {
     let schema = crate::storage::version(db)?;
     if schema < 907 {
         return Ok(());
     }
-    let mut s = db.prepare(if schema >= 908 {
-        "SELECT operation,seq,head,revision IS NOT NULL FROM supervisor_checkpoints"
+    let mut sql = if schema >= 908 {
+        "SELECT s.operation,s.seq,s.head,s.revision IS NOT NULL,o.state<>'running'
+         FROM supervisor_checkpoints s JOIN operations o ON o.id=s.operation"
     } else {
-        "SELECT operation,seq,head,0 FROM supervisor_checkpoints"
-    })?;
-    let mut rows = s.query([])?;
+        "SELECT s.operation,s.seq,s.head,0,0 FROM supervisor_checkpoints s"
+    }
+    .to_string();
+    if only.is_some() {
+        sql.push_str(" WHERE s.operation=?");
+    }
+    let mut s = db.prepare_cached(&sql)?;
+    let mut rows = s.query(rusqlite::params_from_iter(only))?;
     while let Some(row) = rows.next()? {
         let op = row.get::<_, String>(0)?;
         let anchor = Checkpoint {
@@ -241,12 +305,18 @@ pub fn verify_all(db: &Connection, root: &Path, dir: &Path) -> Result<()> {
             head: row.get(2)?,
         };
         if row.get::<_, bool>(3)? {
-            segment(root, dir, &op, &anchor, false)?;
+            read_segment(root, dir, &op, &anchor, false, row.get(4)?)?;
         } else {
             verify(root, &op, anchor.seq, &anchor.head)?;
         }
     }
     Ok(())
+}
+pub fn verify_operation(db: &Connection, root: &Path, dir: &Path, op: &str) -> Result<()> {
+    verify_heads(db, root, dir, Some(op))
+}
+pub fn verify_all(db: &Connection, root: &Path, dir: &Path) -> Result<()> {
+    verify_heads(db, root, dir, None)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,6 +373,81 @@ impl Checkpoint {
             )?
         };
         ensure!(changed == 1, "stale supervisor report");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recover_every_interrupted_publication_boundary() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let op = crate::id();
+        let dir = root.path().join("witnesses");
+        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(root.path().join("supervisor"))?;
+        let log = path(root.path(), &op)?;
+        let proof = witness(&dir, &op)?;
+        let mut j = Journal {
+            file: File::create_new(&log)?,
+            witness: Some(proof.clone()),
+            seq: 0,
+            head: hash(op.as_bytes()),
+            op: op.clone(),
+        };
+        File::create_new(&proof)?;
+        j.append("received", json!({}))?;
+        j.append("accepted", json!({}))?;
+        let anchor = Checkpoint {
+            seq: 2,
+            head: j.head.clone(),
+        };
+        j.append("dispatch_intent", json!({}))?;
+        j.append("reserved", json!({}))?;
+        let offset = j.file.metadata()?.len() as usize;
+        let mut sent = false;
+        j.admit("call_intent", json!({"operation":op}), || {
+            assert_eq!(std::fs::metadata(&proof)?.len(), 320);
+            sent = true;
+            Ok(())
+        })?;
+        assert!(sent);
+        drop(j);
+        let raw = std::fs::read(&log)?;
+        let pins = std::fs::read(&proof)?;
+        // Replay byte boundaries only in disposable test stores.
+        for (length, count) in (offset..=raw.len())
+            .map(|i| (i, 256))
+            .chain((257..=320).map(|i| (raw.len(), i)))
+        {
+            std::fs::write(&log, &raw[..length])?;
+            std::fs::write(&proof, &pins[..count])?;
+            let s = segment(root.path(), &dir, &op, &anchor, true)?;
+            assert_eq!(s.interrupted, length > offset && count < 320);
+            assert_eq!(s.entries.len(), count / 64);
+            assert_eq!(std::fs::read(&log)?, raw[..length]);
+            assert_eq!(std::fs::read(&proof)?, [&pins[..count], b"!"].concat());
+            read_segment(root.path(), &dir, &op, &s.cursor, false, true)?;
+            assert_eq!(
+                segment(root.path(), &dir, &op, &anchor, true)?.cursor.head,
+                s.cursor.head
+            );
+            if s.interrupted {
+                std::fs::write(&log, &raw[..length - 1])?;
+                assert!(read_segment(root.path(), &dir, &op, &s.cursor, false, true).is_err());
+            }
+        }
+        std::fs::write(&log, &raw[..raw.len() - 1])?;
+        assert!(segment(root.path(), &dir, &op, &anchor, false).is_err());
+        std::fs::write(&log, &raw)?;
+        let mut broken = pins[..278].to_vec();
+        broken[266] ^= 1;
+        std::fs::write(&proof, &broken)?;
+        assert!(segment(root.path(), &dir, &op, &anchor, false).is_err());
+        std::fs::write(&proof, &pins[..192])?;
+        assert!(segment(root.path(), &dir, &op, &anchor, false).is_err());
         Ok(())
     }
 }
