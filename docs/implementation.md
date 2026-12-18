@@ -511,7 +511,15 @@ from a transport failure.
 A governed local role moves from `issued` to `active` before execution.
 A confirmed result closes the assignment. An activated role without a
 verified result stays in `closing` with unresolved cessation. In that case
-retain the journal. There is no automatic takeover or administrative closure.
+retain the journal and the [method position](admission.md#reclaim-execution-capacity).
+There is no automatic takeover or administrative closure.
+
+Direct chat records the prepared `parameters_sha` with the service offer
+after the local worker has returned. Activation checks that digest and
+sets `offer_sha`. A prepared digest alone cannot authorize a request.
+If cancellation wins before the offer, the writer can record the verified
+worker stop separately. Pre-activation service settlement can then be
+complete while the local position still awaits that stop.
 Standalone runs have no experiment assignment.
 Guest rejection reports a bounded failure category. The controller does
 not copy unrestricted guest diagnostics into reports.

@@ -27,6 +27,21 @@ A missing input stays missing.
 | runtime-consolidation-2, runtime-consolidation-2.1 | Schema 908 retains the delegated journal, witness and activation revision. |
 | milestone-10 | Schema 1000 uses common position, allocation and charge records. |
 | milestone-11 | Schema 1100 scopes live operations to each run and records physical resource identities and explicit journal acknowledgements. |
+| milestone-11.1 | Schema 1100 retains unconfirmed execution positions and accepts independently verified late success. Prior release evidence remains intact. |
+
+## Identify the historical executable
+
+The original RC2.1 qualification used its archived release executable.
+The M10 and M11 upgrade rehearsals used a separate offline build of the
+same tag. Their executable digests differ. Keep the original manifest
+and the later build records separate. Match each SHA-256 to the relevant
+private qualification record before launching an archived controller.
+A matching version, commit or code section alone cannot identify the file.
+The upgrade tests print the version and executable digest for each input.
+
+M11.1 keeps the schema and existing reservation history. An earlier release
+remains attributed to its original evidence. Reconciliation can free only
+positions still held by the named operation.
 
 ## Admission and accounting
 

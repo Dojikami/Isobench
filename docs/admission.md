@@ -16,6 +16,24 @@ cannot supply either allowance. A guest remains charged against that execution
 allowance until verified cessation. The allowance says nothing about physical
 VM cleanup or retirement. The operator still controls deployment.
 
+### Reclaim execution capacity
+
+A method position bounds one admitted role. Cancellation, interruption
+and finished delivery alone cannot free it. For a supervised role, return
+the position if launch was prevented or the supervisor verified cessation.
+A delegated guest holds both its method and guest positions until the
+controller can establish the same fact. A pinned [parent status report](agents.md#check-delegated-authority-and-parent-cessation)
+can release the remaining execution positions once. A child's service
+position and charge each require their own evidence.
+
+Direct chat prepares its prompt locally before service dispatch. At the
+end of delivery a confirmed preparation stop frees the method position
+even if the service request remains outstanding. If cancellation races
+preparation, the position stays held until the controller verifies the
+worker stopped. A lost wait without proof of a stop leaves a hold
+visible in `reservations`. Check that view even when no charge is open.
+A missing proof can exhaust local capacity. There is no manual override.
+
 ## Set a budget
 
 Use the [inference](inference.md) or [agent](agents.md) installation procedure.

@@ -239,13 +239,16 @@ The observer receives `execution.status/1` with `operation`, `assignment`,
 `ownership`, `run` and `request_sha`. It must independently establish
 cessation for that exact identity. Its `execution.ceased/1` response
 echoes the fields and adds the SHA-256 of the protected source as
-`source_sha` and a verified `terminal`. Only a previously completed
-operation can confirm `completed`. Unconfirmed operations can report
-`failed` or `cancelled`. The command records the evidence and closes the
-parent without changing the run or any child effect. No operator-supplied
-status or substitution of observers is supported. The example adapter
-archive alone cannot attest guest cessation. Keep the obligation open
-without a qualified source. No successor transfer is implemented.
+`source_sha` and a verified `terminal`. An unconfirmed operation can report
+`completed`, `failed` or `cancelled`. An operation with a sealed result
+can only confirm `completed`. A late success closes the parent and releases
+its remaining method and guest positions. The original run outcome, submission,
+evaluation and child effects stay unchanged. Replaying the command ID returns
+the receipt. A new command cannot reconcile the closed parent again.
+No operator-supplied status or substitution of observers is supported.
+The example adapter archive alone cannot attest guest cessation.
+Keep the obligation open without a qualified source.
+No successor transfer is implemented.
 
 ### Stop and preserve evidence
 
