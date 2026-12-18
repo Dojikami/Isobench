@@ -43,12 +43,24 @@ pub struct Policy {
     pub actors: BTreeMap<String, Amounts>,
     pub inference: Option<Pool>,
     pub tool: Option<Pool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resources: BTreeMap<String, String>,
     pub location: Option<String>,
     pub prices: Option<Prices>,
 }
 
 impl Policy {
     pub fn validate(&self, pins: &Pins) -> Result<()> {
+        ensure!(
+            self.resources.iter().all(|(name, id)| wire::id(id)
+                && !self.resources.contains_key(id)
+                && (pins
+                    .inference
+                    .as_ref()
+                    .is_some_and(|p| p.destination == *name)
+                    || pins.tool.as_ref().is_some_and(|p| p.destination == *name))),
+            "invalid physical resource mapping"
+        );
         let available = |unit: &str| match unit {
             "admissions" => true,
             "calls" => pins.tool.is_some(),

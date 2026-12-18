@@ -1,5 +1,6 @@
 //! One service exchange per reservation. No per-method
 //! scoring, credentials, endpoint paths or retry decisions live here.
+use crate::runtime::Writer;
 use crate::{
     governance,
     installation::{Inference, Installation},
@@ -161,7 +162,12 @@ fn consume(
     )
 }
 
-pub fn supervisor_lock(store: &Store) -> Result<File> {
+pub fn supervisor_lock(store: &Store) -> Result<Option<File>> {
+    // The resident session already excludes other writers. Only offline
+    // CLI invocations release the session lock across a service wait.
+    if store.runtime.is_some() {
+        return Ok(None);
+    }
     let file = File::options()
         .read(true)
         .write(true)
@@ -169,7 +175,79 @@ pub fn supervisor_lock(store: &Store) -> Result<File> {
         .truncate(false)
         .open(store.root.join("inference.lock"))?;
     file.try_lock().context("inference_in_progress")?;
-    Ok(file)
+    Ok(Some(file))
+}
+
+pub(crate) fn allowed(store: &Store, op: &str, active: bool) -> Result<bool> {
+    Ok(store.db.query_row(
+        "SELECT a.state=?2 AND a.ownership=1 AND o.state='running' AND a.reason IS NULL
+        FROM assignments a JOIN operations o ON o.assignment=a.id WHERE o.id=?1",
+        params![op, if active { "active" } else { "issued" }],
+        |r| r.get(0),
+    )?)
+}
+
+async fn receive(
+    writer: &Writer<'_>,
+    session: &mut Session,
+    op: &str,
+    deadline: Instant,
+    mut link: Option<&mut supervisor::Link>,
+) -> Result<Result<Value>> {
+    let activated = link.is_some();
+    // Only transport errors can become a failure event. Losing the writer
+    // or its verified history must abort the entire controller operation.
+    if writer.borrow().runtime.is_none() {
+        let reply = writer
+            .borrow_mut()
+            .wait_for_service(|db| -> Result<Value> {
+                loop {
+                    let reply = session.receive(deadline, || {
+                        ensure!(allowed(db, op, activated)?, "authority lost");
+                        Ok(())
+                    })?;
+                    ensure!(allowed(db, op, activated)?, "authority lost");
+                    if let Some(ref mut lease) = link {
+                        if let Some(value) = lease.respond(session, reply, deadline)? {
+                            return Ok(value);
+                        }
+                    } else {
+                        return Ok(reply);
+                    }
+                }
+            })?;
+        return Ok(reply);
+    }
+    Ok(poll_supervisor(writer, session, op, deadline, link).await)
+}
+
+async fn poll_supervisor(
+    writer: &Writer<'_>,
+    session: &mut Session,
+    op: &str,
+    deadline: Instant,
+    mut link: Option<&mut supervisor::Link>,
+) -> Result<Value> {
+    let activated = link.is_some();
+    loop {
+        if !allowed(&writer.borrow(), op, activated)? {
+            if let Some(lease) = link {
+                lease.stop(session)
+            }
+            anyhow::bail!("authority lost")
+        }
+        ensure!(Instant::now() < deadline, supervision::Deadline);
+        if let Some(reply) = session.poll()? {
+            if let Some(ref mut lease) = link {
+                if let Some(value) = lease.respond(session, reply, deadline)? {
+                    return Ok(value);
+                }
+            } else {
+                return Ok(reply);
+            }
+        }
+        crate::runtime::turn().await;
+    }
 }
 
 fn start(install: &Installation, pin: &Inference) -> Result<Session> {
@@ -273,23 +351,23 @@ fn active(db: &Connection, op: &str) -> Result<bool> {
     Ok(db.query_row("SELECT a.state='active' AND o.state='running' FROM operations o JOIN assignments a ON o.assignment=a.id WHERE o.id=?",[op],|r|r.get(0))?)
 }
 
-pub fn execute(
-    store: &mut Store,
+pub async fn execute(
+    writer: &Writer<'_>,
     install: &Installation,
     r: &Record,
     op: &str,
     scope: &Exchange,
     g: Generation,
 ) -> Result<Option<Event>> {
-    let _guard = supervisor_lock(store)?;
+    let _guard = supervisor_lock(&writer.borrow())?;
     let Some(call) = Call::chat(r, g)? else {
         return Ok(Some(Event::Failure {
             reason: Failure::InvalidReply,
         }));
     };
-    let allocation = supervisor::Allocation::issue(&store.db, r, scope, op)?;
+    let allocation = supervisor::Allocation::issue(&writer.borrow().db, r, scope, op)?;
     Ok(
-        match dispatch(store, install, r, op, scope, &call, &allocation)? {
+        match dispatch(writer, install, r, op, scope, &call, &allocation).await? {
             Dispatch::Cancelled => None,
             Dispatch::Failed(reason) => Some(Event::Failure { reason }),
             Dispatch::Reply {
@@ -387,17 +465,20 @@ fn activate(
     scope: &Exchange,
 ) -> Result<()> {
     ensure!(tx.execute("UPDATE assignments SET state='active',revision=2 WHERE id=? AND revision=1 AND ownership=1
-        AND state='issued' AND supervisor='local-restricted' AND EXISTS(
+        AND state='issued' AND reason IS NULL AND supervisor='local-restricted' AND EXISTS(
         SELECT 1 FROM operations o JOIN executions x ON o.run=x.id JOIN activities a ON a.id=o.activity
         JOIN experiments e ON e.id=x.experiment WHERE o.id=? AND o.assignment=assignments.id
-        AND o.activity=x.activity AND a.experiment=e.id AND o.actor=? AND o.run=? AND o.state='running' AND o.request_sha=? AND x.state='running'
-        AND a.state='running' AND e.id=? AND e.state='active')",
+        AND a.experiment=e.id AND o.actor=? AND o.run=? AND o.state='running' AND o.request_sha=?
+        AND ((o.action='execute' AND o.activity=x.activity AND x.state='running' AND a.state='running')
+        OR (o.action IN ('assess','check') AND x.state='completed' AND a.state=CASE o.action WHEN 'assess' THEN 'running' ELSE 'finalizing' END
+        AND EXISTS(SELECT 1 FROM evaluations v WHERE v.source_run=x.id AND v.activity=o.activity AND v.target IS NOT NULL)))
+        AND e.id=? AND e.state='active')",
         params![assignment,op,scope.actor,run,scope.request_sha,scope.target])?==1,"stale assignment");
     Ok(())
 }
 
-fn dispatch(
-    store: &mut Store,
+async fn dispatch(
+    writer: &Writer<'_>,
     install: &Installation,
     r: &Record,
     op: &str,
@@ -422,111 +503,138 @@ fn dispatch(
     let max_tokens = &r.definition.plan.config["limit"]["value"];
     let offer = request.offer(scope, allocation, op);
     let sha = digest(&offer)?;
-    // Pin the Wasm dispatch check to its original head before another
-    // writer can change it. This records intent only, never activation.
+    // Preparation may have yielded. Bind the exact offer to a new service
+    // decision before discovery. Only a later activation permits a body.
     {
+        let store = &mut **writer.borrow_mut();
         let tx = store.db.transaction_with_behavior(Immediate)?;
+        let h = &store.history;
+        let decision = governance::decide(
+            &tx,
+            h,
+            h.actor(),
+            request.action,
+            request.destination,
+            json!({"phase":"dispatch","offer_sha":sha,"operation":op,"assignment":assignment,
+            "parameters_sha":parameters}),
+        )?;
+        let permitted = decision.require().is_ok();
         store
             .history
             .commit(tx, &format!("inference.offer {sha}"))?;
+        if !permitted {
+            return fail(Failure::Revoked);
+        }
+        if governance::now()? >= scope.expires {
+            return fail(Failure::Deadline);
+        }
     }
-    let prepare = |db: &mut Store| -> Result<(Session, String, supervisor::Checkpoint)> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut session = supervisor::channel(db)?;
-        let frame = json!({"offer":offer,"adapter":install.adapter,"allocation":allocation});
-        session.send(&frame, deadline)?;
-        let accepted = session.receive(deadline, || db.poll_controls().map(drop))?;
-        let (cursor, accepted) = supervisor::Checkpoint::read(db, op, accepted, 2, &sha)?;
-        let challenge = accepted["challenge"]
-            .as_str()
-            .context("missing challenge")?;
-        ensure!(
-            crate::valid_id(challenge)
-                && accepted
-                    == json!({"schema":format!("{protocol}.accept/1"),"offer_sha":sha,"challenge":challenge}),
-            "adapter refused offer"
-        );
-        Ok((session, challenge.into(), cursor))
-    };
-    // Discovery can block on a remote command. Permit cancellation and
-    // policy changes while the assignment is still Issued, before sending
-    // any workload input. The held operation lock excludes recovery.
-    let (acceptance, _after_offer) = store.wait_for_service(prepare)?;
-    if !store.load(&r.run)?.verify()?.running() {
-        return Ok(Dispatch::Cancelled);
-    }
-    let Ok((mut session, challenge, cursor)) = acceptance else {
-        return fail(Failure::Unavailable);
-    };
-    if let Some(s) = &r.definition.selection
-        && s.current(install, &r.definition).is_err()
-    {
-        return fail(Failure::Unavailable);
-    }
-    let tx = store.db.transaction_with_behavior(Immediate)?;
-    let h = &store.history;
-    let ctx = json!({"phase":"activate","offer_sha":sha,"challenge":challenge,"operation":op,"assignment":assignment,"parameters_sha":parameters});
-    let execute = governance::decide(&tx, h, h.actor(), "execute", &scope.target, ctx.clone())?;
-    let call = governance::decide(&tx, h, h.actor(), request.action, request.destination, ctx)?;
-    let (Ok(execute), Ok(call)) = (execute.require(), call.require()) else {
-        drop(tx);
-        return fail(Failure::Revoked);
-    };
-    let review_expiry = crate::admission::activate(&tx, op)?;
-    let expires = execute
-        .expires()
-        .into_iter()
-        .chain(call.expires())
-        .chain(review_expiry)
-        .fold(scope.expires, i64::min);
-    if governance::now()? >= expires {
-        drop(tx);
-        return fail(Failure::Deadline);
-    }
-    for d in [&execute, &call] {
-        governance::index(&tx, h, assignment, d)?;
-    }
-    activate(&tx, assignment, op, &r.run, scope)?;
-    {
-        ensure!(tx.execute("UPDATE inference_details SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
+    let mut session = supervisor::channel(&mut writer.borrow_mut())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let owner = supervisor::Owner::bind(&writer.borrow(), &session, scope, op, allocation)?;
+    let frame = json!({"schema":"supervision.assign/1","owner":owner,"witness":writer.borrow().history.witnesses().canonicalize()?,"offer":offer,"adapter":install.adapter,"allocation":allocation});
+    session.send(&frame, supervisor::write_limit(deadline))?;
+    let reply = receive(writer, &mut session, op, deadline, None).await?;
+    let (deadline, mut link, confirmation) = {
+        let store = &mut **writer.borrow_mut();
+        if !store.load(&r.run)?.verify()?.running() {
+            return Ok(Dispatch::Cancelled);
+        }
+        if !allowed(store, op, false)? {
+            return fail(Failure::Revoked);
+        }
+        let Ok(accepted) = reply else {
+            return fail(Failure::Unavailable);
+        };
+        let Ok((cursor, accepted)) = supervisor::Checkpoint::read(store, op, accepted, 2, &sha)
+        else {
+            return fail(Failure::Unavailable);
+        };
+        let challenge = accepted["challenge"].as_str().unwrap_or_default();
+        if !crate::valid_id(challenge)
+            || accepted
+                != json!({"schema":format!("{protocol}.accept/1"),"offer_sha":sha,"challenge":challenge})
+        {
+            return fail(Failure::Unavailable);
+        }
+        if let Some(s) = &r.definition.selection
+            && s.current(install, &r.definition).is_err()
+        {
+            return fail(Failure::Unavailable);
+        }
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        let h = &store.history;
+        let ctx = json!({"phase":"activate","offer_sha":sha,"challenge":challenge,"operation":op,"assignment":assignment,"parameters_sha":parameters});
+        let execute = governance::decide(&tx, h, h.actor(), "execute", &scope.target, ctx.clone())?;
+        let call = governance::decide(&tx, h, h.actor(), request.action, request.destination, ctx)?;
+        let (Ok(execute), Ok(call)) = (execute.require(), call.require()) else {
+            drop(tx);
+            return fail(Failure::Revoked);
+        };
+        let review_expiry = crate::admission::activate(&tx, op)?;
+        let expires = execute
+            .expires()
+            .into_iter()
+            .chain(call.expires())
+            .chain(review_expiry)
+            .fold(scope.expires, i64::min);
+        if governance::now()? >= expires {
+            drop(tx);
+            return fail(Failure::Deadline);
+        }
+        for d in [&execute, &call] {
+            governance::index(&tx, h, assignment, d)?;
+        }
+        activate(&tx, assignment, op, &r.run, scope)?;
+        {
+            ensure!(tx.execute("UPDATE inference_details SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
         WHERE operation=? AND outcome IS NULL AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
         params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
-    }
-    cursor.commit(&tx, op)?;
-    store
-        .history
-        .commit(tx, &format!("{}.activate", request.action))?;
-    // No other writer can intervene between these checks and confirmation.
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let valid = Duration::from_secs(expires.try_into()?)
-        .saturating_sub(now)
-        .min(Duration::from_millis(request.timeout_ms.into()));
-    if now.as_secs() < scope.issued as u64 || valid.as_millis() == 0 || !active(&store.db, op)? {
-        return fail(Failure::Deadline);
-    }
-    let deadline = Instant::now() + valid;
-    let confirmation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
+        }
+        cursor.commit(&tx, op)?;
+        store
+            .history
+            .commit(tx, &format!("{}.activate", request.action))?;
+        // Derive a fixed upper bound from the original grant.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let valid = Duration::from_secs(expires.try_into()?)
+            .saturating_sub(now)
+            .min(Duration::from_millis(request.timeout_ms.into()));
+        if now.as_secs() < scope.issued as u64 || valid.as_millis() == 0 || !active(&store.db, op)?
+        {
+            return fail(Failure::Deadline);
+        }
+        let deadline = Instant::now() + valid;
+        let confirmation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
         "challenge":challenge,"valid_ms":valid.as_millis(),
         "execution":execute.digest,"authority":call.digest,"expires":expires,"body":request.body});
-    if session.send(&confirmation, deadline).is_err() {
+        let link = supervisor::Link::new(&owner, store.history.next_revision() - 1)?;
+        (deadline, link, confirmation)
+    };
+    crate::runtime::turn().await;
+    writer.borrow_mut().check_session()?;
+    if !allowed(&writer.borrow(), op, true)? {
+        if !writer.borrow().load(&r.run)?.verify()?.running() {
+            return Ok(Dispatch::Cancelled);
+        }
+        return fail(Failure::Revoked);
+    }
+    if session
+        .send(
+            &link.confirm(confirmation),
+            supervisor::write_limit(deadline),
+        )
+        .is_err()
+    {
         return fail(Failure::Unconfirmed);
     }
-    let (response, _after_result) = store.wait_for_service(move |db| {
-        let response = session.receive(deadline, || {
-            if db.poll_controls()? {
-                ensure!(active(&db.db, op)?, "stop requested");
-            }
-            let now = governance::now()?;
-            ensure!(now >= scope.issued && now < expires, supervision::Deadline);
-            Ok(())
-        });
-        if response.is_ok()
-            && let Some(runtime) = &mut db.runtime
-        {
-            runtime.supervisor = Some(session);
-        }
-        response
-    })?;
+    let response = receive(writer, &mut session, op, deadline, Some(&mut link)).await?;
+    let store = &mut **writer.borrow_mut();
+    if response.is_ok()
+        && let Some(rt) = &mut store.runtime
+    {
+        rt.supervisors.push(session)
+    }
     if !active(&store.db, op)? {
         // A concurrent cancellation commits its own event with the receipt.
         if !store.load(&r.run)?.verify()?.running() {

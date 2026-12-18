@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod adapter;
 pub mod harness;
+#[cfg(not(target_arch = "wasm32"))]
+mod tree;
 use anyhow::{Context, Result, ensure};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -20,6 +22,14 @@ use wire::{Output, Reply, Request};
 const MODULE_MAX: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Deadline;
+#[derive(Debug)]
+pub struct Unconfirmed;
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unconfirmed role termination")
+    }
+}
+impl std::error::Error for Unconfirmed {}
 impl std::fmt::Display for Deadline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("role deadline reached")
@@ -126,15 +136,30 @@ pub fn launch_bound(
     req: &Request,
     scope: &wire::authority::Exchange,
 ) -> Result<Output> {
+    launch_checked(code, req, scope, || Ok(()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn launch_checked(
+    code: &[u8],
+    req: &Request,
+    scope: &wire::authority::Exchange,
+    check: impl FnMut() -> Result<()>,
+) -> Result<Output> {
     scope.verify(code, req, now()?)?;
-    let data = exchange(code, &serde_json::to_vec(req)?, &serde_json::to_vec(scope)?)?;
+    let data = exchange(
+        code,
+        &serde_json::to_vec(req)?,
+        &serde_json::to_vec(scope)?,
+        check,
+    )?;
     req.verify(wire::decode(&data)?)
 }
 
 /// Run only bytes loaded and digest-checked from the operator binding.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
-    let data = exchange(code, &serde_json::to_vec(req)?, &[])?;
+    let data = exchange(code, &serde_json::to_vec(req)?, &[], || Ok(()))?;
     let reply: Reply = wire::decode(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
     req.verify(reply)
 }
@@ -142,14 +167,19 @@ pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn inspect(code: &[u8], method: &str) -> Result<()> {
     ensure!(
-        exchange(code, &[], &[])? == method.as_bytes(),
+        exchange(code, &[], &[], || Ok(()))? == method.as_bytes(),
         "module revision mismatch"
     );
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn exchange(code: &[u8], body: &[u8], scope: &[u8]) -> Result<Vec<u8>> {
+fn exchange(
+    code: &[u8],
+    body: &[u8],
+    scope: &[u8],
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     ensure!(
         code.len() <= MODULE_MAX && body.len() <= MESSAGE,
         "role limits exceeded"
@@ -171,32 +201,36 @@ fn exchange(code: &[u8], body: &[u8], scope: &[u8]) -> Result<Vec<u8>> {
     if let Some(root) = env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
     }
-    let mut child = cmd
-        .stdin(src)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    check()?;
+    let (mut child, tree) =
+        tree::Tree::spawn(cmd.stdin(src).stdout(Stdio::piped()).stderr(Stdio::null()))?;
     let out = child.stdout.take().context("no reply channel")?;
-    let reader = thread::spawn(move || {
+    let (tx, reader) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
         let mut data = vec![];
-        out.take(MESSAGE as u64 + 1).read_to_end(&mut data)?;
-        io::Result::Ok(data)
+        if out.take(MESSAGE as u64 + 1).read_to_end(&mut data).is_ok() {
+            let _ = tx.send(data);
+        }
     });
     let start = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Err(err) = check() {
+            ensure!(tree.stop(&mut child), Unconfirmed);
+            return Err(err);
+        }
+        if let Some(status) = child.try_wait().map_err(|_| Unconfirmed)? {
             break status;
         }
         if start.elapsed() >= TIMEOUT {
-            child.kill()?;
-            child.wait()?;
+            ensure!(tree.stop(&mut child), Unconfirmed);
             return Err(Deadline.into());
         }
         thread::sleep(Duration::from_millis(4));
     };
+    ensure!(tree.stop(&mut child), Unconfirmed);
     let data = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("reply channel failed"))??;
+        .recv_timeout(TIMEOUT.saturating_sub(start.elapsed()))
+        .context("reply channel failed")?;
     ensure!(
         status.success() && data.len() <= MESSAGE,
         "role failed or exceeded bounds"

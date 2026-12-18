@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import runpy
-import signal
+import threading
 import subprocess
 import sys
 import time
@@ -61,42 +61,61 @@ def status(root, op, digest, destination):
 
 
 def execute(command, body, root, deadline):
-    # Keep the adapter alive on EOF so it can stop the direct worker. The
-    # deployment must independently bound helpers and supervisor failure.
+    # Read at most one byte beyond the protocol limit. Never wait for an
+    # inherited pipe to close while checking for a stop or expiration.
     disconnected = protocol["disconnected"]
     require(not disconnected.is_set() and time.monotonic() < deadline)
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=os.name == "posix") as worker:
+    worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                              stderr=subprocess.DEVNULL)
+    result = bytearray()
+    complete = threading.Event()
+    sent = threading.Event()
+
+    def write_input():
         try:
-            while not disconnected.is_set() and time.monotonic() < deadline:
-                try:
-                    result, _ = worker.communicate(body, timeout=0.02)
-                    break
-                except subprocess.TimeoutExpired:
-                    body = None
-            else:
-                raise TimeoutError("worker stop requested")
-        except BaseException:
-            if worker.poll() is None:
-                if os.name == "posix":
-                    # A trusted launcher may need to forward the stop across
-                    # a user or process-group boundary before it exits.
-                    try:
-                        os.killpg(worker.pid, signal.SIGTERM)
-                        worker.wait(timeout=0.2)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(worker.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    worker.kill()
-            code = worker.wait()
-            save(root / "stopped", encode(dict(exit_code=code, disconnected=disconnected.is_set())))
-            raise
-        if worker.returncode:
-            save(root / "worker_exit", encode(dict(exit_code=worker.returncode)))
-            raise ValueError("worker failed")
-        return result
+            with worker.stdin as pipe:
+                view = memoryview(body)
+                while view:
+                    written = pipe.write(view)
+                    if not written:
+                        return
+                    view = view[written:]
+                sent.set()
+        except OSError:
+            pass
+
+    def read_result():
+        try:
+            with worker.stdout as pipe:
+                while len(result) <= 32768:
+                    block = pipe.read(32769 - len(result))
+                    if not block:
+                        break
+                    result.extend(block)
+            complete.set()
+        except OSError:
+            pass
+
+    threading.Thread(target=write_input, daemon=True).start()
+    threading.Thread(target=read_result, daemon=True).start()
+    try:
+        while not disconnected.is_set() and time.monotonic() < deadline:
+            if len(result) > 32768:
+                raise ValueError("oversized worker result")
+            if worker.poll() is not None and complete.is_set():
+                if worker.returncode:
+                    save(root / "worker_exit", encode(dict(exit_code=worker.returncode)))
+                    raise ValueError("worker failed")
+                require(sent.wait(.05) and len(result) <= 32768)
+                return bytes(result)
+            disconnected.wait(.005)
+        raise TimeoutError("worker stop requested")
+    except BaseException:
+        if worker.poll() is None:
+            worker.kill()
+        code = worker.wait(timeout=.2)
+        save(root / "stopped", encode(dict(exit_code=code, disconnected=disconnected.is_set())))
+        raise
 
 
 def handle(raw, destination, journal, *command):

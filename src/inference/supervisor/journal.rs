@@ -3,6 +3,9 @@ use super::*;
 // contiguous prefixes are acknowledged by the controller. Keep every tail.
 pub(super) struct Journal {
     file: File,
+    pub(super) hold_us: u64,
+    #[cfg(test)]
+    sync_delay: Duration,
     witness: Option<PathBuf>,
     pub(crate) seq: u32,
     pub(crate) head: String,
@@ -19,6 +22,9 @@ impl Journal {
         File::open("supervisor")?.sync_all()?;
         Ok(Self {
             file,
+            hold_us: 0,
+            #[cfg(test)]
+            sync_delay: Duration::ZERO,
             witness: None,
             seq: 0,
             head: hash(op.as_bytes()),
@@ -55,6 +61,7 @@ impl Journal {
         send: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut pin = self.witness.as_deref().map(|p| lock(p, true)).transpose()?;
+        let start = Instant::now();
         self.check()?;
         if let Some(file) = &mut pin
             && self.seq != 0
@@ -78,13 +85,18 @@ impl Journal {
         frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         frame.extend_from_slice(&bytes);
         self.file.write_all(&frame)?;
+        #[cfg(test)]
+        std::thread::sleep(self.sync_delay);
         self.file.sync_all()?;
         self.head = hash(&bytes);
         if let Some(pin) = &mut pin {
             pin.write_all(self.head.as_bytes())?;
             pin.sync_all()?;
         }
-        send()
+        let result = send();
+        drop(pin);
+        self.hold_us = start.elapsed().as_micros() as u64;
+        result
     }
     pub(super) fn reply(&self, value: Value) -> Result<()> {
         let mut out = io::stdout().lock();
@@ -126,7 +138,13 @@ fn entry(raw: &[u8], op: &str, seq: u32, previous: &str) -> Result<Value> {
     Ok(item)
 }
 
-fn prefix(src: &mut File, op: &str, n: u32, head: &str, pins: Option<&[u8]>) -> Result<Vec<Value>> {
+pub(super) fn prefix(
+    src: &mut File,
+    op: &str,
+    n: u32,
+    head: &str,
+    pins: Option<&[u8]>,
+) -> Result<Vec<Value>> {
     ensure!((1..=200).contains(&n), "invalid supervisor sequence");
     let mut previous = hash(op.as_bytes());
     let mut entries = vec![];
@@ -383,6 +401,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn admission_fence_stalls_and_aborts() -> Result<()> {
+        const MARKER: &str = "non_reader_child";
+        if std::env::args().any(|s| s == MARKER) {
+            std::thread::sleep(Duration::from_secs(10));
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let op = crate::id();
+        let proof = witness(root.path(), &op)?;
+        File::create_new(&proof)?;
+        let mut j = Journal {
+            file: tempfile::tempfile()?,
+            witness: Some(proof.clone()),
+            seq: 0,
+            hold_us: 0,
+            sync_delay: Duration::from_millis(160),
+            head: hash(op.as_bytes()),
+            op,
+        };
+        let start = Instant::now();
+        let mut dispatched = false;
+        let result = j.admit("call_intent", json!({}), || {
+            ensure!(
+                start.elapsed() < Duration::from_millis(120),
+                supervision::Deadline
+            );
+            dispatched = true;
+            Ok(())
+        });
+        assert!(result.unwrap_err().is::<supervision::Deadline>() && !dispatched);
+        println!(
+            "MEASURE slow_sync hold_us={} abort_us={}",
+            j.hold_us,
+            start.elapsed().as_micros()
+        );
+        assert!((160_000..1_000_000).contains(&j.hold_us));
+        File::open(&proof)?.try_lock_shared()?;
+
+        j.sync_delay = Duration::ZERO;
+        for revoked in [false, true] {
+            let mut pipe = Session::start(
+                &std::env::current_exe()?,
+                &[
+                    "admission_fence_stalls_and_aborts".into(),
+                    "--skip".into(),
+                    MARKER.into(),
+                ],
+            )?;
+            let start = Instant::now();
+            let mut checked = false;
+            let result = j.admit("call_intent", json!({}), || {
+                pipe.send_checked(
+                    &json!("x".repeat(256 * 1024)),
+                    Instant::now() + Duration::from_millis(120),
+                    || {
+                        checked = true;
+                        ensure!(
+                            !revoked || start.elapsed() < Duration::from_millis(40),
+                            "revoked"
+                        );
+                        Ok(())
+                    },
+                )
+            });
+            println!(
+                "MEASURE blocked_write revoked={revoked} hold_us={} abort_us={}",
+                j.hold_us,
+                start.elapsed().as_micros()
+            );
+            let error = result.unwrap_err();
+            assert!(checked && j.hold_us < 1_000_000 && pipe.stop_and_wait());
+            if revoked {
+                assert_eq!(error.to_string(), "revoked")
+            } else {
+                assert!(error.is::<supervision::Deadline>())
+            }
+            File::open(&proof)?.try_lock_shared()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recover_every_interrupted_publication_boundary() -> Result<()> {
         let root = tempfile::tempdir()?;
         let op = crate::id();
@@ -393,6 +493,8 @@ mod tests {
         let proof = witness(&dir, &op)?;
         let mut j = Journal {
             file: File::create_new(&log)?,
+            hold_us: 0,
+            sync_delay: Duration::ZERO,
             witness: Some(proof.clone()),
             seq: 0,
             head: hash(op.as_bytes()),

@@ -89,12 +89,18 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9 or 901–908 installation in place.
+        /// Explicitly upgrade a verified schema 9, 901–908 or 1000 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication","upgrade"])]
         abandon_intent: Option<String>,
+        /// Acknowledge verified, committed supervisor journals offline.
+        #[arg(long, conflicts_with_all=["snapshot","finish_publication","upgrade","abandon_intent"])]
+        acknowledge_journals: bool,
+        /// Back up processed journals and acknowledge their verified coverage offline.
+        #[arg(long, conflicts_with_all=["snapshot","finish_publication","upgrade","abandon_intent","acknowledge_journals"])]
+        journal_backup: Option<PathBuf>,
     },
     /// Show static operation declarations without testing health.
     Describe,
@@ -203,8 +209,8 @@ fn finish(r: &Record, op: &str, output: Output) -> Result<Event> {
         _ => bail!("invalid response"),
     })
 }
-fn drive(
-    db: &mut Store,
+async fn drive(
+    writer: &runtime::Writer<'_>,
     mut r: Record,
     installation: &Installation,
     steps: Option<u8>,
@@ -216,14 +222,14 @@ fn drive(
     if let Some(selection) = &r.definition.selection {
         selection.current(installation, &r.definition)?;
     }
-    db.recover(&mut r)?;
+    writer.borrow_mut().recover(&mut r)?;
     for _ in 0..steps.unwrap_or(3) {
         let Some(role) = r.verify()?.next() else {
             break;
         };
         let operation = id();
         let req = r.request(role, &operation)?;
-        db.advance(
+        writer.borrow_mut().advance(
             &mut r,
             Event::Start {
                 role,
@@ -231,20 +237,83 @@ fn drive(
                 request_sha: digest(&req)?,
             },
         )?;
-        let exchange = db.exchange(&req, &installation.pins.roles[&role])?;
+        let exchange = writer
+            .borrow()
+            .exchange(&req, &installation.pins.roles[&role])?;
+        if exchange.assignment.is_some() {
+            let store = &mut **writer.borrow_mut();
+            let tx = store
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            store
+                .history
+                .commit(tx, &format!("assignment.prepare {operation}"))?;
+        }
         if role == Role::Executor && installation.pins.tool.is_some() {
-            let Some(event) = inference::agent::run(db, installation, &r, &req, exchange)? else {
-                return experiment::query::summary(db, &r.run);
+            let Some(event) =
+                inference::agent::run(writer, installation, &r, &req, exchange).await?
+            else {
+                return experiment::query::summary(&writer.borrow(), &r.run);
             };
-            db.advance(&mut r, event)?;
+            writer.borrow_mut().advance(&mut r, event)?;
             continue;
         }
-        let event = match installation.invoke_bound(&req, &exchange) {
+        if exchange.assignment.is_some()
+            && (role != Role::Executor || installation.pins.inference.is_none())
+        {
+            inference::supervisor::role::execute(writer, installation, &mut r, &req, &exchange)
+                .await?;
+            if steps == Some(1) {
+                return experiment::query::summary(&writer.borrow(), &r.run);
+            }
+            continue;
+        }
+        let output = if exchange.assignment.is_some() {
+            // This import-free computation prepares the request only. It
+            // has no service channel, allocation or activation authority.
+            let code = installation.code(role)?;
+            let scope = exchange.clone();
+            let (sender, check) = std::sync::mpsc::channel::<()>();
+            let mut stop = Some(sender);
+            let worker = std::thread::Builder::new().spawn(move || {
+                supervision::launch_checked(&code, &req, &scope, || {
+                    ensure!(
+                        matches!(check.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                            && governance::now()? < scope.expires,
+                        supervision::Deadline
+                    );
+                    Ok(())
+                })
+            })?;
+            let output = runtime::wait(worker, || {
+                if !inference::allowed(&writer.borrow(), &operation, false)? {
+                    stop.take();
+                }
+                Ok(())
+            })
+            .await;
+            if !writer.borrow().load(&r.run)?.verify()?.running() {
+                return experiment::query::summary(&writer.borrow(), &r.run);
+            }
+            if !inference::allowed(&writer.borrow(), &operation, false)? {
+                writer.borrow_mut().advance(
+                    &mut r,
+                    Event::Failure {
+                        reason: Failure::Revoked,
+                    },
+                )?;
+                continue;
+            }
+            output
+        } else {
+            installation.invoke_bound(&req, &exchange)
+        };
+        let event = match output {
             Ok(Output::Generate(g)) if installation.pins.inference.is_some() => {
                 let Some(event) =
-                    inference::execute(db, installation, &r, &operation, &exchange, g)?
+                    inference::execute(writer, installation, &r, &operation, &exchange, g).await?
                 else {
-                    return experiment::query::summary(db, &r.run);
+                    return experiment::query::summary(&writer.borrow(), &r.run);
                 };
                 event
             }
@@ -261,9 +330,9 @@ fn drive(
                 reason: Failure::Unavailable,
             },
         };
-        db.advance(&mut r, event)?;
+        writer.borrow_mut().advance(&mut r, event)?;
     }
-    db.load(&r.run)?.summary(r.verify()?)
+    writer.borrow().load(&r.run)?.summary(r.verify()?)
 }
 
 fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
@@ -339,7 +408,18 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             finish_publication,
             upgrade,
             abandon_intent,
+            acknowledge_journals,
+            journal_backup,
         } => {
+            if acknowledge_journals || journal_backup.is_some() {
+                ensure!(
+                    actor.is_none() && session.resident.is_none(),
+                    "requires offline owner"
+                );
+                let mut store =
+                    Store::for_write(cli.home.as_deref().context("supply --home")?, false)?;
+                return inference::supervisor::acknowledge(&mut store, journal_backup.as_deref());
+            }
             if let Some(digest) = abandon_intent {
                 return Store::abandon(cli.home.as_deref().context("supply --home")?, &digest);
             }
@@ -475,7 +555,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             };
             db.permit("read", &r.run)?;
             db.create_with_receipt(&r, Some(&sha))?;
-            drive(db, r, &install, steps)
+            runtime::offline(drive(&std::cell::RefCell::new(db), r, &install, steps))
         }
         Command::Resume { run, steps } => {
             let db = session.open(actor, || {
@@ -485,7 +565,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             db.permit("read", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
             let r = db.load(&run)?;
-            drive(db, r, &install()?, steps)
+            runtime::offline(drive(&std::cell::RefCell::new(db), r, &install()?, steps))
         }
         Command::Cancel { run } => {
             let db = session.open(actor, || {

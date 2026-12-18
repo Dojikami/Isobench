@@ -91,6 +91,18 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     v["checkpoint"] = store.history.status();
     let schema = crate::storage::version(db)?;
     let ordinal = if schema >= 1000 { "ordinal" } else { "rowid" };
+    if schema >= 1100 {
+        let mut heads=rows(db,"SELECT s.operation,s.seq,s.head,s.processed,s.recoverable FROM supervisor_checkpoints s
+            JOIN operations o ON o.id=s.operation JOIN activities a ON o.activity=a.id WHERE a.experiment=? ORDER BY s.rowid",key)?;
+        for row in &mut heads {
+            for name in ["processed", "recoverable"] {
+                if let Some(data) = row[name].as_str() {
+                    row[name] = wire::decode(data.as_bytes())?
+                }
+            }
+        }
+        v["supervisor_checkpoints"] = json!(heads);
+    }
     if schema >= 1000 {
         for (name, sql) in [
             (

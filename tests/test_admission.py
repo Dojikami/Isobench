@@ -365,7 +365,7 @@ class Competition(Resident, ServiceFixture):
         self.server.release.clear()
         p = self.background(*self.resume, "--steps", "1")
         self.assertTrue(self.server.post.wait(10))
-        self.cli("experiment", "resume", other, error="inference_in_progress")
+        self.cli("experiment", "resume", other, error="inference_capacity_unavailable")
         self.server.release.set()
         self.assertEqual(p.wait(10), 0)
         blocked = self.cli("experiment", "show", other)

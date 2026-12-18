@@ -196,6 +196,10 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
         {
             crate::inference::agent::restrict(db, h, id)?;
             db.execute("UPDATE assignments SET state='closing',reason='authority_lost',revision=revision+1 WHERE id=? AND state='active'", [id])?;
+            db.execute(
+                "UPDATE assignments SET reason='authority_lost' WHERE id=? AND state='issued'",
+                [id],
+            )?;
         }
     }
     Ok(rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len())

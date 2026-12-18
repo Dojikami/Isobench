@@ -28,21 +28,32 @@ pub fn tariff(d: &Definition) -> Result<Tariff> {
     ))
 }
 
+pub const LOCAL_POSITIONS: u32 = 8;
+
 struct Resource<'a> {
     kind: &'static str,
     name: &'a str,
+    physical: Option<&'a str>,
     capacity: u32,
     sharing: Option<String>,
 }
 impl Resource<'_> {
     fn position(&self, db: &Connection) -> Result<u32> {
-        let mut held=db.prepare("SELECT position,capacity,sharing FROM reservations
-            WHERE kind=? AND (resource IS NULL OR resource=?) AND released_by IS NULL ORDER BY position")?;
-        let mut rows = held.query(params![self.kind, self.name])?;
+        let mut held = db.prepare(
+            "SELECT position,capacity,sharing,kind,physical FROM reservations
+            WHERE released_by IS NULL AND (
+                (kind=?1 AND (resource IS NULL OR resource=?2))
+                OR (?3 IS NOT NULL AND kind IN ('inference','tool') AND
+                    (physical IN (?2,?3) OR resource IN (?2,?3) OR physical IS NULL)))
+            ORDER BY position",
+        )?;
+        let mut rows = held.query(params![self.kind, self.name, self.physical])?;
         let mut next = 1;
         while let Some(row) = rows.next()? {
             ensure!(
                 self.sharing.is_some()
+                    && row.get::<_, String>(3)? == self.kind
+                    && row.get::<_, Option<String>>(4)?.as_deref() == self.physical
                     && row.get::<_, Option<String>>(2)? == self.sharing
                     && row.get::<_, u32>(1)? == self.capacity,
                 "{}_capacity_unavailable",
@@ -62,14 +73,16 @@ impl Admission<'_> {
         let mut resources = vec![Resource {
             kind: "method",
             name: "local",
-            capacity: 1,
-            sharing: None,
+            physical: None,
+            capacity: LOCAL_POSITIONS,
+            sharing: Some("restricted-wasm/1".into()),
         }];
         if !self.evaluation {
             if self.pins.workload_sha.is_some() {
                 resources.push(Resource {
                     kind: "guest",
                     name: "active-vm",
+                    physical: None,
                     capacity: 1,
                     sharing: None,
                 });
@@ -93,6 +106,7 @@ impl Admission<'_> {
                     resources.push(Resource {
                         kind,
                         name,
+                        physical: Some(policy.and_then(|p| p.resources.get(name)).unwrap_or(name)),
                         capacity: pool.map_or(1, |p| p.positions),
                         sharing: pool.map(|p| format!("{}:{}", p.sharing, target)),
                     });
@@ -103,14 +117,15 @@ impl Admission<'_> {
             let position = resource.position(db)?;
             if let Some(op) = op {
                 db.execute(
-                    "INSERT INTO reservations VALUES(?,?,?,?,?,?,NULL)",
+                    "INSERT INTO reservations VALUES(?,?,?,?,?,?,NULL,?)",
                     params![
                         op,
                         resource.kind,
                         resource.name,
                         position,
                         resource.capacity,
-                        resource.sharing
+                        resource.sharing,
+                        resource.physical
                     ],
                 )?;
             }
@@ -218,7 +233,7 @@ pub fn child(
     }
     ensure!(
         db.execute(
-            "INSERT INTO reservations SELECT ?,kind,resource,position,capacity,sharing,?
+            "INSERT INTO reservations SELECT ?,kind,resource,position,capacity,sharing,?,physical
         FROM reservations WHERE operation=? AND kind=? AND (released_by IS NULL OR released_by=?1)",
             params![op, released_by, parent, kind]
         )? == 1,

@@ -1,0 +1,212 @@
+"""Controlled fault scenarios. Timing output describes this run only."""
+import json
+import os
+import signal
+import sqlite3
+import time
+import unittest
+
+from test_agent import AgentFixture
+from test_inference import ServiceFixture
+from test_runtime import Resident
+
+
+def frames(path):
+    raw = path.read_bytes()
+    while raw:
+        size = int.from_bytes(raw[:4], "big")
+        yield json.loads(raw[4 : 4 + size])
+        raw = raw[4 + size :]
+
+
+def measure(name, start):
+    ms = (time.perf_counter_ns() - start) / 1_000_000
+    print(f"MEASURE {name} {ms:.3f} ms")
+    return ms
+
+
+class Contact(Resident, ServiceFixture):
+    def test_renewal_and_idle_channel_loss(self):
+        self.binding["inference"]["requests"] = 2
+        self.profile.write_text(json.dumps(self.binding))
+        self.start(2)
+        self.server.release.clear()
+        client = self.background(*self.resume, "--steps", "1")
+        self.assertTrue(self.server.post.wait(6))
+        time.sleep(1.8)
+        self.assertIsNone(client.poll())
+        self.server.release.set()
+        self.assertEqual(client.wait(6), 0)
+        view = self.show()
+        op = view["operations"][0]["id"]
+        rows = list(frames(self.home / "supervisor" / (op + ".log")))
+        settings = rows[0]["data"]["settings"]
+        self.assertEqual(settings["confirmed"], settings["sent"])
+        self.assertEqual(settings["provider_enforcement"], "unverified")
+        self.assertGreaterEqual(rows[-1]["data"]["control"]["renewals"], 2)
+        os.kill(rows[0]["data"]["adapter_pid"], signal.SIGTERM)
+        self.cli(*self.resume)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.show()["inference_budget"]["consumed"], 2)
+        self.cli("integrity")
+
+    def test_cancel_discovery_without_releasing_server(self):
+        self.start()
+        self.server.accept.clear()
+        client = self.background(*self.resume)
+        self.assertTrue(self.server.discovered.wait(6))
+        start = time.perf_counter_ns()
+        self.assertEqual(self.show()["assignments"][0]["state"], "issued")
+        measure("preparation_status", start)
+        start = time.perf_counter_ns()
+        self.cli("experiment", "cancel", self.e)
+        self.assertEqual(client.wait(4), 0)
+        self.assertLess(measure("cancel_during_discovery", start), 3000)
+        self.assertFalse(self.server.requests)
+        self.assertEqual(self.show()["inference_budget"]["committed"], 0)
+
+    def test_revoke_and_restore_during_preparation(self):
+        self.start()
+        self.server.accept.clear()
+        client = self.background(*self.resume)
+        self.assertTrue(self.server.discovered.wait(6))
+        start = time.perf_counter_ns()
+        self.policy("deny")
+        self.policy("allow")
+        self.assertEqual(client.wait(4), 0)
+        self.assertLess(measure("revoke_restore_during_discovery", start), 3000)
+        self.server.accept.set()
+        self.assertFalse(self.server.requests)
+        self.assertEqual(self.show()["inference_budget"]["committed"], 0)
+        self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "revoked")
+
+
+class Containment(Resident, AgentFixture):
+    def worker(self, script):
+        args = self.binding["tool"]["args"]
+        args[-1:] = ["-c", script, str(self.root / "marker")]
+        self.start()
+        client = self.background(*self.run_agent)
+        deadline = time.monotonic() + 7
+        while not (self.root / "marker").exists():
+            self.assertLess(time.monotonic(), deadline)
+            self.assertIsNone(client.poll())
+            time.sleep(0.01)
+        return client
+
+    def test_observed_admission_holds(self):
+        self.start()
+        self.cli(*self.run_agent)
+        view = self.show()
+        op = view["operations"][0]["id"]
+        holds = [
+            r["data"]["admission_hold_us"]
+            for r in frames(self.home / "supervisor" / (op + ".log"))
+            if r["event"] == "call_observed"
+        ]
+        self.assertEqual(len(holds), 6)
+        print("MEASURE call_intent holds_us", holds)
+        self.assertEqual(view["inference_budget"]["consumed"], 3)
+        self.assertEqual(view["tool_budget"]["consumed"], 3)
+
+    def test_sqlite_contention_allows_status_and_stops_renewal(self):
+        client = self.worker(
+            """
+import sys,time
+from pathlib import Path
+sys.stdin.buffer.read()
+Path(sys.argv[1]).touch()
+time.sleep(12)
+"""
+        )
+        op = self.show()["supervisor_allocation"]["latest_call"]
+        stopped = self.journal / op / "stopped"
+        db = sqlite3.connect(self.home / "controller.sqlite")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            start = time.perf_counter_ns()
+            cancel = self.background("experiment", "cancel", self.e)
+            time.sleep(0.09)
+            self.assertIsNone(cancel.poll())
+            reading = time.perf_counter_ns()
+            self.assertEqual(self.show()["tool_budget"]["in_flight"], 1)
+            self.assertLess(measure("status_while_cancel_waits_for_storage", reading), 900)
+            end = time.monotonic() + 2.2
+            while not stopped.exists() or not stopped.stat().st_size:
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.01)
+            self.assertLess(measure("worker_stopped_without_renewal", start), 2200)
+            self.assertTrue(json.loads(stopped.read_bytes())["disconnected"])
+        finally:
+            db.rollback()
+            db.close()
+        unblocked = time.perf_counter_ns()
+        self.assertEqual(cancel.wait(4), 0, cancel.stderr.read())
+        self.assertEqual(client.wait(4), 0, client.stderr.read())
+        measure("cancel_after_storage_available", unblocked)
+        self.assertEqual(self.show()["runs"][0]["state"], "cancelled")
+        self.assertEqual(self.show()["tool_budget"]["committed"], 1)
+        self.assertFalse(self.server.requests)
+        self.cli("integrity")
+
+    def test_oversized_worker_result_aborts_before_timeout(self):
+        client = self.worker(
+            """
+import sys,time
+from pathlib import Path
+sys.stdin.buffer.read()
+Path(sys.argv[1]).touch()
+sys.stdout.buffer.write(b'a'*32769)
+sys.stdout.buffer.flush()
+time.sleep(12)
+"""
+        )
+        start = time.perf_counter_ns()
+        self.assertEqual(client.wait(4), 0)
+        self.assertLess(measure("oversized_output_abort", start), 3000)
+        view = self.show()
+        self.assertFalse(self.server.requests)
+        self.assertEqual(view["tool_budget"]["committed"], 1)
+        self.assertEqual(view["agent_calls"][0]["tool_slot"], "held")
+
+    @unittest.skipUnless(os.name == "nt", "qualified local job containment fixture")
+    def test_successful_reply_cannot_leave_detached_output_descendant(self):
+        self.actions = ["SUBMIT"]
+        client = self.worker(
+            """
+import subprocess,sys,time,pathlib
+sys.stdin.buffer.read()
+subprocess.Popen([sys.executable, "-I", "-B", "-c",
+    "import sys,time,pathlib; p=pathlib.Path(sys.argv[1]); p.touch(); time.sleep(1.5); p.write_text('survived')",
+    sys.argv[1]], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(.005)
+print("[]")
+"""
+        )
+        self.assertEqual(client.wait(5), 0)
+        self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
+        time.sleep(1.6)
+        self.assertEqual((self.root / "marker").read_bytes(), b"")
+        self.cli("integrity")
+
+    @unittest.skipUnless(os.name == "nt", "qualified local job containment fixture")
+    def test_inherited_output_and_descendant_cannot_escape_cancellation(self):
+        client = self.worker(
+            """
+import subprocess,sys
+sys.stdin.buffer.read()
+subprocess.Popen([sys.executable,"-I","-B","-c",
+    "import sys,time,pathlib; p=pathlib.Path(sys.argv[1]); p.touch(); time.sleep(2); p.write_text('survived')",
+    sys.argv[1]],stdout=sys.stdout)
+"""
+        )
+        start = time.perf_counter_ns()
+        self.cli("experiment", "cancel", self.e)
+        self.assertEqual(client.wait(4), 0)
+        self.assertLess(measure("inherited_pipe_abort", start), 1800)
+        time.sleep(2.1)
+        self.assertEqual((self.root / "marker").read_bytes(), b"")
+        self.assertEqual(self.show()["tool_budget"]["committed"], 1)
+        self.assertFalse(self.server.requests)
+        self.cli("integrity")

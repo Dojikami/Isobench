@@ -16,6 +16,8 @@ use wire::MESSAGE;
 
 pub struct Session {
     child: Child,
+    tree: Option<crate::tree::Tree>,
+    stopped: Option<bool>,
     input: Option<ChildStdin>,
     replies: Receiver<Vec<u8>>,
     cooperative_stop: bool,
@@ -26,26 +28,51 @@ impl Drop for Session {
     }
 }
 impl Session {
-    /// Confirms only the directly owned OS process. A transport client
-    /// cannot establish cessation of a remote workload or worker.
+    /// Confirm the owned local tree independently of the state of its pipes.
     pub fn stop_and_wait(&mut self) -> bool {
-        self.input.take();
-        if self.child.try_wait().is_ok_and(|s| s.is_some()) {
-            return true;
+        if let Some(b) = self.stopped {
+            return b;
         }
+        self.input.take();
         if self.cooperative_stop {
-            // Give a worker-owning adapter time to observe EOF and reap its
-            // child. Client exit is never evidence of target termination.
-            let until = Instant::now() + Duration::from_millis(500);
+            let until = Instant::now() + Duration::from_millis(160);
             while Instant::now() < until {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    return true;
+                if self.child.try_wait().is_ok_and(|s| s.is_some()) {
+                    break;
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(4));
             }
         }
-        let _ = self.child.kill();
-        self.child.wait().is_ok()
+        let stopped = if let Some(tree) = &self.tree {
+            tree.stop(&mut self.child)
+        } else {
+            let _ = self.child.kill();
+            self.child.wait().is_ok()
+        };
+        self.stopped = Some(stopped);
+        stopped
+    }
+    pub fn idle(&mut self) -> bool {
+        self.child.try_wait().is_ok_and(|s| s.is_none())
+            && self.tree.as_ref().is_none_or(crate::tree::Tree::reusable)
+            && matches!(self.replies.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+    /// A successful reply can race a descendant which closed or redirected
+    /// its output. Verify membership before caching even the last request.
+    pub fn retain(&mut self, persistent: bool) -> Result<bool> {
+        if persistent && self.idle() {
+            return Ok(true);
+        }
+        self.cooperative_stop = false;
+        ensure!(self.stop_and_wait(), "unconfirmed adapter tree termination");
+        Ok(false)
+    }
+    pub fn poll(&self) -> Result<Option<Value>> {
+        match self.replies.try_recv() {
+            Ok(bytes) => Ok(Some(wire::decode(&bytes)?)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(e) => Err(e).context("adapter disconnected"),
+        }
     }
 }
 
@@ -75,7 +102,18 @@ impl Session {
                 command.env(name, value);
             }
         }
-        let mut child = command.spawn()?;
+        // The independent supervisor must observe controller EOF and can
+        // journal a stop. It owns the kill-on-close jobs for its children.
+        let (mut child, tree) = if private.is_some() && args == ["__supervisor"] {
+            #[cfg(windows)]
+            command
+                .env("TMP", std::env::temp_dir())
+                .env("TEMP", std::env::temp_dir());
+            (command.spawn()?, None)
+        } else {
+            let (child, tree) = crate::tree::Tree::spawn(&mut command)?;
+            (child, Some(tree))
+        };
         let input = child.stdin.take();
         let stdout = child.stdout.take().context("missing adapter pipe")?;
         let (send, replies) = mpsc::sync_channel(2);
@@ -98,6 +136,8 @@ impl Session {
         });
         Ok(Self {
             child,
+            tree,
+            stopped: None,
             input,
             replies,
             cooperative_stop: false,
@@ -112,9 +152,21 @@ impl Session {
     }
 
     pub fn send(&mut self, message: &Value, deadline: Instant) -> Result<()> {
+        self.send_checked(message, deadline, || Ok(()))
+    }
+    pub fn send_checked(
+        &mut self,
+        message: &Value,
+        deadline: Instant,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        ensure!(Instant::now() < deadline, Deadline);
         let mut bytes = serde_json::to_vec(message)?;
         ensure!(bytes.len() < MESSAGE, "adapter frame too large");
         bytes.push(b'\n');
+        check()?;
+        ensure!(Instant::now() < deadline, Deadline);
         let mut input = self.input.take().context("missing adapter input")?;
         let (sent, done) = mpsc::channel();
         thread::spawn(move || {
@@ -122,11 +174,29 @@ impl Session {
                 let _ = sent.send(input);
             }
         });
-        self.input = Some(
-            done.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .context("adapter write failed")?,
-        );
-        Ok(())
+        // Never relinquish the admission fence with a writer still able
+        // to complete a delayed activation.
+        let result = (|| -> Result<()> {
+            loop {
+                check()?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(!left.is_zero(), Deadline);
+                match done.recv_timeout(left.min(Duration::from_millis(8))) {
+                    Ok(input) => {
+                        self.input = Some(input);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(e) => return Err(e).context("adapter write failed"),
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.cooperative_stop = false;
+            self.stop_and_wait();
+        }
+        result
     }
 
     pub fn receive(

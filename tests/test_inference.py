@@ -42,10 +42,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.paths.append(self.path)
         self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+        number = len(self.server.requests)
         self.server.post.set()
-        self.server.release.wait(10)
+        getattr(self.server, "gates", {}).get(number, self.server.release).wait(10)
         result = self.server.result
-        self.respond(result(len(self.server.requests)) if callable(result) else result)
+        self.respond(result(number) if callable(result) else result)
 
 
 class ServiceFixture(unittest.TestCase):
@@ -153,7 +154,15 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
             for _ in range(200):
                 if held.exists() and held.stat().st_size:
                     break
+                if p.poll() is not None:
+                    break
                 time.sleep(.02)
+            if not held.exists() or not held.stat().st_size:
+                if p.poll() is None:
+                    p.kill()
+                _, err = p.communicate(timeout=10)
+                self.fail(f"Missing {service} reply before fault injection, "
+                          f"client exit {p.returncode}, stderr {err!r}")
             if cancel:
                 self.cli("experiment", "cancel", self.e)
             else:

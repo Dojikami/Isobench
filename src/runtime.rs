@@ -6,10 +6,16 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    future::{Future, poll_fn},
     io::{Read, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::mpsc::{self, Receiver, SyncSender},
+    task::{Context as TaskContext, Poll, Waker},
     thread,
+    time::Duration,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -26,9 +32,79 @@ struct Job {
 }
 pub struct Runtime {
     queue: Receiver<Job>,
-    pub supervisor: Option<supervision::adapter::Session>,
+    pub supervisors: Vec<supervision::adapter::Session>,
+    pub live: BTreeSet<String>,
+    pub launch: Option<Resume>,
+    pending: Option<(Resume, Value, SyncSender<Reply>, bool)>,
 }
 
+// A task borrows the writer only for a synchronous decision. There is no
+// connection or transaction on any transport, pipe or workload thread.
+pub type Writer<'a> = RefCell<&'a mut Store>;
+pub struct Resume {
+    pub actor: String,
+    pub experiment: wire::commands::ExperimentId,
+    pub installation: crate::Installation,
+    pub steps: u16,
+}
+impl Resume {
+    pub async fn run(self, writer: &Writer<'_>) -> Result<()> {
+        // Disposable interface checks never run on the resident writer.
+        let installation = self.installation;
+        let install = thread::Builder::new().spawn(move || {
+            installation.preflight()?;
+            Ok(installation)
+        })?;
+        let install = wait(install, || Ok(()))
+            .await
+            .map_err(experiment::resume_error)?;
+        experiment::execution::drive(writer, &self.experiment, &install, self.steps)
+            .await
+            .map_err(experiment::resume_error)
+    }
+}
+struct Task<'a> {
+    actor: String,
+    future: Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+    send: SyncSender<Reply>,
+    receipt: Value,
+    framed: bool,
+}
+const TICK: Duration = Duration::from_millis(4);
+// Polled by the single writer at bounded intervals even without a new client.
+pub async fn turn() {
+    let mut yielded = false;
+    poll_fn(move |_| {
+        if std::mem::replace(&mut yielded, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+// Only immutable inputs leave the controller thread. No database access.
+pub async fn wait<T>(
+    handle: thread::JoinHandle<Result<T>>,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<T> {
+    while !handle.is_finished() {
+        check()?;
+        turn().await;
+    }
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("preparation failed"))?
+}
+pub fn offline<T>(f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let Poll::Ready(t) = f.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())) {
+            return t;
+        }
+        thread::sleep(TICK)
+    }
+}
 fn read(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
@@ -157,7 +233,31 @@ fn receive(mut stream: channel::Stream, queue: SyncSender<Job>) -> Result<()> {
     let _ = ack.send(());
     Ok(())
 }
+impl Job {
+    fn read_only(&self) -> bool {
+        matches!(
+            self.request.cli.action,
+            Command::Experiment {
+                action: experiment::Cli::Show { .. }
+                    | experiment::Cli::Obligations { .. }
+                    | experiment::Cli::List,
+                ..
+            } | Command::Show { .. }
+                | Command::List
+        )
+    }
+}
 impl Store {
+    // Never wait out a competing SQLite transaction in a service poll.
+    // A probe is not a reservation. Every decision still uses its own
+    // immediate transaction and full session checks.
+    fn writable(&self) -> Result<bool> {
+        match self.db.execute_batch("BEGIN IMMEDIATE; ROLLBACK") {
+            Ok(()) => Ok(true),
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
     pub fn check_session(&mut self) -> Result<()> {
         if self.runtime.is_some() {
             ensure!(
@@ -172,6 +272,12 @@ impl Store {
         self.check_session()?;
         let Request { mut cli, frame } = job.request;
         cli.home = Some(self.root.clone());
+        let framed = matches!(
+            cli.action,
+            Command::Receipt {
+                action: experiment::Receipt::Submit
+            }
+        );
         let shutdown = matches!(cli.action, Command::Shutdown);
         let actor = self.history.actor().to_owned();
         let process = || -> Result<Value> {
@@ -179,7 +285,8 @@ impl Store {
                 && !matches!(
                     cli.action,
                     Command::Experiment {
-                        action: experiment::Cli::Cancel { .. }
+                        action: experiment::Cli::Resume { .. }
+                            | experiment::Cli::Cancel { .. }
                             | experiment::Cli::Show { .. }
                             | experiment::Cli::Obligations { .. }
                             | experiment::Cli::List,
@@ -204,6 +311,14 @@ impl Store {
                     Command::Role { .. }
                         | Command::Serve
                         | Command::Integrity { upgrade: true, .. }
+                        | Command::Integrity {
+                            acknowledge_journals: true,
+                            ..
+                        }
+                        | Command::Integrity {
+                            journal_backup: Some(_),
+                            ..
+                        }
                         | Command::Integrity {
                             finish_publication: true,
                             ..
@@ -234,7 +349,8 @@ impl Store {
                         &input,
                         Ok((
                             wire::commands::Command {
-                                request: wire::commands::Action::Cancel { .. },
+                                request: wire::commands::Action::Cancel { .. }
+                                    | wire::commands::Action::Resume { .. },
                                 ..
                             },
                             _
@@ -255,6 +371,12 @@ impl Store {
         let result = process();
         self.history.represent(&actor)?;
         self.check_session()?;
+        let rt = self.runtime.as_mut().context("missing runtime")?;
+        if let Some(launch) = rt.launch.take() {
+            ensure!(rt.pending.is_none(), "undelivered resume");
+            rt.pending = Some((launch, result?, job.send, framed));
+            return Ok(false);
+        }
         let stop = shutdown && result.is_ok();
         let _ = job.send.send(result.map_err(|err| format!("{err:#}")));
         if stop {
@@ -262,22 +384,10 @@ impl Store {
         }
         Ok(stop)
     }
-    // The resident writer is the only source of committed control
-    // changes. An empty queue needs no database query. The offline CLI
-    // must still check for a second writer during the unlocked wait.
-    pub fn poll_controls(&mut self) -> Result<bool> {
-        let mut processed = false;
-        for _ in 0..8 {
-            let Some(runtime) = &self.runtime else {
-                return Ok(true);
-            };
-            let Ok(job) = runtime.queue.try_recv() else {
-                break;
-            };
-            self.handle(job, true)?;
-            processed = true;
-        }
-        Ok(processed)
+    pub fn running(&self, run: &str) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|rt| rt.live.contains(run))
     }
 }
 pub fn serve(root: &Path) -> Result<()> {
@@ -288,7 +398,10 @@ pub fn serve(root: &Path) -> Result<()> {
     let (send, queue) = mpsc::sync_channel(32);
     store.runtime = Some(Runtime {
         queue,
-        supervisor: None,
+        supervisors: vec![],
+        live: BTreeSet::new(),
+        launch: None,
+        pending: None,
     });
     thread::spawn(move || {
         let mut clients = Vec::<thread::JoinHandle<()>>::new();
@@ -310,15 +423,90 @@ pub fn serve(root: &Path) -> Result<()> {
         json!({"ready":true,"checkpoint":store.history.status()})
     );
     std::io::stdout().flush()?;
+    store.db.busy_timeout(Duration::from_millis(12))?;
+    let writer = RefCell::new(&mut store);
+    let mut deferred: Option<Job> = None;
+    let mut blocked = None;
+    let mut tasks: Vec<Task<'_>> = vec![];
     loop {
-        let job = store
-            .runtime
-            .as_ref()
-            .context("missing runtime")?
-            .queue
-            .recv()?;
-        if store.handle(job, false)? {
-            return Ok(());
+        let busy = !tasks.is_empty();
+        let incoming = if deferred.is_none() || blocked.is_some() {
+            let db = writer.borrow();
+            let queue = &db.runtime.as_ref().context("missing runtime")?.queue;
+            if busy {
+                queue.recv_timeout(TICK).ok()
+            } else {
+                Some(queue.recv()?)
+            }
+        } else {
+            None
+        };
+        let writable = !busy || writer.borrow().writable()?;
+        if writable {
+            blocked = None;
+        } else {
+            let since = blocked.get_or_insert_with(std::time::Instant::now);
+            ensure!(
+                since.elapsed() < Duration::from_secs(3),
+                "outcome_unknown: prolonged storage contention"
+            );
+        }
+        let job = if writable && deferred.is_some() {
+            std::mem::replace(&mut deferred, incoming)
+        } else {
+            incoming
+        };
+        if let Some(job) = job {
+            if !writable && !job.read_only() {
+                if deferred.is_none() {
+                    deferred = Some(job);
+                } else {
+                    let _ = job.send.send(Err("controller_busy".into()));
+                }
+                continue;
+            }
+            let mut db = writer.borrow_mut();
+            if db.handle(job, busy)? {
+                return Ok(());
+            }
+            if let Some((launch, receipt, send, framed)) =
+                db.runtime.as_mut().unwrap().pending.take()
+            {
+                tasks.push(Task {
+                    actor: launch.actor.clone(),
+                    future: Box::pin(launch.run(&writer)),
+                    receipt,
+                    send,
+                    framed,
+                });
+            }
+        }
+        if tasks.is_empty() || !writable {
+            continue;
+        }
+        writer.borrow_mut().check_session()?;
+        let mut index = 0;
+        while index < tasks.len() {
+            let task = &mut tasks[index];
+            writer.borrow_mut().history.represent(&task.actor)?;
+            let ready = task
+                .future
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(Waker::noop()));
+            let mut db = writer.borrow_mut();
+            db.history.represent("local")?;
+            db.check_session()?;
+            if let Poll::Ready(result) = ready {
+                let task = tasks.swap_remove(index);
+                let reply = match result {
+                    Ok(()) => Ok(task.receipt),
+                    Err(err) if task.framed => Ok(experiment::public_error(err)),
+                    Err(err) => Err(format!("{err:#}")),
+                };
+                let _ = task.send.send(reply);
+            } else {
+                index += 1
+            }
         }
     }
 }

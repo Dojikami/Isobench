@@ -12,12 +12,15 @@ from test_inference import ServiceFixture
 
 
 class Upgrade:
+    source = "ISOBENCH_RC21"
+    version = "isobench 0.9.4-consolidation.2.1"
+
     def setUp(self):
-        self.original = os.environ.get("ISOBENCH_RC21")
+        self.original = os.environ.get(self.source)
         if not self.original:
-            self.skipTest("set ISOBENCH_RC21 to the runtime-consolidation-2.1 executable")
+            self.skipTest("supply pinned controller via " + self.source)
         version = subprocess.check_output([self.original, "--version"], text=True).strip()
-        self.assertEqual(version, "isobench 0.9.4-consolidation.2.1")
+        self.assertEqual(version, self.version)
         with patch.object(test_inference, "BIN", self.original):
             super().setUp()
 
@@ -31,7 +34,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1000,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1100,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
@@ -39,6 +42,11 @@ class Upgrade:
             self.assertEqual(before.get(key), after.get(key), key)
         for key in ("inference_calls", "agent_calls"):
             self.assertEqual(before.get(key), after.get(key))
+        if self.source == "ISOBENCH_M10":
+            for field in ("balances", "charges", "admissions"):
+                self.assertEqual(before[field], after[field])
+            historical = [{k: v for k, v in row.items() if k != "physical"} for row in after["reservations"]]
+            self.assertEqual(before["reservations"], historical)
         return after
 
 
@@ -46,9 +54,11 @@ class InferenceUpgrade(Upgrade, ServiceFixture):
     def test_held_with_outstanding_charge(self):
         op = self.hold_reply(True)
         view = self.upgrade()
-        self.assertEqual(view["reservations"][0]["operation"], op)
-        self.assertIsNone(view["reservations"][0]["released_by"])
-        self.assertIsNone(view["charges"][0]["final"])
+        held, = [x for x in view["reservations"] if x["kind"] == "inference"]
+        self.assertEqual(held["operation"], op)
+        self.assertIsNone(held["released_by"])
+        charge, = [x for x in view["charges"] if x["unit"] == "requests"]
+        self.assertIsNone(charge["final"])
         old = self.e
         self.start()
         self.cli(*self.resume, error="inference_capacity_unavailable")
@@ -82,11 +92,26 @@ class ToolUpgrade(Upgrade, AgentFixture):
         receipt = self.cli(*args, "--command-id", "7"*32)
         view = self.upgrade()
         self.assertEqual(self.cli(*args, "--command-id", "7"*32), receipt)
-        self.assertEqual(view["reservations"][0]["released_by"], "legacy")
-        self.assertIsNone(view["charges"][0]["final"])
+        slot, = [x for x in view["reservations"] if x["kind"] == "tool" and x["operation"] == op]
+        self.assertTrue(slot["released_by"])
+        charge, = [x for x in view["charges"] if x["unit"] == "calls"]
+        self.assertIsNone(charge["final"])
         self.assertEqual(view["tool_budget"]["committed"], 1)
         path.unlink()
         self.cli(*args)
         self.assertEqual(self.show()["tool_budget"]["consumed"], 1)
         self.assertEqual(len(self.show()["agent_calls"]), 1)
         self.cli("integrity")
+
+
+class FromAdmission:
+    source = "ISOBENCH_M10"
+    version = "isobench 0.10.0"
+
+
+class M10InferenceUpgrade(FromAdmission, InferenceUpgrade):
+    pass
+
+
+class M10ToolUpgrade(FromAdmission, ToolUpgrade):
+    pass

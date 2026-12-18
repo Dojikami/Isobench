@@ -200,17 +200,24 @@ pub fn transition(
             _ => ("completed", "reply_recorded"),
         };
         let live = role == Role::Executor && r.definition.pins.inference.is_some();
-        let resolved = if live && r.definition.pins.tool.is_some() {
+        let resolved = if !live {
+            // Before activation a local role cannot run. After activation
+            // only the verified supervisor result proves the child ended.
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM supervisor_checkpoints WHERE operation=? AND seq<4)",
+                [op],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else if r.definition.pins.tool.is_some() {
             executor_ceased
         } else {
-            !live
-                || crate::inference::settle(
-                    tx,
-                    op,
-                    event,
-                    reason,
-                    &crate::admission::tariff(&r.definition)?,
-                )?
+            crate::inference::settle(
+                tx,
+                op,
+                event,
+                reason,
+                &crate::admission::tariff(&r.definition)?,
+            )?
         };
         let (operation, reconciliation, assignment) = if resolved {
             (status, "resolved", "closed")
@@ -338,11 +345,18 @@ pub fn validate(store: &Store, e: &ExperimentId, install: &Installation) -> Resu
     if let Some(selection) = &d.selection {
         selection.current(install, &d)?;
     }
-    install.preflight()
+    // The command checks every frozen module before accepting the receipt.
+    // Resume repeats interface inspection off the writer before issuing work.
+    for role in wire::ROLES {
+        install.code(role)?;
+    }
+    Ok(())
 }
-pub fn outstanding(store: &Store, e: &ExperimentId) -> Result<Option<Record>> {
-    let busy:Option<String>=store.db.query_row("SELECT r.id FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=? AND r.busy=1",[e.as_str()],|r|r.get(0)).optional()?;
-    busy.map(|id| store.load(&id)).transpose()
+pub fn outstanding(store: &Store, e: &ExperimentId) -> Result<Vec<Record>> {
+    let mut stmt=store.db.prepare("SELECT r.id FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=? AND r.busy=1 ORDER BY r.rowid")?;
+    stmt.query_map([e.as_str()], |r| r.get::<_, String>(0))?
+        .map(|row| store.load(&row?))
+        .collect()
 }
 
 fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
@@ -392,11 +406,18 @@ fn gap(store: &mut Store, w: &Work, run: &str, reason: &str) -> Result<()> {
 
 type Coordinate = (String, u16, u16, String);
 fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
-    Ok(store.db.query_row(
+    let mut stmt=store.db.prepare(
         "SELECT x.id,p.combination,p.repetition,x.origin FROM executions x JOIN planned_runs p ON p.id=x.planned
          JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity
-         WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid LIMIT 1",
-        [e.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?)
+         WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid")?;
+    let mut rows = stmt.query([e.as_str()])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        if !store.running(&id) {
+            return Ok(Some((id, r.get(1)?, r.get(2)?, r.get(3)?)));
+        }
+    }
+    Ok(None)
 }
 
 // Refuse an already prohibited first step before issuing a resume receipt.
@@ -407,6 +428,7 @@ pub fn permit_next(
     load: impl FnOnce() -> Result<Installation>,
 ) -> Result<()> {
     let Some((run, c, n, _)) = next_run(store, e)? else {
+        ensure!(outstanding(store, e)?.is_empty(), "inference_in_progress");
         return validate(store, e, &load()?);
     };
     let work = work(&store.db, &run)?.context("unknown_run")?;
@@ -436,9 +458,14 @@ pub fn permit_next(
     }
     Ok(())
 }
-fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<bool> {
+enum Step {
+    Done,
+    Advanced,
+    Invoke(Box<Record>),
+}
+fn step(store: &mut Store, e: &ExperimentId) -> Result<Step> {
     let Some((run, c, n, command)) = next_run(store, e)? else {
-        return Ok(false);
+        return Ok(Step::Done);
     };
     let w = work(&store.db, &run)?.context("unknown_run")?;
     if state(&store.db, &w.work)? == "pending" {
@@ -489,23 +516,26 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<b
             if !evidence::checked::<wire::Submission>(&path, &expected).is_ok_and(|v| &v == sub) {
                 gap(store, &w, &run, "evidence_unavailable")?;
             } else if r.verify()?.next().is_some() {
-                crate::drive(store, r, install, Some(1))?;
+                return Ok(Step::Invoke(Box::new(r)));
             }
         }
         "pending" => {
             ensure!(r.verify()? == Stage::Pending, "execution_mismatch");
-            crate::drive(store, r, install, Some(1))?;
+            return Ok(Step::Invoke(Box::new(r)));
         }
         _ => bail!("reconciliation_required"),
     }
-    Ok(true)
+    Ok(Step::Advanced)
 }
 pub fn reconcile(
     store: &mut Store,
     e: &ExperimentId,
     install: Option<&Installation>,
 ) -> Result<()> {
-    if let Some(mut r) = outstanding(store, e)? {
+    for mut r in outstanding(store, e)? {
+        if store.running(&r.run) {
+            continue;
+        }
         if r.verify()? == Stage::Executing && r.definition.pins.inference.is_some() {
             crate::inference::recover(store, &mut r, install.context("installation required")?)?;
         } else {
@@ -514,25 +544,45 @@ pub fn reconcile(
     }
     Ok(())
 }
-pub fn drive(
-    store: &mut Store,
+pub async fn drive(
+    writer: &crate::runtime::Writer<'_>,
     e: &ExperimentId,
     install: &Installation,
     steps: u16,
 ) -> Result<()> {
-    validate(store, e, install)?;
-    reconcile(store, e, Some(install))?;
+    {
+        let mut store = writer.borrow_mut();
+        validate(&store, e, install)?;
+        reconcile(&mut store, e, Some(install))?;
+    }
     for _ in 0..steps {
-        store.poll_controls()?;
-        if !step(store, e, install)?
-            || store.db.query_row(
+        let next = {
+            let mut store = writer.borrow_mut();
+            if store.db.query_row(
                 "SELECT state='cancelled' FROM experiments WHERE id=?",
                 [e.as_str()],
                 |r| r.get::<_, bool>(0),
-            )?
-        {
-            break;
+            )? {
+                break;
+            }
+            step(&mut store, e)?
+        };
+        match next {
+            Step::Done => break,
+            Step::Advanced => (),
+            Step::Invoke(record) => {
+                let id = record.run.clone();
+                if let Some(rt) = &mut writer.borrow_mut().runtime {
+                    ensure!(rt.live.insert(id.clone()), "duplicate execution");
+                }
+                let result = crate::drive(writer, *record, install, Some(1)).await;
+                if let Some(rt) = &mut writer.borrow_mut().runtime {
+                    rt.live.remove(&id);
+                }
+                result?;
+            }
         }
+        crate::runtime::turn().await;
     }
     Ok(())
 }
@@ -552,6 +602,39 @@ mod tests {
              VALUES(?,?,?,'review',1,'document')",
             params![id, experiment, kind],
         )
+    }
+
+    #[test]
+    fn local_activation_without_cessation_keeps_the_operation_open() -> Result<()> {
+        let (_dir, mut store, _, mut record) = super::super::tests::pending();
+        let op = id();
+        let role = Role::Executor;
+        let request_sha = digest(&record.request(role, &op)?)?;
+        store.advance(
+            &mut record,
+            Event::Start {
+                role,
+                operation: op.clone(),
+                request_sha,
+            },
+        )?;
+        // Simulate losing a child after durable activation, before receiving
+        // a verified process wait. Exercise the controller transition in isolation.
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        crate::admission::activate(&tx, &op)?;
+        tx.execute("UPDATE assignments SET state='active', revision=2", [])?;
+        tx.execute(
+            "INSERT INTO supervisor_checkpoints(operation,seq,head) VALUES(?,2,?)",
+            params![op, "a".repeat(64)],
+        )?;
+        record.log.push(Event::Failure {
+            reason: Failure::Interrupted,
+        });
+        transition(&tx, &record, store.history.actor(), false)?;
+        assert!(tx.query_row("SELECT o.state='unconfirmed' AND o.reconciliation='unresolved'
+            AND a.state='closing' AND x.state='failed' FROM operations o JOIN assignments a ON a.id=o.assignment
+            JOIN executions x ON x.id=o.run WHERE o.id=?", [op],|r|r.get::<_,bool>(0))?);
+        Ok(())
     }
 
     #[test]

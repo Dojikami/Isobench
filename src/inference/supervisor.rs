@@ -191,6 +191,10 @@ impl Budget {
     }
 }
 
+mod acknowledgements;
+pub use acknowledgements::acknowledge;
+mod control;
+pub(crate) use control::{Link, Owner};
 mod journal;
 use journal::Journal;
 pub(crate) use journal::segment;
@@ -208,6 +212,7 @@ impl Channels {
         config: Value,
         allocation: &Allocation,
         deadline: Instant,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<(Session, bool, String)> {
         let (program, args, persistent, sha) = if tool {
             let a: ToolAdapter = serde_json::from_value(config)?;
@@ -225,20 +230,22 @@ impl Channels {
         } else {
             self.chat.take()
         };
-        if let Some((key, s)) = cached
+        if let Some((key, mut s)) = cached
             && key == sha
             && persistent
+            && s.idle()
         {
             return Ok((s, true, sha));
         }
+        check()?;
         let mut session = Session::start(&program, &args)?;
         if tool {
             session.enable_cooperative_stop();
         }
         if persistent {
-            session.send(&json!({"schema":"session.open/1"}), deadline)?;
+            session.send_checked(&json!({"schema":"session.open/1"}), deadline, &mut check)?;
             ensure!(
-                session.receive(deadline, || Ok(()))? == json!({"schema":"session.ready/1"}),
+                session.receive(deadline, check)? == json!({"schema":"session.ready/1"}),
                 "adapter session unavailable"
             );
         }
@@ -269,14 +276,23 @@ fn control() -> mpsc::Receiver<Value> {
                 break;
             }
         }
+        drop(tx);
+        // Fallback for a stuck preparatory call before the first lease.
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(1);
     });
     rx
 }
 
 pub(super) fn channel(store: &mut Store) -> Result<Session> {
-    if let Some(s) = store.runtime.as_mut().and_then(|rt| rt.supervisor.take()) {
-        return Ok(s);
+    while let Some(mut s) = store.runtime.as_mut().and_then(|rt| rt.supervisors.pop()) {
+        if s.idle() {
+            return Ok(s);
+        }
     }
+    fresh(store)
+}
+fn fresh(store: &Store) -> Result<Session> {
     let journal = store.root.join("supervisor");
     std::fs::create_dir_all(&journal)?;
     ensure!(
@@ -288,35 +304,51 @@ pub(super) fn channel(store: &mut Store) -> Result<Session> {
     Ok(s)
 }
 
+pub(super) fn write_limit(deadline: Instant) -> Instant {
+    deadline.min(Instant::now() + Duration::from_millis(200))
+}
+
 pub struct Pending {
     pub session: Session,
     pub cursor: Checkpoint,
+    pub owner: Owner,
     challenge: String,
 }
-pub fn prepare(
-    store: &mut Store,
+pub async fn prepare(
+    writer: &Writer<'_>,
     allocation: &Allocation,
     scope: &Exchange,
     dir: &Path,
     install: &Installation,
-) -> Result<Pending> {
-    let mut session = channel(store)?;
-    let frame = json!({"schema":"agent.assign/1","allocation":allocation,"scope":scope,"workspace":dir,"workload":install.workload,"witness":store.history.witnesses().canonicalize()?,"chat":install.adapter,"tool":install.tool});
+) -> Result<Option<Pending>> {
+    let mut session = channel(&mut writer.borrow_mut())?;
+    let owner = Owner::bind(
+        &writer.borrow(),
+        &session,
+        scope,
+        &allocation.parent,
+        allocation,
+    )?;
+    let frame = json!({"schema":"agent.assign/1","owner":owner,"allocation":allocation,"scope":scope,"workspace":dir,"workload":install.workload,"witness":writer.borrow().history.witnesses().canonicalize()?,"chat":install.adapter,"tool":install.tool});
     let deadline = Instant::now() + Duration::from_secs(10);
-    session.send(&frame, deadline)?;
-    let reply = session.receive(deadline, || Ok(()))?;
+    session.send(&frame, write_limit(deadline))?;
+    let Ok(reply) = receive(writer, &mut session, &allocation.parent, deadline, None).await? else {
+        return Ok(None);
+    };
     let offer = digest(&frame)?;
-    let (cursor, accepted) = Checkpoint::read(store, &allocation.parent, reply, 2, &offer)?;
+    let (cursor, accepted) =
+        Checkpoint::read(&writer.borrow(), &allocation.parent, reply, 2, &offer)?;
     let challenge = accepted["challenge"]
         .as_str()
         .context("missing challenge")?
         .to_owned();
     ensure!(crate::valid_id(&challenge), "invalid challenge");
-    Ok(Pending {
+    Ok(Some(Pending {
         session,
         cursor,
         challenge,
-    })
+        owner,
+    }))
 }
 impl Pending {
     pub(super) fn activate(
@@ -324,17 +356,21 @@ impl Pending {
         request: &wire::Request,
         scope: &Exchange,
         authority: &Authority,
+        link: &Link,
         deadline: Instant,
     ) -> Result<()> {
         self.session.send(
-            &json!({"schema":"agent.activate/1","challenge":self.challenge,"scope":scope,
+            &link.confirm(
+                json!({"schema":"agent.activate/1","challenge":self.challenge,"scope":scope,
             "authority":authority,"request":request}),
-            deadline,
+            ),
+            write_limit(deadline),
         )
     }
 }
 
 mod allocation;
+pub(crate) mod role;
 pub(super) use allocation::Authority;
 
 fn contact(input: &mpsc::Receiver<Value>) -> Result<()> {
@@ -348,15 +384,44 @@ fn contact(input: &mpsc::Receiver<Value>) -> Result<()> {
 pub fn run() -> Result<()> {
     let input = control();
     let mut channels = Channels::default();
+    let mut controller = None;
     while let Ok(start) = input.recv() {
+        if start["schema"] == "supervision.ack/1" {
+            acknowledgements::accept(start)?;
+            continue;
+        }
+        if start["schema"] == "role.assign/1" {
+            ensure!(controller.is_none(), "role requires a fresh supervisor");
+            return role::run(&start, &input);
+        }
+        ensure!(
+            matches!(
+                start["schema"].as_str(),
+                Some("agent.assign/1" | "supervision.assign/1")
+            ),
+            "unexpected assignment"
+        );
         let plan: Allocation = serde_json::from_value(start["allocation"].clone())?;
+        let exchange = if plan.tool.is_some() {
+            &start["scope"]
+        } else {
+            &start["offer"]["exchange"]
+        };
+        ensure!(
+            plan.permits(
+                &serde_json::from_value(exchange.clone())?,
+                governance::now()?
+            ),
+            "invalid allocation"
+        );
+        let owner = Owner::start(&start, &plan.parent, &plan, &mut controller)?;
         let mut budget = Budget {
             plan,
             spent: Amounts::new(),
             started: Instant::now(),
         };
         if start["schema"] == "agent.assign/1" {
-            allocation::run(&start, &mut budget, &mut channels, &input)?;
+            allocation::run(&start, &mut budget, &mut channels, &input, &owner)?;
             continue;
         }
         let offer = &start["offer"];
@@ -373,12 +438,17 @@ pub fn run() -> Result<()> {
         let b = &budget;
         let mut journal = Journal::create(&op)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut adapter, reuse, key) =
-            channels.connect(false, start["adapter"].clone(), &allocation, deadline)?;
-        journal.append("received",json!({"allocation":allocation,"offer":sha,"actor":allocation.actor,
+        let (mut adapter, reuse, key) = channels.connect(
+            false,
+            start["adapter"].clone(),
+            &allocation,
+            deadline,
+            || contact(&input),
+        )?;
+        journal.append("received",json!({"allocation":allocation,"owner":owner,"settings":control::settings(&allocation),"offer":sha,"actor":allocation.actor,
             "requests":b.count("requests"),"calls":b.count("calls"),"adapter_pid":adapter.id(),"supervisor_pid":std::process::id()}))?;
         let check = || contact(&input);
-        adapter.send(offer, deadline)?;
+        adapter.send_checked(offer, deadline, check)?;
         let accepted = adapter.receive(deadline, check)?;
         ensure!(
             accepted["offer_sha"] == sha && accepted["schema"] == format!("{protocol}.accept/1"),
@@ -387,9 +457,15 @@ pub fn run() -> Result<()> {
         let started = Instant::now();
         journal.append("accepted", json!({"digest":digest(&accepted)?}))?;
         journal.reply(accepted.clone())?;
-        let activation = input.recv_timeout(Duration::from_secs(10))?;
+        let confirmation = input.recv_timeout(Duration::from_secs(10))?;
+        ensure!(
+            confirmation["schema"] == "supervision.activate/1",
+            "missing activation"
+        );
+        let activation = &confirmation["body"];
         let valid = activation["valid_ms"].as_u64().context("missing lease")?;
         let expires = activation["expires"].as_i64().context("missing expiry")?;
+        let lease = control::Lease::activate(&input, &owner, &confirmation, expires, started)?;
         let body = activation["body"].as_str().context("missing request")?;
         let permitted = |k: &str| activation[k].as_str().is_some_and(crate::catalog::sha);
         ensure!(
@@ -418,18 +494,18 @@ pub fn run() -> Result<()> {
             (started + Duration::from_millis(valid)).min(b.started + Duration::from_secs(300));
         journal.append(
             "dispatch_intent",
-            json!({"authority":activation["authority"],"execution":activation["execution"],
+            json!({"control":lease.progress(),"authority":activation["authority"],"execution":activation["execution"],
             "parameters_sha":offer["parameters_sha"],"expires":expires,"offer":sha}),
         )?;
         let result = (|| -> Result<Value> {
-            check()?;
+            lease.check()?;
             ensure!(
                 Instant::now() < deadline && governance::now()? < expires,
                 "expired activation"
             );
-            adapter.send(&activation, deadline)?;
+            adapter.send_checked(activation, deadline, || lease.fast())?;
             adapter.receive(deadline, || {
-                check()?;
+                lease.check()?;
                 ensure!(governance::now()? < expires, "expired activation");
                 Ok(())
             })
@@ -438,7 +514,11 @@ pub fn run() -> Result<()> {
             journal.append("stop", json!({"cessation":"unconfirmed"}))?;
             break;
         };
-        journal.append("observed", json!({"digest":digest(&value)?}))?;
+        let reuse = adapter.retain(reuse)?;
+        journal.append(
+            "observed",
+            json!({"digest":digest(&value)?,"control":lease.progress()}),
+        )?;
         journal.reply(value.clone())?;
         if reuse {
             channels.chat = Some((key, adapter));

@@ -280,7 +280,7 @@ fn accept(
         | Action::Reconcile { experiment, .. } => ("account", experiment.as_str()),
     };
     store.permit(action, scope)?;
-    let mut cancellation = None;
+    let mut cancellation = Vec::new();
     let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
     let prepared = match &cmd.request {
@@ -312,9 +312,12 @@ fn accept(
         }
         Action::Cancel { experiment } => {
             decision::active(&store.db, experiment)?;
-            if let Some(mut record) = execution::outstanding(store, experiment)? {
-                if record.definition.pins.inference.is_some()
-                    && record.verify()? == crate::record::Stage::Executing
+            for mut record in execution::outstanding(store, experiment)? {
+                // A recovered pure role has no live owner. Preserve interruption
+                // evidence even when cancellation is the next command.
+                if (store.running(&record.run)
+                    || (record.definition.pins.inference.is_some()
+                        && record.verify()? == crate::record::Stage::Executing))
                     && store.staged_result(&record)?.is_none()
                 {
                     let event = store.prepare_event(
@@ -323,7 +326,7 @@ fn accept(
                             reason: crate::Failure::Cancelled,
                         },
                     )?;
-                    cancellation = Some((record, event));
+                    cancellation.push((record, event));
                 } else {
                     store.recover(&mut record)?;
                 }
@@ -341,7 +344,7 @@ fn accept(
     if effect.is_some() {
         crate::governance::authorize(&tx, &store.history, "read", scope)?;
     }
-    if let Some((record, event)) = cancellation {
+    for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event)?;
     }
     let references = decision::apply(
@@ -426,36 +429,42 @@ fn deliver(
         }
     };
     if new && let Action::Resume { experiment, steps } = cmd.request {
-        let mut run = || -> Result<()> {
-            let i = Installation::load(profile.context("installation_required")?)?;
-            execution::drive(store, &experiment, &i, steps)
+        let launch = crate::runtime::Resume {
+            actor: store.history.actor().into(),
+            experiment,
+            steps,
+            installation: Installation::load(profile.context("installation_required")?)?,
         };
-        if let Err(err) = run() {
-            let code = err.to_string();
-            if code.ends_with("_capacity_unavailable")
-                || code.ends_with("_budget_exhausted")
-                || code.starts_with("budget_exhausted ")
-                || code == "budget_frozen"
-                || code.starts_with("capability_unverified ")
-            {
-                bail!("resume_accepted: {err}");
-            }
-            if matches!(
-                err.to_string().as_str(),
-                "grant_denied"
-                    | "role_denied"
-                    | "policy_denied"
-                    | "representation_denied"
-                    | "live_revocation_unavailable"
-            ) {
-                bail!("resume_accepted_action_denied");
-            }
-            return Err(
-                err.context("outcome_unknown: resume accepted, inspect the receipt and experiment")
-            );
+        if let Some(rt) = &mut store.runtime {
+            ensure!(rt.launch.is_none(), "resume in progress");
+            rt.launch = Some(launch);
+        } else {
+            crate::runtime::offline(launch.run(&std::cell::RefCell::new(store)))?;
         }
     }
     Ok(result)
+}
+pub fn resume_error(err: anyhow::Error) -> anyhow::Error {
+    let code = err.to_string();
+    if code.ends_with("_capacity_unavailable")
+        || code.ends_with("_budget_exhausted")
+        || code.starts_with("budget_exhausted ")
+        || code == "budget_frozen"
+        || code.starts_with("capability_unverified ")
+    {
+        return anyhow::anyhow!("resume_accepted: {err}");
+    }
+    if matches!(
+        err.to_string().as_str(),
+        "grant_denied"
+            | "role_denied"
+            | "policy_denied"
+            | "representation_denied"
+            | "live_revocation_unavailable"
+    ) {
+        return anyhow::anyhow!("resume_accepted_action_denied");
+    }
+    err.context("outcome_unknown: resume accepted, inspect the receipt and experiment")
 }
 pub fn submit(home: &Path, profile: Option<&Path>) -> Result<()> {
     let result = commands::read(std::io::stdin().lock());
@@ -476,49 +485,50 @@ pub fn framed(
     session: &mut crate::storage::Session,
 ) -> Value {
     let result = input.and_then(|(cmd, sha)| deliver(home, profile, cmd, &sha, false, session));
-    result.unwrap_or_else(|e| {
-        let code = e.to_string();
-        let public = if code.starts_with("outcome_unknown") {
-            "outcome_unknown"
-        } else if code.starts_with("capability_unverified ") {
-            "capability_unverified"
-        } else if code.starts_with("isolation_unverified ") {
-            "isolation_unverified"
-        } else if code.starts_with("budget_exhausted ") {
-            "budget_exhausted"
-        } else if matches!(
-            code.as_str(),
-            "command_conflict"
-                | "plan_changed"
-                | "experiment_not_active"
-                | "required_activity_open"
-                | "retry_unavailable"
-                | "findings_required"
-                | "resume_accepted_action_denied"
-                | "representation_denied"
-                | "grant_denied"
-                | "policy_denied"
-                | "role_denied"
-                | "receipt_actor_mismatch"
-                | "live_revocation_unavailable"
-                | "inference_budget_exhausted"
-                | "inference_capacity_unavailable"
-                | "tool_capacity_unavailable"
-                | "guest_capacity_unavailable"
-                | "method_capacity_unavailable"
-                | "tool_budget_exhausted"
-                | "budget_frozen"
-                | "inference_in_progress"
-                | "inference_evidence_unavailable"
-                | "inference_evidence_conflict"
-                | "reconciliation_unavailable"
-        ) {
-            &code
-        } else {
-            "command_rejected"
-        };
-        json!({"schema":"error/1","code":public})
-    })
+    result.unwrap_or_else(public_error)
+}
+pub fn public_error(e: anyhow::Error) -> Value {
+    let code = e.to_string();
+    let public = if code.starts_with("outcome_unknown") {
+        "outcome_unknown"
+    } else if code.starts_with("capability_unverified ") {
+        "capability_unverified"
+    } else if code.starts_with("isolation_unverified ") {
+        "isolation_unverified"
+    } else if code.starts_with("budget_exhausted ") {
+        "budget_exhausted"
+    } else if matches!(
+        code.as_str(),
+        "command_conflict"
+            | "plan_changed"
+            | "experiment_not_active"
+            | "required_activity_open"
+            | "retry_unavailable"
+            | "findings_required"
+            | "resume_accepted_action_denied"
+            | "representation_denied"
+            | "grant_denied"
+            | "policy_denied"
+            | "role_denied"
+            | "receipt_actor_mismatch"
+            | "live_revocation_unavailable"
+            | "inference_budget_exhausted"
+            | "inference_capacity_unavailable"
+            | "tool_capacity_unavailable"
+            | "guest_capacity_unavailable"
+            | "method_capacity_unavailable"
+            | "tool_budget_exhausted"
+            | "budget_frozen"
+            | "inference_in_progress"
+            | "inference_evidence_unavailable"
+            | "inference_evidence_conflict"
+            | "reconciliation_unavailable"
+    ) {
+        &code
+    } else {
+        "command_rejected"
+    };
+    json!({"schema":"error/1","code":public})
 }
 
 #[cfg(test)]

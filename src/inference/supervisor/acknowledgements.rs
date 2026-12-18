@@ -1,0 +1,256 @@
+//! Explicit offline acknowledgements. The controller owns import and
+//! coverage decisions. The supervisor verifies the exact prefix on its
+//! own channel. No acknowledgement deletes evidence or settles an effect.
+use super::*;
+use crate::evidence;
+use std::fs;
+const LIMIT: u64 = 200 * (256 * 1024 + 4);
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+struct Prefix {
+    operation: String,
+    sequence: u32,
+    head: String,
+    delegated: bool,
+}
+impl Prefix {
+    fn files(&self, root: &Path, witness: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        ensure!(crate::valid_id(&self.operation), "invalid journal id");
+        let name = format!("{}.log", self.operation);
+        let log = evidence::read_file(&root.join("supervisor").join(&name), LIMIT, false)?;
+        let pins = if self.delegated {
+            Some(evidence::read_file(&witness.join(name), 12801, false)?)
+        } else {
+            None
+        };
+        Ok((log, pins))
+    }
+    fn verify(&self, root: &Path, witness: &Path) -> Result<bool> {
+        let (log, pins) = self.files(root, witness)?;
+        if let Some(b) = &pins {
+            ensure!(
+                b.len() == self.sequence as usize * 64 + 1 && b.last() == Some(&b'!'),
+                "missing stop fence"
+            );
+        }
+        let mut file = File::open(
+            root.join("supervisor")
+                .join(format!("{}.log", self.operation)),
+        )?;
+        let entries = journal::prefix(
+            &mut file,
+            &self.operation,
+            self.sequence,
+            &self.head,
+            pins.as_deref(),
+        )?;
+        ensure!(
+            file.read(&mut [0])? == 0
+                && self.head == hash(&canonical(entries.last().context("empty journal")?)?),
+            "journal gap"
+        );
+        ensure!(
+            log.len() == file.metadata()?.len() as usize,
+            "journal changed"
+        );
+        Ok(entries[0]["data"].get("owner").is_some())
+    }
+    fn backup(&self, root: &Path, witness: &Path, dest: &Path) -> Result<String> {
+        let (log, pins) = self.files(root, witness)?;
+        let name = format!("{}.log", self.operation);
+        let dir = dest.join("allocations");
+        evidence::publish_large(&dest.join("supervisor").join(&name), &log)?;
+        if let Some(pin) = &pins {
+            evidence::publish_large(&dir.join(&name), pin)?
+        }
+        ensure!(
+            self.verify(dest, &dir)? && self.files(dest, &dir)? == (log, pins),
+            "backup mismatch"
+        );
+        digest(&(
+            "journal.coverage/1",
+            self,
+            wire::hash(dest.canonicalize()?.as_os_str().as_encoded_bytes()),
+        ))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Ack {
+    prefix: Prefix,
+    checkpoint: Value,
+    processed: Option<String>,
+    coverage: Option<String>,
+}
+impl Ack {
+    fn check(&self, prior: Option<&Ack>) -> Result<()> {
+        ensure!(
+            self.checkpoint["schema"] == "checkpoint/1"
+                && self.checkpoint["digest"]
+                    .as_str()
+                    .is_some_and(crate::catalog::sha),
+            "invalid checkpoint"
+        );
+        match prior {
+            Some(prev) => {
+                prev.check(None)?;
+                ensure!(
+                    self.prefix == prev.prefix
+                        && self.processed == Some(digest(prev)?)
+                        && self.coverage.as_deref().is_some_and(crate::catalog::sha)
+                        && ["installation", "generation"]
+                            .iter()
+                            .all(|k| self.checkpoint[*k] == prev.checkpoint[*k])
+                        && seq(&self.checkpoint)? > seq(&prev.checkpoint)?,
+                    "unprocessed recovery range"
+                );
+            }
+            None => ensure!(
+                self.processed.is_none() && self.coverage.is_none(),
+                "missing processed acknowledgement"
+            ),
+        }
+        Ok(())
+    }
+}
+fn seq(v: &Value) -> Result<u64> {
+    Ok(v["sequence"]
+        .as_str()
+        .context("missing sequence")?
+        .parse()?)
+}
+
+pub(super) fn accept(frame: Value) -> Result<()> {
+    let ack: Ack = serde_json::from_value(frame["ack"].clone())?;
+    let prior: Option<Ack> = serde_json::from_value(frame["prior"].clone())?;
+    ack.check(prior.as_ref())?;
+    let dir: PathBuf = serde_json::from_value(frame["witness"].clone())?;
+    let guard = dir.parent().context("no binding")?;
+    let owner: Value = wire::decode(&evidence::bytes(&guard.join("owner.json"))?)?;
+    ensure!(
+        ["installation", "generation"]
+            .iter()
+            .all(|k| owner[*k] == ack.checkpoint[*k]),
+        "stale acknowledgement"
+    );
+    let pin = guard.join(format!("{:020}.json", seq(&ack.checkpoint)?));
+    ensure!(
+        evidence::read_file(&pin, 4096, true)? == canonical(&ack.checkpoint)?
+            && ack.prefix.verify(Path::new("."), &dir)?,
+        "unverified acknowledgement"
+    );
+    let mut output = io::stdout().lock();
+    writeln!(output, "{}", json!({"acknowledged":digest(&ack)?}))?;
+    output.flush()?;
+    Ok(())
+}
+
+pub fn acknowledge(store: &mut Store, backup: Option<&Path>) -> Result<Value> {
+    store.permit("administer", "*")?;
+    store.permit("integrity", "*")?;
+    ensure!(
+        !store
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE busy)", [], |r| r
+                .get::<_, bool>(
+                0
+            ))?,
+        "busy installation"
+    );
+    let guard = store.history.witnesses();
+    let mut pending = vec![];
+    let mut withheld = 0;
+    {
+        let mut stmt = store.db.prepare(
+            "SELECT operation,seq,head,revision IS NOT NULL,processed,recoverable
+            FROM supervisor_checkpoints ORDER BY rowid",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let prefix = Prefix {
+                operation: row.get(0)?,
+                sequence: row.get(1)?,
+                head: row.get(2)?,
+                delegated: row.get(3)?,
+            };
+            let processed: Option<String> = row.get(4)?;
+            let covered: Option<String> = row.get(5)?;
+            if covered.is_some() || (backup.is_none() && processed.is_some()) {
+                continue;
+            }
+            if prefix.sequence <= 2 || !prefix.verify(&store.root, &guard).unwrap_or(false) {
+                withheld += 1;
+                continue;
+            }
+            let prior = processed
+                .as_deref()
+                .map(serde_json::from_str::<Ack>)
+                .transpose()?;
+            ensure!(
+                backup.is_none() || prior.is_some(),
+                "process journals before backup"
+            );
+            pending.push((prefix, prior))
+        }
+    }
+    if let Some(dir) = backup {
+        store.permit_backup(dir)?;
+        ensure!(!pending.is_empty(), "no new coverage");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        #[cfg(windows)]
+        fs::create_dir(dir)?;
+    }
+    let mut session = channel(store)?;
+    let key = if backup.is_some() {
+        "recoverable"
+    } else {
+        "processed"
+    };
+    let mut messages = vec![];
+    for (prefix, prior) in pending {
+        let coverage = backup
+            .map(|dir| prefix.backup(&store.root, &guard, dir))
+            .transpose()?;
+        let ack = Ack {
+            prefix,
+            checkpoint: store.history.status(),
+            processed: prior.as_ref().map(digest).transpose()?,
+            coverage,
+        };
+        ack.check(prior.as_ref())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        session.send(
+            &json!({"schema":"supervision.ack/1","witness":guard,"ack":ack,"prior":prior}),
+            deadline,
+        )?;
+        ensure!(
+            session.receive(deadline, || Ok(()))? == json!({"acknowledged":digest(&ack)?}),
+            "incorrect acknowledgement"
+        );
+        messages.push(ack)
+    }
+    if let Some(dir) = backup {
+        evidence::save(&dir.join("coverage.json"), &messages)?;
+        #[cfg(unix)]
+        File::open(dir.parent().context("backup parent")?)?.sync_all()?;
+    }
+    if !messages.is_empty() {
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        for ack in &messages {
+            ensure!(tx.execute(&format!("UPDATE supervisor_checkpoints SET {key}=? WHERE operation=? AND seq=? AND head=? AND {key} IS NULL"),
+                params![serde_json::to_string(ack)?,ack.prefix.operation,ack.prefix.sequence,ack.prefix.head])?==1,"stale checkpoint");
+        }
+        store
+            .history
+            .commit(tx, &format!("journal.{key}_through"))?;
+    }
+    Ok(
+        json!({"acknowledgement":format!("{key}_through"),"count":messages.len(),"withheld":withheld}),
+    )
+}

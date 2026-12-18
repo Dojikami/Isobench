@@ -144,6 +144,7 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.report.write_text(json.dumps(fact))
         args += ["--command-id", "8"*32]
         self.assertEqual(self.cli(*args), self.cli(*args))
+        self.cli(*args[:-2], error="reconciliation_unavailable")
         after = self.show()
         self.assertEqual(after["assignments"][0]["state"], "closed")
         self.assertEqual(len(after["execution_evidence"]), 1)
@@ -157,7 +158,17 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.cli(*self.run_agent)
         self.cli(*self.resume,"--steps","3")
         self.assertEqual(self.cli("show",self.run_id)["stage"], "agreed")
+        sealed = (self.home / "published" / self.run_id / "submission.json").read_bytes()
+        record = self.cli("show", self.run_id)
+        # Retire the launcher and both service bindings. Only the original
+        # read-only observer can attest to cessation.
+        (self.root / "guest.mjs").unlink()
+        for key in ("workload", "inference", "tool"):
+            del self.binding[key]
+        self.profile.write_text(json.dumps(self.binding))
         self.confirm("completed")
+        self.assertEqual(record, self.cli("show", self.run_id))
+        self.assertEqual(sealed, (self.home / "published" / self.run_id / "submission.json").read_bytes())
 
     def test_unexpected_guest_loss(self):
         self.guest(disconnect=True)

@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 1000;
+const SCHEMA: i64 = 1100;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -86,7 +86,10 @@ fn migrate(db: &Connection) -> Result<()> {
             }
         }
     }
-    db.execute_batch(include_str!("admission.sql"))?;
+    if from < 1000 {
+        db.execute_batch(include_str!("admission.sql"))?;
+    }
+    db.execute_batch(include_str!("concurrent.sql"))?;
     db.pragma_update(None, "user_version", SCHEMA)?;
     Ok(())
 }
@@ -97,7 +100,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(v, 0 | 9 | 901..=908 | SCHEMA),
+        matches!(v, 0 | 9 | 901..=908 | 1000 | SCHEMA),
         "incompatible controller schema"
     );
     let mut present =
@@ -110,6 +113,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("tool_evidence", (905..907).contains(&v)),
         ("held_inference_resource", (906..=908).contains(&v)),
         ("balances", v >= 1000),
+        ("running_role", v >= 1100),
         ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
         ("effect_evidence", v >= 907),
@@ -189,12 +193,11 @@ impl Store {
     // No transaction or uncommitted decision crosses the service wait.
     // Reopen under the session lock and authenticate the entire new prefix
     // before allowing the caller to publish a result.
-    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&mut Store) -> T) -> Result<(T, u64)> {
-        if self.runtime.is_some() {
-            let result = wait(self);
-            self.check_session()?;
-            return Ok((result, 0));
-        }
+    pub fn wait_for_service<T>(&mut self, wait: impl FnOnce(&mut Store) -> T) -> Result<T> {
+        ensure!(
+            self.runtime.is_none(),
+            "resident writer must retain its lock"
+        );
         let actor = self.history.actor().to_owned();
         let head = self.history.status();
         self._lock.unlock()?;
@@ -210,7 +213,7 @@ impl Store {
                         "installation changed"
                     );
                     *self = fresh.acting(Some(&actor))?;
-                    return Ok((result, start.elapsed().as_micros().try_into()?));
+                    return Ok(result);
                 }
                 Err(error)
                     if error.to_string().contains("another writer")
@@ -380,12 +383,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901..=908)),
-            "schema 9, 901, 902, 903, 904, 905, 906, 907 or 908 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901..=908 | 1000)),
+            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908 or 1000 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901..=908),
-            "expected schema 9, 901, 902, 903, 904, 905, 906, 907 or 908"
+            mode != Write::Upgrade || matches!(version, 9 | 901..=908 | 1000),
+            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908 or 1000"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
@@ -448,6 +451,10 @@ impl Store {
         })
     }
     pub fn snapshot(&self, path: &Path) -> Result<serde_json::Value> {
+        self.permit_backup(path)?;
+        self.snapshot_file(path)
+    }
+    pub(crate) fn permit_backup(&self, path: &Path) -> Result<()> {
         self.permit_copy("backup", "*", path)?;
         // A full snapshot can disclose every record, including configuration,
         // protected answer inputs and earlier versions of each row.
@@ -462,6 +469,9 @@ impl Store {
             self.permit("read", &target)?;
             self.permit("export", &target)?;
         }
+        Ok(())
+    }
+    fn snapshot_file(&self, path: &Path) -> Result<serde_json::Value> {
         let mut opts = File::options();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -651,8 +661,19 @@ impl Store {
         Ok(())
     }
     pub fn advance(&mut self, record: &mut Record, event: Event) -> Result<()> {
+        self.advance_report(record, event, None)
+    }
+    pub fn advance_report(
+        &mut self,
+        record: &mut Record,
+        event: Event,
+        report: Option<(&str, crate::inference::supervisor::Checkpoint)>,
+    ) -> Result<()> {
         let prepared = self.prepare_event(record, event)?;
         let tx = self.db.transaction_with_behavior(Immediate)?;
+        if let Some((op, head)) = report {
+            head.commit(&tx, op)?;
+        }
         Self::stage(&tx, &self.history, record, prepared)?;
         self.history.commit(tx, "run.transition")
     }
@@ -661,11 +682,13 @@ impl Store {
         record.verify()?;
         if matches!(event, Event::Start { .. }) {
             ensure!(
-                !self
-                    .db
-                    .query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE busy=1)", [], |r| {
-                        r.get::<_, bool>(0)
-                    })?,
+                !self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE busy=1 AND
+                    (id=?1 OR ?2 OR NOT EXISTS(SELECT 1 FROM executions WHERE id=?1)
+                    OR NOT EXISTS(SELECT 1 FROM executions WHERE id=runs.id)))",
+                    params![record.run, self.runtime.is_none()],
+                    |r| { r.get::<_, bool>(0) }
+                )?,
                 "reconcile the outstanding operation first"
             );
         }

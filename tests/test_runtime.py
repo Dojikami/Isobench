@@ -109,6 +109,12 @@ class Controller(Resident, ServiceFixture):
         self.cli("integrity")
 
     def test_resource_exclusion_is_per_destination(self):
+        self.overlap(False)
+
+    def test_physical_alias_cannot_bypass_held_capacity(self):
+        self.overlap(True)
+
+    def overlap(self, alias):
         self.binding["inference"]["persistent"] = False
         self.hold_reply(True)
         self.start()
@@ -123,8 +129,15 @@ class Controller(Resident, ServiceFixture):
         adapter = self.binding["inference"]
         adapter["destination"] = "other-chat"
         adapter["args"] = [x if x != "local-chat" else "other-chat" for x in adapter["args"][4:]]
+        if alias:
+            self.binding["admission"] = dict(resources={"other-chat":"local-chat"})
         self.profile.write_text(json.dumps(self.binding))
         self.start()
+        if alias:
+            self.cli(*self.resume, "--steps", "1", error="inference_capacity_unavailable")
+            self.assertEqual(self.show()["assignments"], [])
+            self.assertEqual(len(self.server.requests), 1)
+            return
         self.cli(*self.resume, "--steps", "1")
         self.assertEqual(self.show()["inference_budget"]["consumed"], 1)
         self.assertEqual(len(self.server.requests), 2)
@@ -230,7 +243,7 @@ class Governed(Resident, AgentFixture):
         self.assertNotIn(self.controller.pid, supervisors)
         self.assertEqual(len(adapters), 2)
         with sqlite3.connect(self.home / "controller.sqlite") as db:
-            self.assertEqual(db.execute("SELECT seq,count(*) FROM supervisor_checkpoints GROUP BY seq").fetchall(), [(22, 2)])
+            self.assertEqual(db.execute("SELECT seq,count(*) FROM supervisor_checkpoints WHERE revision IS NOT NULL GROUP BY seq").fetchall(), [(22, 2)])
         db.close()
         self.cli("integrity")
         path.write_bytes(path.read_bytes()[:-1])

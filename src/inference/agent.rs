@@ -116,14 +116,14 @@ pub(crate) fn restrict(db: &Connection, h: &History, assignment: &str) -> Result
     Ok(())
 }
 
-pub fn run(
-    store: &mut Store,
+pub async fn run(
+    writer: &Writer<'_>,
     install: &Installation,
     r: &Record,
     initial: &Request,
     scope: Exchange,
 ) -> Result<Option<Event>> {
-    let _guard = supervisor_lock(store)?;
+    let _guard = supervisor_lock(&writer.borrow())?;
     let parent = &initial.binding.operation;
     let assignment = scope
         .assignment
@@ -135,94 +135,105 @@ pub fn run(
         dir.path().join("executor.wasm"),
         install.code(Role::Executor)?,
     )?;
-    let plan = supervisor::Allocation::issue(&store.db, r, &scope, parent)?;
+    let plan = supervisor::Allocation::issue(&writer.borrow().db, r, &scope, parent)?;
     let tool = &plan.tool.as_ref().context("no tool")?.destination;
     let fail = |reason| Ok(Some(Event::Failure { reason }));
-    let mut pending = supervisor::prepare(store, &plan, &scope, dir.path(), install)?;
-    if let Some(s) = &r.definition.selection
-        && s.current(install, &r.definition).is_err()
-    {
-        return fail(Failure::Unavailable);
-    }
-    let tx = store.db.transaction_with_behavior(Immediate)?;
-    let h = &store.history;
-    let ctx = json!({"phase":"allocate","operation":parent,"assignment":assignment,"request_sha":scope.request_sha,
-        "allocation":digest(&plan)?,"accepted":pending.cursor.head});
-    let mut expires = (governance::now()? + 300)
-        .min(crate::admission::activate(&tx, parent)?.unwrap_or(i64::MAX));
-    let mut allow = |action: &str, target: &str| -> Result<Option<String>> {
-        let d = governance::decide(&tx, h, h.actor(), action, target, ctx.clone())?;
-        let Ok(d) = d.require() else { return Ok(None) };
-        governance::index(&tx, h, assignment, &d)?;
-        if let Some(end) = d.expires() {
-            expires = expires.min(end);
+    let prepared = supervisor::prepare(writer, &plan, &scope, dir.path(), install).await?;
+    let (mut pending, activation, deadline, authority, mut link) = {
+        let store = &mut **writer.borrow_mut();
+        if !store.load(&r.run)?.verify()?.running() {
+            return Ok(None);
         }
-        Ok(Some(d.digest))
-    };
-    let (Some(execute), Some(tool), Some(inference)) = (
-        allow("execute", &scope.target)?,
-        allow("tool", tool)?,
-        allow("inference", &plan.chat.destination)?,
-    ) else {
-        return fail(Failure::Revoked);
-    };
-    let revision = h.next_revision();
-    let authority = Authority {
-        execute,
-        tool,
-        inference,
-        expires,
-        revision,
-    };
-    activate(&tx, assignment, parent, &r.run, &scope)?;
-    pending.cursor.commit(&tx, parent)?;
-    tx.execute(
-        "UPDATE supervisor_checkpoints SET requests=?,calls=?,revision=? WHERE operation=?",
-        params![
-            plan.count("requests"),
-            plan.count("calls"),
-            revision,
-            parent
-        ],
-    )?;
-    store.history.commit(tx, "agent.allocate")?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let remaining = |end: i64| Duration::from_secs(end.max(0) as u64).saturating_sub(now);
-    let instant = Instant::now();
-    let activation =
-        instant + remaining(scope.expires.min(authority.expires)).min(Duration::from_secs(10));
-    let deadline = instant + remaining(authority.expires).min(Duration::from_secs(300));
-    if activation <= instant
-        || pending
-            .activate(initial, &scope, &authority, activation)
-            .is_err()
-    {
-        supervisor::segment(
-            &store.root,
-            &store.history.witnesses(),
-            parent,
-            &pending.cursor,
-            true,
-        )?;
-        return fail(Failure::Interrupted);
-    }
-    let anchor = pending.cursor;
-    let session = pending.session;
-    let waiting = store.wait_for_service(|db| {
-        session.receive(deadline, || {
-            ensure!(
-                governance::now()? < authority.expires,
-                supervision::Deadline
-            );
-            if db.runtime.is_some() {
-                db.check_session()?;
-                if db.poll_controls()? {
-                    ensure!(active(&db.db, parent)?, "authority lost");
-                }
+        if !allowed(store, parent, false)? {
+            return fail(Failure::Revoked);
+        }
+        let Some(pending) = prepared else {
+            return fail(Failure::Unavailable);
+        };
+        if let Some(s) = &r.definition.selection
+            && s.current(install, &r.definition).is_err()
+        {
+            return fail(Failure::Unavailable);
+        }
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        let h = &store.history;
+        let ctx = json!({"phase":"allocate","operation":parent,"assignment":assignment,"request_sha":scope.request_sha,
+        "allocation":digest(&plan)?,"accepted":pending.cursor.head});
+        let mut expires = (governance::now()? + 300)
+            .min(crate::admission::activate(&tx, parent)?.unwrap_or(i64::MAX));
+        let mut allow = |action: &str, target: &str| -> Result<Option<String>> {
+            let d = governance::decide(&tx, h, h.actor(), action, target, ctx.clone())?;
+            let Ok(d) = d.require() else { return Ok(None) };
+            governance::index(&tx, h, assignment, &d)?;
+            if let Some(end) = d.expires() {
+                expires = expires.min(end);
             }
-            Ok(())
-        })
-    });
+            Ok(Some(d.digest))
+        };
+        let (Some(execute), Some(tool), Some(inference)) = (
+            allow("execute", &scope.target)?,
+            allow("tool", tool)?,
+            allow("inference", &plan.chat.destination)?,
+        ) else {
+            return fail(Failure::Revoked);
+        };
+        let revision = h.next_revision();
+        let authority = Authority {
+            execute,
+            tool,
+            inference,
+            expires,
+            revision,
+        };
+        activate(&tx, assignment, parent, &r.run, &scope)?;
+        pending.cursor.commit(&tx, parent)?;
+        tx.execute(
+            "UPDATE supervisor_checkpoints SET requests=?,calls=?,revision=? WHERE operation=?",
+            params![
+                plan.count("requests"),
+                plan.count("calls"),
+                revision,
+                parent
+            ],
+        )?;
+        store.history.commit(tx, "agent.allocate")?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let remaining = |end: i64| Duration::from_secs(end.max(0) as u64).saturating_sub(now);
+        let instant = Instant::now();
+        let activation =
+            instant + remaining(scope.expires.min(authority.expires)).min(Duration::from_secs(10));
+        let deadline = instant + remaining(authority.expires).min(Duration::from_secs(300));
+        let link = supervisor::Link::new(&pending.owner, revision)?;
+        (pending, activation, deadline, authority, link)
+    };
+    crate::runtime::turn().await;
+    {
+        let store = &mut **writer.borrow_mut();
+        store.check_session()?;
+        if !allowed(store, parent, true)? {
+            if !store.load(&r.run)?.verify()?.running() {
+                return Ok(None);
+            }
+            return fail(Failure::Revoked);
+        }
+        if activation <= Instant::now()
+            || pending
+                .activate(initial, &scope, &authority, &link, activation)
+                .is_err()
+        {
+            supervisor::segment(
+                &store.root,
+                &store.history.witnesses(),
+                parent,
+                &pending.cursor,
+                true,
+            )?;
+            return fail(Failure::Interrupted);
+        }
+    }
+    let (mut session, anchor) = (pending.session, pending.cursor);
+    let response = receive(writer, &mut session, parent, deadline, Some(&mut link)).await?;
+    let store = &mut **writer.borrow_mut();
     // Fence while the session is still owned, including receive errors.
     let segment = supervisor::segment(
         &store.root,
@@ -231,7 +242,6 @@ pub fn run(
         &anchor,
         true,
     )?;
-    let (response, _) = waiting?;
     if !active(&store.db, parent)? {
         if !store.load(&r.run)?.verify()?.running() {
             return Ok(None);
@@ -271,7 +281,7 @@ pub fn run(
         });
     }
     if let Some(runtime) = &mut store.runtime {
-        runtime.supervisor = Some(session);
+        runtime.supervisors.push(session);
     }
     match crate::finish(r, parent, Output::Submission(sub)) {
         Ok(e) => Ok(Some(e)),
@@ -546,35 +556,36 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
 // While the assignment owns its units the controller cannot offer them
 // to another caller. Expose in-flight progress without a database write.
 pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<()> {
-    let row = store
-        .db
-        .query_row(
-            "SELECT o.id,s.requests,s.calls,s.revision FROM supervisor_checkpoints s
+    let mut stmt = store.db.prepare(
+        "SELECT o.id,s.requests,s.calls,s.revision FROM supervisor_checkpoints s
         JOIN operations o ON s.operation=o.id JOIN activities a ON o.activity=a.id
-        WHERE s.revision IS NOT NULL AND o.state='running' AND a.experiment=?",
-            [e],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    if let Some((op, requests, calls, revision)) = row {
+        WHERE s.revision IS NOT NULL AND o.state='running' AND a.experiment=? ORDER BY o.rowid",
+    )?;
+    let mut reports = Vec::new();
+    for row in stmt.query_map([e], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })? {
+        let (op, requests, calls, revision) = row?;
         let anchor = head(&store.db, &op)?.context("allocation missing")?;
         let segment =
             supervisor::segment(&store.root, &store.history.witnesses(), &op, &anchor, false)?;
         let cursor = segment.cursor;
         let items = segment.entries;
-        v["supervisor_allocation"] = json!({"interrupted":segment.interrupted,"operation":op,"requests":requests,"calls":calls,"revision":revision,
+        let allocation = json!({"interrupted":segment.interrupted,"operation":op,"requests":requests,"calls":calls,"revision":revision,
             "sequence":cursor.seq,"head":cursor.head,"last_event":items.last().context("empty segment")?["event"],
             "latest_call":items.iter().rev().find(|v|v["event"]=="reserved").map(|v|&v["data"]["offer"]["operation"])});
         if v["balances"].is_array() {
-            return project_share(&store.db, &op, v, &items);
+            project_share(&store.db, &op, v, &items)?;
+            reports.push(allocation);
+            continue;
         }
+        // RC2.1 reader only. Earlier allocations were not posted to balances.
+        v["supervisor_allocation"] = allocation;
         for (name, amount) in [("inference_budget", requests), ("tool_budget", calls)] {
             let b = &mut v[name];
             b["available"] = json!(b["available"].as_i64().context("balance")? - amount);
@@ -607,6 +618,12 @@ pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<(
             b["in_flight"] = json!(committed);
             b["delegated"] = json!(amount - committed - consumed);
         }
+    }
+    if reports.len() == 1 {
+        v["supervisor_allocation"] = reports[0].clone()
+    }
+    if !reports.is_empty() {
+        v["supervisor_allocations"] = json!(reports)
     }
     Ok(())
 }
@@ -682,8 +699,8 @@ fn project_share(db: &Connection, op: &str, v: &mut Value, items: &[Value]) -> R
             if local {
                 b["available"] = json!(unused);
             }
-            b["in_flight"] = json!(held);
-            b["delegated"] = json!(unused);
+            b["in_flight"] = json!(b["in_flight"].as_i64().unwrap_or(0) + held);
+            b["delegated"] = json!(b["delegated"].as_i64().unwrap_or(0) + unused);
         }
         if let Some(name) = match u.as_str() {
             "requests" => Some("inference_budget"),
@@ -693,8 +710,8 @@ fn project_share(db: &Connection, op: &str, v: &mut Value, items: &[Value]) -> R
             let b = &mut v[name];
             b["consumed"] = json!(b["consumed"].as_i64().context("consumption")? + used);
             b["committed"] = json!(b["committed"].as_i64().context("commitment")? - used);
-            b["in_flight"] = json!(held);
-            b["delegated"] = json!(unused);
+            b["in_flight"] = json!(b["in_flight"].as_i64().unwrap_or(0) + held);
+            b["delegated"] = json!(b["delegated"].as_i64().unwrap_or(0) + unused);
         }
     }
     Ok(())
