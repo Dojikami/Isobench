@@ -2,7 +2,7 @@
 use super::*;
 use rusqlite::types::ValueRef;
 
-fn rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
+pub(super) fn rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(sql)?;
     let fields = stmt
         .column_names()
@@ -57,7 +57,7 @@ pub fn project(store: &Store, run: &str, value: &mut Value) -> Result<()> {
         "SELECT x.experiment,x.origin AS command,x.state AS run_state,
                 w.state AS workload_state,a.state AS evaluation_state,v.outcome,v.gap
          FROM executions x JOIN activities w ON x.activity=w.id
-         JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity WHERE x.id=?",
+         JOIN evaluations v ON v.source_run=x.id AND v.rowid=(SELECT min(rowid) FROM evaluations WHERE source_run=x.id) JOIN activities a ON a.id=v.activity WHERE x.id=?",
         run,
     )?
     .pop()
@@ -252,9 +252,33 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     if only_open {
         return Ok(v);
     }
+    if schema >= 1300 {
+        v["evaluations"] = json!(rows(
+            db,
+            "SELECT id,activity,source_run,predecessor,kind,reason,target,input_sha,outcome,gap,report_sha, CAST(policy AS TEXT) AS pins FROM evaluations WHERE experiment=? ORDER BY rowid",
+            key
+        )?);
+        for row in v["evaluations"].as_array_mut().unwrap() {
+            let pins = row.as_object_mut().unwrap().remove("pins").unwrap();
+            if let Some(data) = pins.as_str() {
+                let p = wire::decode::<crate::evaluation::Review>(data.as_bytes())?.policy;
+                row["method_sha"] = json!(p.method()?);
+                row["criterion"] = json!(p.criterion);
+                row["scope"] = json!(p.scope);
+            }
+        }
+        for (name,sql) in [
+            ("assessments","SELECT a.* FROM assessments a JOIN evaluations v ON a.evaluation=v.id WHERE v.experiment=? ORDER BY a.rowid"),
+            ("result_revisions","SELECT r.* FROM result_revisions r JOIN assessments a ON r.selected=a.id JOIN evaluations v ON v.id=a.evaluation WHERE v.experiment=? ORDER BY r.rowid"),
+            ("assessment_targets","SELECT t.* FROM assessment_targets t JOIN executions x ON x.id=t.run WHERE x.experiment=? ORDER BY t.rowid"),
+            ("credited_tasks","SELECT DISTINCT x.planned,a.task FROM result_revisions r JOIN assessments a ON r.selected=a.id JOIN executions x ON x.id=a.run
+                WHERE x.experiment=? AND a.task IS NOT NULL AND a.verdict='pass' AND r.perspective<>'exploratory'
+                AND NOT EXISTS(SELECT 1 FROM result_revisions n WHERE n.predecessor=r.id AND n.perspective<>'exploratory') ORDER BY x.planned,a.task")
+        ] { v[name]=json!(rows(db,sql,key)?); }
+    }
     for (name,sql) in [
         ("runs","SELECT x.id AS run,x.origin AS command_id,x.planned,p.combination,p.repetition,x.predecessor,x.state,x.activity,v.id AS evaluation,v.activity AS evaluation_activity,v.target,v.outcome,v.gap
-            FROM executions x JOIN planned_runs p ON x.planned=p.id JOIN evaluations v ON v.source_run=x.id WHERE x.experiment=? ORDER BY x.rowid"),
+            FROM executions x JOIN planned_runs p ON x.planned=p.id JOIN evaluations v ON v.source_run=x.id AND v.rowid=(SELECT min(rowid) FROM evaluations WHERE source_run=x.id) WHERE x.experiment=? ORDER BY x.rowid"),
         ("activities","SELECT id,kind,required,funding,state,CAST(revision AS TEXT) AS revision,deliverable,evidence,reason FROM activities WHERE experiment=? ORDER BY rowid"),
         ("dependencies","SELECT activity,predecessor FROM dependencies WHERE experiment=? ORDER BY rowid"),
         ("tasks","SELECT t.* FROM planned_tasks t JOIN executions x ON x.id=t.run WHERE x.experiment=? ORDER BY t.rowid"),

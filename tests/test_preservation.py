@@ -157,6 +157,11 @@ class Attempts(AgentFixture):
         attempts = state["attempts"]
         self.assertEqual([(a["number"], a["selected"]) for a in attempts], [(1, 0), (2, 1), (3, 0), (4, 1)])
         self.assertEqual(state["capture_gaps"], [])
+        self.assertEqual([a["number"] for a in state["assessments"]], [2, 4])
+        self.assertEqual(state["assessments"][0]["limitation"], "no_matching_finding")
+        self.assertEqual(state["assessments"][0]["verdict"], "inconclusive")
+        self.assertEqual(state["assessments"][1]["verdict"], "pass")
+        self.assertEqual(len(state["credited_tasks"]), 1)
         out = self.root / "copy"
         seal = self.cli("export", self.run_id, out, "--include-protected")["record_sha"]
         _, m = manifest(out)
@@ -177,6 +182,8 @@ class Attempts(AgentFixture):
         state = self.run_policy("milestones", [4])
         self.assertEqual(state["capture_gaps"][0]["reason"], "missing_milestone")
         self.assertEqual(state["runs"][0]["gap"], "missing_attempt")
+        self.assertEqual(state["assessments"][0]["limitation"], "missing_attempt")
+        self.assertEqual(state["credited_tasks"], [])
         self.assertEqual(state["runs"][0]["outcome"], "inconclusive")
         self.assertEqual(state["runs"][0]["state"], "completed")
         self.assertFalse(any(o["action"] in ("assess", "check") for o in state["operations"]))

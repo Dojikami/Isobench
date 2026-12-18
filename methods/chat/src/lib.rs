@@ -42,22 +42,22 @@ fn assess(t: Target) -> Result<Assessment> {
 }
 
 pub fn handle(r: &Request) -> Result<Output> {
-    let body = r.body.clone();
+    let body = &r.body;
     Ok(match r.binding.role {
         Role::Validator | Role::Executor => {
-            let generation = request(serde_json::from_value(body)?)?;
+            let generation = request(wire::decode_body(body)?)?;
             if r.binding.role == Role::Validator {
                 Output::Valid
             } else {
                 Output::Generate(generation)
             }
         }
-        Role::Assessor => Output::Assessment(assess(serde_json::from_value(body)?)?),
+        Role::Assessor => Output::Assessment(assess(wire::decode_body(body)?)?),
         Role::Checker => {
-            let (target, result): (Target, Assessment) = serde_json::from_value(body)?;
+            let (target, result): (Target, Assessment) = wire::decode_body(body)?;
             Output::Checked(assess(target)? == result)
         }
-        Role::Reader => Output::View(body),
+        Role::Reader => Output::View(body.clone()),
     })
 }
 

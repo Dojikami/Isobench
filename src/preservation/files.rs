@@ -74,6 +74,19 @@ fn put(path: &Path, data: &[u8]) -> Result<()> {
     }
     exact(path, data)
 }
+pub(crate) fn report(root: &Path, id: &str, bytes: &[u8], create: bool) -> Result<()> {
+    ensure!(crate::valid_id(id), "bad report id");
+    let dir = root.join("reports");
+    parents(&dir)?;
+    directory(&dir, create)?;
+    let path = dir.join(format!("{id}.json"));
+    if create {
+        put(&path, bytes)
+    } else {
+        exact(&path, bytes)
+    }
+}
+
 fn inventory(dir: &Path, names: impl IntoIterator<Item = String>, private: bool) -> Result<()> {
     let mut remaining: BTreeSet<_> = names.into_iter().collect();
     for item in fs::read_dir(dir)? {

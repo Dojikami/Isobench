@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 1200;
+const SCHEMA: i64 = 1300;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -98,7 +98,10 @@ fn migrate(db: &Connection) -> Result<()> {
          CREATE UNIQUE INDEX admitted_instance ON admissions(instance_sha) WHERE instance_sha IS NOT NULL;"
     )?;
     }
-    db.execute_batch(include_str!("preservation.sql"))?;
+    if from < 1200 {
+        db.execute_batch(include_str!("preservation.sql"))?;
+    }
+    db.execute_batch(include_str!("evaluation.sql"))?;
     db.pragma_update(None, "user_version", SCHEMA)?;
     Ok(())
 }
@@ -109,7 +112,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(v, 0 | 9 | 901..=908 | 1000 | 1100 | 1101 | SCHEMA),
+        matches!(v, 0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | SCHEMA),
         "incompatible controller schema"
     );
     let mut present =
@@ -125,6 +128,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("running_role", v >= 1100),
         ("admitted_instance", v >= 1101),
         ("publications", v >= 1200),
+        ("result_revisions", v >= 1300),
         ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
         ("effect_evidence", v >= 907),
@@ -394,12 +398,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101)),
-            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100 or 1101 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200)),
+            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101 or 1200 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101),
-            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100 or 1101"
+            mode != Write::Upgrade || matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200),
+            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101 or 1200"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
@@ -545,6 +549,7 @@ impl Store {
             let definition =
                 wire::decode::<crate::record::Definition>(&data)?.at(c.into(), n.into())?;
             Ok(Record {
+                review: None,
                 schema: "record/3".into(),
                 run: run.into(),
                 command: command.into(),
@@ -617,6 +622,46 @@ impl Store {
             rows.next()?.is_none() && digest(&record)? == sha && record.verify()?.running() == busy,
             "database mismatch"
         );
+        Ok(record)
+    }
+    pub fn load_review(&self, id: &str) -> Result<Record> {
+        ensure!(valid_id(id), "invalid evaluation");
+        let (run, data): (String, Vec<u8>) = self.db.query_row(
+            "SELECT source_run,policy FROM evaluations WHERE id=? AND predecessor IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut record = self.load(&run)?;
+        record.log.truncate(2);
+        let review: crate::evaluation::Review = wire::decode(&data)?;
+        ensure!(review.id == id, "evaluation mismatch");
+        record.review = Some(review);
+        let mut stmt = self
+            .db
+            .prepare("SELECT n,sha FROM evaluation_events WHERE evaluation=? ORDER BY n")?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let n = row.get::<_, u32>(0)? as usize;
+            let sha: String = row.get(1)?;
+            ensure!(
+                n == record.log.len() + 1 && crate::catalog::sha(&sha),
+                "evaluation history mismatch"
+            );
+            let path = self.path(id, n).with_file_name(format!("{n}-{sha}.json"));
+            let bytes = evidence::bytes(&if path.try_exists()? {
+                path
+            } else {
+                self.path(id, n)
+            })?;
+            let event: Event = wire::decode(&bytes)?;
+            ensure!(
+                serde_json::to_vec(&event)? == bytes,
+                "noncanonical evaluation event"
+            );
+            record.log.push(event);
+            ensure!(digest(&record)? == sha, "evaluation history mismatch");
+        }
+        record.verify()?;
         Ok(record)
     }
     pub fn create(&mut self, record: &Record) -> Result<()> {
@@ -697,7 +742,9 @@ impl Store {
                 !self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs WHERE busy=1 AND
                     (id=?1 OR ?2 OR NOT EXISTS(SELECT 1 FROM executions WHERE id=?1)
-                    OR NOT EXISTS(SELECT 1 FROM executions WHERE id=runs.id)))",
+                    OR NOT EXISTS(SELECT 1 FROM executions WHERE id=runs.id)))
+                    OR EXISTS(SELECT 1 FROM operations WHERE state='running' AND
+                       (run=?1 OR ?2 OR NOT EXISTS(SELECT 1 FROM executions WHERE id=?1)))",
                     params![record.run, self.runtime.is_none()],
                     |r| { r.get::<_, bool>(0) }
                 )?,
@@ -714,7 +761,7 @@ impl Store {
         let next = record.verify()?;
         let n = record.log.len();
         let sha = digest(record)?;
-        let mut path = self.event_path(&record.run, n, &sha);
+        let mut path = self.event_path(record.stream(), n, &sha);
         // An uncommitted cancellation must not become a recoverable result.
         if cancel {
             path.set_file_name(format!("{n}-{sha}.json"));
@@ -760,6 +807,12 @@ impl Store {
         } else {
             evidence::publish(&path, &bytes)?;
         }
+        if let Some(review) = &record.review {
+            ensure!(tx.execute("INSERT INTO evaluation_events SELECT ?1,?2,?3 WHERE
+                (?2=3 OR EXISTS(SELECT 1 FROM evaluation_events WHERE evaluation=?1 AND n=?2-1 AND sha=?4))",
+                params![review.id,n as i64,sha,prev])?==1,"stale evaluation");
+            return Ok(());
+        }
         ensure!(
             tx.execute(
                 "UPDATE runs SET n=?,sha=?,busy=? WHERE id=? AND n=? AND sha=?",
@@ -781,7 +834,7 @@ impl Store {
         Ok(())
     }
     pub fn staged_result(&self, record: &Record) -> Result<Option<Event>> {
-        let path = self.path(&record.run, record.log.len() + 1);
+        let path = self.path(record.stream(), record.log.len() + 1);
         if path.try_exists()? {
             Ok(Some(wire::decode(&evidence::bytes(&path)?)?))
         } else {

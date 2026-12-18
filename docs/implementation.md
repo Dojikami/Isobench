@@ -162,7 +162,7 @@ command latency. Verify the receipt after any loss of contact.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 1200 and uses SQLite
+writes schema 1300 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -286,7 +286,9 @@ This permits chains, branching and several predecessors without adding a new
 database constraint for each kind.
 
 The [local template](../src/experiment/decision.rs) creates one required
-workload and one required evaluation per run. The
+workload and one required original evaluation per run. A separately authorized
+[reassessment](evaluation.md) adds a dependent evaluation with a new ID,
+its own assignments and a link to the previous evaluation. The
 [executor](../src/experiment/execution.rs) checks both kinds, deliverables,
 required flags and the exact incoming edges before issuing assignments.
 Unsupported pairs cannot fall back to standalone execution. Additional
@@ -579,6 +581,7 @@ decision. Use a new run for a fresh execution.
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
 | Role boundary | Host import refusal, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. Guest file, network and environment stubs do not exercise OS containment. |
 | Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
+| Evaluation | [Reassessment, drift, unavailable evidence and conflict](../tests/test_evaluation.py), [report publication recovery](../src/experiment/execution.rs), scoped report access and closed-source replay | Operator-selected local methods. Agreement cannot establish implementation independence. |
 | Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, backup restore, remote takeover or hostile storage qualification |
 | Calculation | Offline methods, direct and interactive paths, classification policies, chat response verification and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 
@@ -599,7 +602,7 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 1200 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000, 1100 and 1101.
+The [schema 1300 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000, 1100, 1101 and 1200.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
 not promote that suffix. Current acknowledgement withholds processing

@@ -29,6 +29,7 @@ struct Profile {
     workload: Option<Workload>,
     observer: Option<Observer>,
     instance: Option<Instance>,
+    evaluation: Option<crate::evaluation::Link>,
     preservation: Option<crate::preservation::Policy>,
 }
 
@@ -197,6 +198,8 @@ pub enum Mechanism {
 #[serde(deny_unknown_fields)]
 pub struct Pins {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<crate::evaluation::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preservation: Option<crate::preservation::Policy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<crate::admission::Policy>,
@@ -269,6 +272,9 @@ impl Pins {
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())),
             "invalid role pins"
         );
+        if let Some(policy) = &self.evaluation {
+            policy.validate(self)?;
+        }
         Ok(())
     }
 }
@@ -347,6 +353,10 @@ impl Installation {
             roles.insert(role, entry.sha256);
         }
         let pins = Pins {
+            evaluation: profile
+                .evaluation
+                .map(|link| link.resolve(root))
+                .transpose()?,
             preservation: profile.preservation,
             admission: profile.admission,
             inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,

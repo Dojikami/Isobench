@@ -157,7 +157,13 @@ pub fn precheck(
     admission.resources(db, d, None)
 }
 
-pub fn issue(db: &Connection, d: &Definition, op: &str, instance: Option<&str>) -> Result<()> {
+pub fn issue(
+    db: &Connection,
+    record: &crate::record::Record,
+    op: &str,
+    instance: Option<&str>,
+) -> Result<()> {
+    let d = &record.definition;
     let (e,a,actor,id,eval,revision,plan):(String,String,String,String,bool,i64,i64)=db.query_row(
         "SELECT a.experiment,a.id,o.actor,o.assignment,a.kind='evaluation',a.revision,p.revision
          FROM operations o JOIN activities a ON o.activity=a.id JOIN executions x ON x.id=o.run
@@ -174,7 +180,26 @@ pub fn issue(db: &Connection, d: &Definition, op: &str, instance: Option<&str>) 
             .then(|| tariff(d))
             .transpose()?,
     };
-    let (configuration, contract, expires) = if let Some(s) = &d.selection {
+    let (configuration, contract, expires) = if eval && let Some(p) = record.policy() {
+        let input: String = db.query_row(
+            "SELECT input_sha FROM evaluations WHERE activity=?",
+            [&a],
+            |r| r.get(0),
+        )?;
+        let (configuration, contract, mut until) = p.contract(
+            &input,
+            record
+                .review
+                .as_ref()
+                .map_or(d.controller.as_str(), |r| r.controller.as_str()),
+        )?;
+        if record.review.is_none()
+            && let Some(s) = &d.selection
+        {
+            until = until.into_iter().chain(s.contract(d)?.2).min();
+        }
+        (configuration, contract, until)
+    } else if let Some(s) = &d.selection {
         s.contract(d)?
     } else {
         (

@@ -4,6 +4,16 @@ use super::*;
 use crate::evidence;
 use wire::{Output, Request, Role};
 
+fn running(store: &Store, r: &Record, op: &str) -> Result<bool> {
+    let current = if let Some(review) = &r.review {
+        store.load_review(&review.id)?
+    } else {
+        store.load(&r.run)?
+    };
+    Ok(current.verify()?.running()
+        && matches!(current.log.last(),Some(Event::Start{operation,..}) if operation==op))
+}
+
 pub(crate) async fn execute(
     writer: &Writer<'_>,
     install: &Installation,
@@ -37,7 +47,7 @@ pub(crate) async fn execute(
     let acceptance = poll_supervisor(writer, &mut session, op, until, None).await;
     let (mut link, confirmation) = {
         let s = &mut **writer.borrow_mut();
-        if !s.load(&r.run)?.verify()?.running() {
+        if !running(s, r, op)? {
             return Ok(());
         }
         let mut fail = |s: &mut Store, reason| s.advance(r, Event::Failure { reason });
@@ -52,7 +62,9 @@ pub(crate) async fn execute(
             .as_str()
             .filter(|s| crate::valid_id(s))
             .context("invalid challenge")?;
-        if let Some(sel) = &r.definition.selection {
+        if r.review.is_none()
+            && let Some(sel) = &r.definition.selection
+        {
             sel.current(install, &r.definition)?;
         }
         let tx = s.db.transaction_with_behavior(Immediate)?;
@@ -91,7 +103,7 @@ pub(crate) async fn execute(
     .await;
     let s = &mut **writer.borrow_mut();
     s.check_session()?;
-    if !s.load(&r.run)?.verify()?.running() {
+    if !running(s, r, op)? {
         return Ok(());
     }
     if !allowed(s, op, true)? {

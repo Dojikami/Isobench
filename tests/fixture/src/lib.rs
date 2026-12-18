@@ -133,17 +133,95 @@ fn assess(t: &Target) -> Result<Assessment> {
     })
 }
 
+// A separately built evaluator has no workload entry point. It compares the
+// sealed bytes to the private digest list, without regenerating any work.
+#[cfg(feature = "review")]
+fn review(body: &Value) -> Result<Assessment> {
+    let scoped = body["schema"] == "evaluation/1";
+    let t: Target = wire::decode_body(if scoped { &body["subject"] } else { body })?;
+    let mut findings = vec![];
+    for i in &t.submission.items {
+        if i.state != State::Produced {
+            continue;
+        }
+        let expected = t.key["digests"][&i.task].as_array();
+        let verdict = match expected {
+            None => Verdict::Inconclusive,
+            Some(list)
+                if list.len() == i.artifacts.len()
+                    && list
+                        .iter()
+                        .zip(&i.artifacts)
+                        .all(|(sha, a)| *sha == hash(&a.bytes)) =>
+            {
+                Verdict::Pass
+            }
+            _ => Verdict::Fail,
+        };
+        findings.push(Finding {
+            task: Some(i.task.clone()),
+            verdict,
+            detail: json!({"compared":i.artifacts.len()}),
+        });
+    }
+    let target = if scoped {
+        if body["scope"] == "run" {
+            let verdict = if findings.iter().any(|f| f.verdict == Verdict::Fail) {
+                Verdict::Fail
+            } else if findings.is_empty()
+                || findings.iter().any(|f| f.verdict == Verdict::Inconclusive)
+            {
+                Verdict::Inconclusive
+            } else {
+                Verdict::Pass
+            };
+            findings = vec![Finding {
+                task: None,
+                verdict,
+                detail: json!({"observations":findings.len()}),
+            }];
+        } else {
+            for (i, f) in findings.iter_mut().enumerate() {
+                f.task = body["inputs"]["attempts"][i]["target"]
+                    .as_str()
+                    .map(String::from);
+            }
+            if t.plan.config["fault"] == "swap" {
+                findings.swap(0, 1);
+            }
+        }
+        body["inputs"]["input_sha"]
+            .as_str()
+            .context("target")?
+            .into()
+    } else {
+        t.seal
+    };
+    Ok(Assessment { target, findings })
+}
+
 pub fn handle(req: &Request) -> Result<Output> {
     probe(req)?;
-    let body = req.body.clone();
+    let body = &req.body;
+    #[cfg(feature = "review")]
+    match req.binding.role {
+        Role::Assessor => return Ok(Output::Assessment(review(body)?)),
+        Role::Checker => {
+            return Ok(Output::Checked(
+                review(&body[0])? == wire::decode_body(&body[1])?,
+            ));
+        }
+        Role::Executor => return Ok(Output::Rejected),
+        _ => (),
+    }
     Ok(match req.binding.role {
         Role::Validator => {
-            let p: Plan = from_value(body)?;
+            let p: Plan = wire::decode_body(body)?;
             ensure!(p.config["events"].is_array(), "events");
             Output::Valid
         }
         Role::Executor => {
-            let p: Plan = from_value(body)?;
+            let p: Plan = wire::decode_body(body)?;
             if p.config["fault"] == "forge" {
                 return Ok(Output::Checked(true));
             }
@@ -155,7 +233,7 @@ pub fn handle(req: &Request) -> Result<Output> {
             Output::Submission(produce(&p)?)
         }
         Role::Assessor => {
-            let t: Target = from_value(body)?;
+            let t: Target = wire::decode_body(body)?;
             let mut result = assess(&t)?;
             if t.plan.config["fault"] == "misgrade" {
                 result.findings[0].detail = Value::Null;
@@ -166,11 +244,11 @@ pub fn handle(req: &Request) -> Result<Output> {
             Output::Assessment(result)
         }
         Role::Checker => {
-            let (t, a): (Target, Assessment) = from_value(body)?;
+            let (t, a): (Target, Assessment) = wire::decode_body(body)?;
             Output::Checked(produce(&t.plan)? == t.submission && assess(&t)? == a)
         }
         Role::Reader => {
-            let v: View = from_value(body)?;
+            let v: View = wire::decode_body(body)?;
             Output::View(json!({"counts":[v.states.len(),v.verdicts.len()]}))
         }
     })

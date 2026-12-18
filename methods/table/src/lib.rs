@@ -154,11 +154,22 @@ fn execute(p: &Plan) -> Result<Submission> {
     Ok(sub)
 }
 fn grade(t: &Target) -> Result<Assessment> {
-    let mut keys: BTreeMap<String, Vec<Fixture>> = from_value(t.key.clone())?;
+    let mut keys: BTreeMap<String, Vec<Fixture>> = if t.key.is_null() {
+        BTreeMap::new()
+    } else {
+        wire::decode_body(&t.key)?
+    };
     let mut findings = vec![];
     for (task, item) in t.plan.tasks.iter().zip(&t.submission.items) {
         let i = sample(task)?;
-        let tests = keys.remove(&task.id).context("missing tests")?;
+        let Some(tests) = keys.remove(&task.id) else {
+            findings.push(Finding {
+                task: Some(task.id.clone()),
+                verdict: Verdict::Inconclusive,
+                detail: json!("missing_reference"),
+            });
+            continue;
+        };
         let width = i.columns.len();
         let mut seen = BTreeSet::from([&i.sample.rows]);
         ensure!(
@@ -211,21 +222,21 @@ fn grade(t: &Target) -> Result<Assessment> {
 }
 pub fn handle(req: &Request) -> Result<Output> {
     ensure!(req.binding.method == "table.1", "unknown revision");
-    let body = req.body.clone();
+    let body = &req.body;
     Ok(match req.binding.role {
         Role::Validator => {
-            let p: Plan = from_value(body)?;
+            let p: Plan = wire::decode_body(body)?;
             validate(&p)?;
             Output::Valid
         }
-        Role::Executor => Output::Submission(execute(&from_value(body)?)?),
-        Role::Assessor => Output::Assessment(grade(&from_value(body)?)?),
+        Role::Executor => Output::Submission(execute(&wire::decode_body(body)?)?),
+        Role::Assessor => Output::Assessment(grade(&wire::decode_body(body)?)?),
         Role::Checker => {
-            let (t, a): (Target, Assessment) = from_value(body)?;
+            let (t, a): (Target, Assessment) = wire::decode_body(body)?;
             Output::Checked(execute(&t.plan)? == t.submission && grade(&t)? == a)
         }
         Role::Reader => {
-            let view: View = from_value(body)?;
+            let view: View = wire::decode_body(body)?;
             Output::View(
                 json!({"accepted_transformations":view.verdicts.iter().filter(|v|**v==Verdict::Pass).count(),"assessed":view.verdicts.len()}),
             )

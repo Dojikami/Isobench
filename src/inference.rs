@@ -490,7 +490,7 @@ fn activate(
         AND ((o.action='execute' AND o.activity=x.activity AND x.state='running' AND a.state='running')
         OR (o.action IN ('assess','check') AND x.state='completed' AND a.state=CASE o.action WHEN 'assess' THEN 'running' ELSE 'finalizing' END
         AND EXISTS(SELECT 1 FROM evaluations v WHERE v.source_run=x.id AND v.activity=o.activity AND v.target IS NOT NULL)))
-        AND e.id=? AND e.state='active')",
+        AND e.id=? AND (e.state='active' OR (e.state='concluded' AND EXISTS(SELECT 1 FROM evaluations v WHERE v.activity=o.activity AND v.predecessor IS NOT NULL))))",
         params![assignment,op,scope.actor,run,scope.request_sha,scope.target])?==1,"stale assignment");
     Ok(())
 }

@@ -152,7 +152,7 @@ class Methods(unittest.TestCase):
             self.export(r)
 
     def test_governed_large_multifile_publication(self):
-        jobs = [task(f"row{i}", {f"bin{j}": [i, j, 255, 0]*2 for j in range(16)}) for i in range(32)]
+        jobs = [task(f"row{i}", {f"bin{j}": [i, j, 255, 0]*8 for j in range(16)}) for i in range(32)]
         key = keys(**{item["id"]: list(item["input"].values()) for item in jobs})
         args = [save(self.root / "plan", fixture(jobs)), "--key", save(self.root / "key", key)]
         refs = self.cli("experiment", "start", *args)["references"]
@@ -285,6 +285,17 @@ class Methods(unittest.TestCase):
         self.bind({"labels": "classification", "tables": "table"}[name])
         source = ROOT / "examples" / name
         return tuple(json.loads((source / f"{n}.json").read_bytes()) for n in ("plan", "key"))
+
+    def test_missing_protected_references_are_not_failures(self):
+        for name in ("labels", "tables"):
+            p, k = self.reference(name)
+            absent = p["tasks"][0]["id"]
+            del k[absent]
+            result = self.start(p, k)
+            self.assertEqual(result["stage"], "agreed")
+            self.assertEqual(dict(result["assessment"])[absent], "inconclusive")
+            folder, seal = self.export(result)
+            self.assertEqual(audit(folder, seal)["semantic_recheck"], "agreed")
 
     def test_classification_and_panels(self):
         p, k = self.reference("labels")

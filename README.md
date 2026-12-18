@@ -17,6 +17,10 @@ runs preserve a sealed submission and publish immutable objects followed by
 a manifest. Inspect missing attempts before evaluation. Verify the full
 protected export before authorizing attended retirement of a disposable guest.
 
+**[Independent evaluation](docs/evaluation.md)** Inspect checked findings,
+coverage gaps and result revisions. Commission a separately funded evaluation
+of the same verified evidence without running the workload again.
+
 **[Admission and accounting](docs/admission.md)** Set experiment, activity,
 assignment and actor limits in the operator profile. Inspect capacity holds,
 charges and unused allocations separately. Additional service units and

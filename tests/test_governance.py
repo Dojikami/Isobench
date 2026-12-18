@@ -81,6 +81,22 @@ class Governance(unittest.TestCase):
         self.assertEqual(len(proc.stdout)-4, int.from_bytes(proc.stdout[:4], "big"))
         return json.loads(proc.stdout[4:])
 
+    def test_evaluation_report_requires_current_evaluator_grant(self):
+        refs = self.start()["references"]
+        e = refs["experiment"]
+        self.cli("experiment", "resume", e)
+        evaluation, = self.cli("experiment", "show", e)["evaluations"]
+        command = ["experiment", "evaluation-report", e, evaluation["id"]]
+        self.actor("reviewer", "evaluator")
+        self.grant("reviewer", "read", e)
+        self.cli(*command, actor="reviewer", error="grant_denied")
+        grant = self.grant("reviewer", "evaluate", e)
+        report = self.cli(*command, actor="reviewer")
+        self.assertEqual(report["source_run"], refs["runs"][0])
+        self.assertEqual(len(report["judgments"]), 2)
+        self.revoke(grant)
+        self.cli(*command, actor="reviewer", error="grant_denied")
+
     def test_role_representation_and_command_replay(self):
         self.actor("alice", represent=False)
         self.grant("alice", "start")

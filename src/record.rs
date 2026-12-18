@@ -17,6 +17,9 @@ pub struct Definition {
 impl Definition {
     pub fn validate(&self) -> Result<()> {
         self.pins.validate()?;
+        if let Some(p) = &self.pins.evaluation {
+            p.bound(self)?;
+        }
         self.plan.validate()?;
         if let Some(s) = &self.selection {
             s.verify(self)?;
@@ -41,6 +44,8 @@ impl Definition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::evaluation::Review>,
     pub schema: String,
     pub run: String,
     pub command: String,
@@ -160,7 +165,11 @@ impl Record {
             Role::Validator | Role::Executor => serde_json::to_value(plan)?,
             Role::Assessor | Role::Checker => {
                 let (submission, seal) = self.submission().context("no sealed work")?;
-                let key = if role == Role::Assessor || self.definition.pins.checker_key {
+                let key = if role == Role::Assessor
+                    || self
+                        .policy()
+                        .map_or(self.definition.pins.checker_key, |p| p.checker_key)
+                {
                     self.definition.key.clone()
                 } else {
                     Value::Null
@@ -171,10 +180,11 @@ impl Record {
                     seal: seal.into(),
                     key,
                 };
+                let t = self.evaluation_input(t)?;
                 if role == Role::Checker {
                     serde_json::to_value((t, self.assessment().context("no assessment")?))?
                 } else {
-                    serde_json::to_value(t)?
+                    t
                 }
             }
             Role::Reader => serde_json::to_value(View {
@@ -209,6 +219,13 @@ impl Record {
             self.fingerprint == digest(&self.definition)?,
             "plan or installation drift"
         );
+        if let Some(review) = &self.review {
+            ensure!(
+                valid_id(&review.id) && self.log.len() >= 2 && self.submission().is_some(),
+                "invalid review stream"
+            );
+            review.policy.bound(&self.definition)?;
+        }
         let mut stage = Pending;
         let mut op = "";
         let mut seen = std::collections::BTreeSet::new();
@@ -254,8 +271,7 @@ impl Record {
                     Sealed
                 }
                 Event::Assessed { assessment } if stage == Assessing => {
-                    let (s, seal) = self.submission().context("missing submission")?;
-                    assessment.validate(s, seal)?;
+                    self.validate_assessment(assessment)?;
                     Assessed
                 }
                 Event::Checked { agrees, .. } if stage == Checking => {

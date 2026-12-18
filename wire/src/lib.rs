@@ -332,3 +332,10 @@ macro_rules! guest {
         }
     };
 }
+
+/// Deserialize directly from the authenticated request without duplicating its JSON tree.
+pub fn decode_body<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+) -> serde_json::Result<T> {
+    T::deserialize(value)
+}

@@ -40,7 +40,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1200,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1300,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
@@ -156,4 +156,51 @@ class VT31InferenceUpgrade(FromVT31, InferenceUpgrade):
 
 
 class VT31ToolUpgrade(FromVT31, ToolUpgrade):
+    pass
+
+
+class FromM12:
+    source = "ISOBENCH_M12"
+    version = "isobench 0.12.0"
+
+
+class M12InferenceUpgrade(FromM12, InferenceUpgrade):
+    def test_reassess_published_source_after_adapter_removal(self):
+        import time
+        def digest(value):
+            return hashlib.sha256(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        self.start()
+        self.cli(*self.resume)
+        copy = self.root / "source"
+        sha = self.cli("export", self.run_id, copy, "--include-protected")["record_sha"]
+        definition = json.loads((copy / "record.json").read_bytes())["definition"]
+        before = self.upgrade()
+        first, = before["evaluations"]
+        self.assertIsNone(first["report_sha"])
+        self.binding.pop("inference")
+        proof = self.root / "approval"
+        proof.write_bytes(b"synthetic replay")
+        policy = dict(revision=self.method, criterion=self.method, scope="submission",
+                      scope_sha=digest(["evaluation-scope/1", definition["plan"], definition["key"]]),
+                      rule="latest_checked", issuer="reviewer", limitations="Loopback only",
+                      evidence_sha=hashlib.sha256(proof.read_bytes()).hexdigest(), expires=int(time.time())+600,
+                      assessor_sha=self.binding["roles"]["assessor"]["sha256"],
+                      checker_sha=self.binding["roles"]["checker"]["sha256"], checker_key=True)
+        self.binding["evaluation"] = dict(file=str(proof), approval=policy)
+        self.profile.write_text(json.dumps(self.binding))
+        result = self.cli("experiment", "reassess", self.e, self.run_id, "--previous", first["id"],
+                          "--target", first["target"], "--kind", "repeat", "--reason", "migration",
+                          "--funding", "offline")["references"]
+        self.cli("experiment", "evaluate", self.e, result["evaluation"])
+        after = self.show()
+        self.assertEqual(self.cli("show", self.run_id)["record_sha"], sha)
+        self.assertEqual(after["evaluations"][0], first)
+        self.assertEqual(after["assessments"][0]["verdict"], "pass")
+        self.assertEqual(after["attempts"], before["attempts"])
+        self.assertEqual(after["inference_budget"], before["inference_budget"])
+        self.assertEqual(len(self.server.requests), 1)
+        self.cli("integrity")
+
+
+class M12ToolUpgrade(FromM12, ToolUpgrade):
     pass

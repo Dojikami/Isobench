@@ -81,12 +81,12 @@ def tables(config, inp, key):
     final = None
     cap = 4 if interactive else 1
     ready = not interactive
-    need(1 <= len(inp["replies"]) <= cap and 2 <= len(key) <= 8)
+    need(1 <= len(inp["replies"]) <= cap and (key is None or 2 <= len(key) <= 8))
     for turn, raw in enumerate(inp["replies"], 1):
         need(final is None)
         action = parse(raw)
         cells, matched = [], True
-        for case in [sample, *key]:
+        for case in [sample, *(key or [])]:
             rows = interpret(action, width, case["rows"])
             cells.append(rows if isinstance(rows, str) else digest(rows))
             matched &= rows == case["expected"]
@@ -353,16 +353,22 @@ def replay_tasks(p, d):
     replay = {"classification.1": labels, "table.1": tables}[p["method"]]
     expected = dict(items=[], events=[])
     findings = []
-    need(len(p["tasks"]) == len(d["key"]) and len(set(x["id"] for x in p["tasks"])) == len(p["tasks"]))
+    keys = {} if d["key"] is None else d["key"]
+    names = {x["id"] for x in p["tasks"]}
+    need(isinstance(keys, dict) and keys.keys() <= names and len(names) == len(p["tasks"]))
+    need(all(value is not None for value in keys.values()))
     for task in p["tasks"]:
         label = task["id"]
-        events, name, output, passed, detail = replay(p["config"], task["input"], d["key"][label])
+        events, name, output, passed, detail = replay(p["config"], task["input"], keys.get(label))
         need(task["outputs"] == [name] and not task["needs"])
         for observation in events:
             expected["events"].append(dict(seq=len(expected["events"])+1, task=label, data=observation))
         expected["items"].append(dict(task=label, state="produced", inputs=[],
                                       artifacts=[dict(name=name, bytes=list(output))]))
-        findings.append(dict(task=label, verdict="pass" if passed else "fail", detail=detail))
+        if label in keys:
+            findings.append(dict(task=label, verdict="pass" if passed else "fail", detail=detail))
+        else:
+            findings.append(dict(task=label, verdict="inconclusive", detail="missing_reference"))
     return expected, findings
 
 

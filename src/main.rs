@@ -1,5 +1,6 @@
 mod admission;
 mod catalog;
+mod evaluation;
 mod evidence;
 mod experiment;
 mod governance;
@@ -90,7 +91,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9, 901–908, 1000, 1100 or 1101 installation in place.
+        /// Explicitly upgrade a verified schema 9, 901–908, 1000, 1100, 1101 or 1200 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -204,8 +205,7 @@ fn finish(r: &Record, op: &str, output: Output) -> Result<Event> {
             }
         }
         Output::Assessment(assessment) => {
-            let (s, seal) = r.submission().context("missing handoff")?;
-            assessment.validate(s, seal)?;
+            r.validate_assessment(&assessment)?;
             Event::Assessed { assessment }
         }
         Output::Checked(agrees) => Event::Checked {
@@ -224,12 +224,24 @@ async fn drive(
     installation: &Installation,
     steps: Option<u8>,
 ) -> Result<Value> {
-    ensure!(
-        r.definition.pins == installation.pins && r.definition.controller == build()?,
-        "installation changed"
-    );
-    if let Some(selection) = &r.definition.selection {
-        selection.current(installation, &r.definition)?;
+    if let Some(review) = &r.review {
+        ensure!(
+            review.controller == build()?
+                && installation.pins.evaluation.as_ref() == Some(&review.policy)
+                && r.definition.plan.method == installation.pins.method,
+            "review installation changed"
+        );
+    } else {
+        ensure!(
+            r.definition.pins == installation.pins && r.definition.controller == build()?,
+            "installation changed"
+        );
+        if let Some(selection) = &r.definition.selection {
+            selection.current(installation, &r.definition)?;
+        }
+    }
+    if let Some(p) = r.policy() {
+        p.current()?;
     }
     writer.borrow_mut().recover(&mut r)?;
     for _ in 0..steps.unwrap_or(3) {
@@ -371,6 +383,7 @@ async fn drive(
 fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
     ensure!(fs::symlink_metadata(dir)?.is_dir(), "invalid export");
     let record: Record = evidence::checked(&dir.join("record.json"), expect)?;
+    ensure!(record.review.is_none(), "unexpected review stream");
     ensure!(digest(&record)? == expect, "noncanonical record");
     let stage = record.verify()?;
     ensure!(!stage.running(), "unsettled operation");
@@ -569,8 +582,9 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             ensure!(
                 definition.pins.inference.is_none()
                     && definition.pins.admission.is_none()
-                    && definition.pins.preservation.is_none(),
-                "use experiment start for inference or admission policy or attempt preservation"
+                    && definition.pins.preservation.is_none()
+                    && definition.pins.evaluation.is_none(),
+                "use experiment start for inference or admission policy or attempt preservation or evaluation approval"
             );
             let fingerprint = digest(&definition)?;
             let db = session.open(actor, || Store::for_write(home, actor.is_none()))?;
@@ -582,6 +596,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                 db.permit("catalog_read", "*")?;
             }
             let r = Record {
+                review: None,
                 schema: "record/3".into(),
                 run: id(),
                 command,

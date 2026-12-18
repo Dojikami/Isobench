@@ -32,6 +32,7 @@ A missing input stays missing.
 | vertical-test-3.1 | Version 0.11.2, schema 1101. Disposable instance digests and independent cessation for unconfirmed local roles. |
 | vertical-test-3.1-final | Same schema and version. Verified cessation after preparation cancellation resolves the execution without dispatch. |
 | milestone-12 | Version 0.12.0, schema 1200. Governed seals include a publication intent and authenticated manifest digest. |
+| milestone-13 | Version 0.13.0, schema 1300. Evaluation history, verified reports and explicit result revisions. |
 
 ## Identify the historical executable
 
@@ -49,7 +50,15 @@ positions still held by the named operation.
 
 ## Admission and accounting
 
-Version 0.12.0 reads verified schema 9, 901 through 908, 1000, 1100 and 1101 installations.
+Version 0.13.0 reads verified schema 9, 901 through 908, 1000, 1100, 1101 and 1200 installations.
+The [schema 1300 migration](../src/evaluation.sql) retains each original
+evaluation row and permits linked reassessments. Historical findings retain
+their original method log and outcome. No report receipt, assessment or result
+revision is synthesized. A new evaluation requires a verified publication
+from schema 1200 or later. Preserve the private `reports` and `records`
+directories alongside the workload evidence and independent checkpoints.
+Finish active work with the pinned controller before upgrading.
+
 The [schema 1200 migration](../src/preservation.sql) adds pending publications,
 receipts, attempt gaps and retirement authorizations. It leaves historical
 publications and attempts as recorded. No earlier submission acquires new

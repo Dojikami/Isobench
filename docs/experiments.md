@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 1200. The example uses a POSIX shell. On Windows
+private directory for schema 1300. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -62,7 +62,10 @@ Inspect a particular `run` from the summary using `show RUN` or
 [Export and verify](../README.md#run-an-example) a published handoff as
 before. Keep the complete [object and manifest set](preservation.md).
 A single-run export omits the surrounding investigation, its
-findings, obligations and recovery history.
+findings, obligations, later evaluations and recovery history.
+Use [evaluation reports](evaluation.md) for the private supporting evidence
+behind each judgment. The run projection keeps its original evaluation.
+The experiment projection includes later assessments and result revisions.
 
 ## Interpret the records
 
@@ -98,7 +101,9 @@ Run these commands only when they match the intended decision.
   requires nonblank findings and terminal required activities. It records
   findings and the concluded state together. Include evidence gaps and
   limitations of any incomplete accounting. Cancelled or concluded
-  experiments cannot be resumed or retried. They still accept authorized
+  experiments cannot be resumed or retried. A concluded experiment can fund
+  [a new evaluation](evaluation.md) without changing the original findings.
+  Both still accept authorized
   [late evidence](inference.md#reconcile-a-terminal-run) on the original operation.
 
 Use `--work-funding` and `--evaluation-funding` at start to select separate

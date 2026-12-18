@@ -181,11 +181,21 @@ fn classify(p: &Plan) -> Result<Submission> {
     Ok(sub)
 }
 fn score(t: &Target) -> Result<Assessment> {
-    let keys: BTreeMap<String, String> = from_value(t.key.clone())?;
-    ensure!(keys.len() == t.plan.tasks.len(), "key coverage");
+    let mut keys: BTreeMap<String, String> = if t.key.is_null() {
+        BTreeMap::new()
+    } else {
+        wire::decode_body(&t.key)?
+    };
     let mut findings = vec![];
     for item in &t.submission.items {
-        let expected = keys.get(&item.task).context("missing key")?;
+        let Some(expected) = keys.remove(&item.task) else {
+            findings.push(Finding {
+                task: Some(item.task.clone()),
+                verdict: Verdict::Inconclusive,
+                detail: json!("missing_reference"),
+            });
+            continue;
+        };
         let pass = item.artifacts.first().context("missing label")?.bytes == expected.as_bytes();
         findings.push(Finding {
             task: Some(item.task.clone()),
@@ -193,6 +203,7 @@ fn score(t: &Target) -> Result<Assessment> {
             detail: json!("exact"),
         });
     }
+    ensure!(keys.is_empty(), "extra reference");
     Ok(Assessment {
         target: t.seal.clone(),
         findings,
@@ -200,17 +211,17 @@ fn score(t: &Target) -> Result<Assessment> {
 }
 pub fn handle(req: &Request) -> Result<Output> {
     ensure!(req.binding.method == "classification.1", "wrong revision");
-    let body = req.body.clone();
+    let body = &req.body;
     Ok(match req.binding.role {
         Role::Validator => {
-            let p: Plan = from_value(body)?;
+            let p: Plan = wire::decode_body(body)?;
             validate(&p)?;
             Output::Valid
         }
-        Role::Executor => Output::Submission(classify(&from_value(body)?)?),
-        Role::Assessor => Output::Assessment(score(&from_value(body)?)?),
+        Role::Executor => Output::Submission(classify(&wire::decode_body(body)?)?),
+        Role::Assessor => Output::Assessment(score(&wire::decode_body(body)?)?),
         Role::Checker => {
-            let (t, a): (Target, Assessment) = from_value(body)?;
+            let (t, a): (Target, Assessment) = wire::decode_body(body)?;
             // Replay the context and decision independently of the submitted label.
             let replay = classify(&t.plan)?;
             let mut agrees = replay == t.submission
@@ -223,7 +234,13 @@ pub fn handle(req: &Request) -> Result<Output> {
                     .rev()
                     .find(|e| e.task.as_ref() == Some(&item.task))
                     .context("missing event")?;
-                let expected = t.key[&item.task].as_str().context("no verification key")?;
+                let Some(expected) = t.key.get(&item.task) else {
+                    agrees &= f.task.as_ref() == Some(&item.task)
+                        && f.verdict == Verdict::Inconclusive
+                        && f.detail == "missing_reference";
+                    continue;
+                };
+                let expected = expected.as_str().context("invalid verification key")?;
                 let verdict = if last.data["output"] == expected {
                     Verdict::Pass
                 } else {
@@ -236,7 +253,7 @@ pub fn handle(req: &Request) -> Result<Output> {
             Output::Checked(agrees)
         }
         Role::Reader => {
-            let view: View = from_value(body)?;
+            let view: View = wire::decode_body(body)?;
             Output::View(
                 json!({"exact_matches":view.verdicts.iter().filter(|v|**v==Verdict::Pass).count(),"total":view.verdicts.len()}),
             )

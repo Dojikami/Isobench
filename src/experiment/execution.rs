@@ -25,7 +25,7 @@ fn work(db: &Connection, run: &str) -> Result<Option<Work>> {
             AND NOT EXISTS(SELECT 1 FROM dependencies WHERE activity=a.id AND predecessor<>w.id)
          FROM executions x
          LEFT JOIN activities w ON w.id=x.activity
-         LEFT JOIN evaluations v ON v.source_run=x.id
+         LEFT JOIN evaluations v ON v.source_run=x.id AND v.rowid=(SELECT min(rowid) FROM evaluations WHERE source_run=x.id)
          LEFT JOIN activities a ON a.id=v.activity WHERE x.id=?",
         [run], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,
                       r.get::<_,Option<String>>(2)?, r.get::<_,Option<bool>>(3)?))
@@ -102,10 +102,14 @@ pub fn transition(
     caller: &str,
     executor_ceased: bool,
 ) -> Result<()> {
-    let Some(w) = work(tx, &r.run)? else {
+    let Some(mut w) = work(tx, &r.run)? else {
         return Ok(());
     };
-    decision::active(tx, &w.experiment)?;
+    if let Some(review) = &r.review {
+        w.evaluation = review_activity(tx, &w.experiment, &review.id)?;
+    } else {
+        decision::active(tx, &w.experiment)?;
+    }
     let event = r.log.last().context("missing event")?;
     let (role, op, request, instance) = r
         .log
@@ -135,6 +139,7 @@ pub fn transition(
     if matches!(event, Event::Start { .. }) {
         if role != Role::Executor {
             ensure!(state(tx, &w.work)? == "completed", "publication_required");
+            assessment::verify_binding(tx, r, a.as_str())?;
         }
         if role == Role::Checker {
             ensure!(state(tx, a)? == "finalizing", "missing assessment");
@@ -172,7 +177,7 @@ pub fn transition(
             "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
             params![op, r.run],
         )?;
-        crate::admission::issue(tx, &r.definition, op, instance)?;
+        crate::admission::issue(tx, r, op, instance)?;
         if role == Role::Executor
             && r.definition.pins.tool.is_none()
             && let Some(pin) = &r.definition.pins.inference
@@ -304,16 +309,9 @@ pub fn transition(
                 } else {
                     "assessed"
                 };
-                advance(
-                    tx,
-                    a,
-                    if *agrees { "completed" } else { "failed" },
-                    (!agrees).then_some("disagreement"),
-                    Some(&digest(assessment)?),
-                )?;
                 tx.execute(
-                    "UPDATE evaluations SET outcome=? WHERE source_run=?",
-                    params![outcome, r.run],
+                    "UPDATE evaluations SET pending=? WHERE activity=?",
+                    params![outcome, a.as_str()],
                 )?;
             }
             Event::Withheld { .. } | Event::Failure { .. } => {
@@ -332,8 +330,8 @@ pub fn transition(
                     )?;
                 } else {
                     tx.execute(
-                        "UPDATE evaluations SET outcome='unverified',gap=? WHERE source_run=?",
-                        params![reason, r.run],
+                        "UPDATE evaluations SET outcome='unverified',gap=? WHERE activity=?",
+                        params![reason, a.as_str()],
                     )?;
                 }
             }
@@ -425,16 +423,19 @@ pub fn validate(store: &Store, e: &ExperimentId, install: &Installation) -> Resu
 }
 pub fn outstanding(store: &Store, e: &ExperimentId) -> Result<Vec<Record>> {
     let mut stmt=store.db.prepare("SELECT r.id FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=? AND r.busy=1 ORDER BY r.rowid")?;
-    stmt.query_map([e.as_str()], |r| r.get::<_, String>(0))?
+    let mut running = stmt
+        .query_map([e.as_str()], |r| r.get::<_, String>(0))?
         .map(|row| store.load(&row?))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    let mut reviews=store.db.prepare("SELECT v.id FROM evaluations v JOIN operations o ON o.activity=v.activity WHERE v.experiment=? AND v.predecessor IS NOT NULL AND o.state='running'")?;
+    for id in reviews.query_map([e.as_str()], |row| row.get::<_, String>(0))? {
+        running.push(store.load_review(&id?)?);
+    }
+    Ok(running)
 }
 
-fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
-    let (sub, seal) = r.submission().context("no sealed submission")?;
-    let expected = digest(sub)?;
-    let result = crate::preservation::publish(store, r);
-    if let Err(err) = &result
+pub(super) fn retry_interrupted(result: &Result<()>) -> Result<()> {
+    if let Err(err) = result
         && err.downcast_ref::<std::io::Error>().is_some_and(|e| {
             !matches!(
                 e.kind(),
@@ -447,14 +448,18 @@ fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
     {
         anyhow::bail!("publication interrupted, retain source and resume")
     }
+    Ok(())
+}
+fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
+    let (sub, _) = r.submission().context("no sealed submission")?;
+    let expected = digest(sub)?;
+    let result = crate::preservation::publish(store, r);
+    retry_interrupted(&result)?;
     let tx = store.db.transaction_with_behavior(Immediate)?;
     crate::preservation::attach(&tx, r, result.is_ok())?;
     if result.is_ok() {
         advance(&tx, &w.work, "completed", None, Some(&expected))?;
-        tx.execute(
-            "UPDATE evaluations SET target=? WHERE source_run=?",
-            params![seal, r.run],
-        )?;
+        assessment::original(&tx, r, true)?;
     } else {
         advance(&tx, &w.work, "failed", Some("publication_failed"), None)?;
     }
@@ -463,23 +468,16 @@ fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
     store.history.commit(tx, "workload.publication")
 }
 
-fn gap(store: &mut Store, w: &Work, run: &str, reason: &str) -> Result<()> {
-    let tx = store.db.transaction_with_behavior(Immediate)?;
-    advance(&tx, &w.evaluation, "completed", Some(reason), None)?;
-    tx.execute(
-        "UPDATE evaluations SET outcome='inconclusive',gap=? WHERE source_run=?",
-        params![reason, run],
-    )?;
-    decision::bump(&tx, &w.experiment)?;
-    crate::admission::activity_end(&tx, w.evaluation.as_str())?;
-    store.history.commit(tx, "evaluation.evidence_gap")
+fn review_activity(db: &Connection, e: &ExperimentId, id: &str) -> Result<ActivityId> {
+    let a:String=db.query_row("SELECT v.activity FROM evaluations v JOIN experiments e ON e.id=v.experiment WHERE v.id=? AND e.id=? AND v.predecessor IS NOT NULL AND e.state IN ('active','concluded')",params![id,e.as_str()],|row|row.get(0))?;
+    a.parse().map_err(anyhow::Error::msg)
 }
 
 type Coordinate = (String, u16, u16, String);
 fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
     let mut stmt=store.db.prepare(
         "SELECT x.id,p.combination,p.repetition,x.origin FROM executions x JOIN planned_runs p ON p.id=x.planned
-         JOIN evaluations v ON v.source_run=x.id JOIN activities a ON a.id=v.activity
+         JOIN evaluations v ON v.source_run=x.id AND v.predecessor IS NULL JOIN activities a ON a.id=v.activity
          WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid")?;
     let mut rows = stmt.query([e.as_str()])?;
     while let Some(r) = rows.next()? {
@@ -536,7 +534,50 @@ enum Step {
     Advanced,
     Invoke(Box<Record>),
 }
-fn step(store: &mut Store, e: &ExperimentId, install: &Installation, first: bool) -> Result<Step> {
+fn evaluation_step(
+    store: &mut Store,
+    e: &ExperimentId,
+    activity: &ActivityId,
+    r: Record,
+) -> Result<Step> {
+    store.permit("evaluate", e.as_str())?;
+    let a = activity.as_str();
+    if !matches!(
+        state(&store.db, activity)?.as_str(),
+        "pending" | "finalizing"
+    ) || assessment::finalize(store, e, a, &r)?
+    {
+        return Ok(Step::Done);
+    }
+    if crate::preservation::verify(store, &r).is_err() {
+        assessment::gap(store, e, a, &r, "evidence_unavailable")?;
+    } else if store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capture_gaps WHERE run=?)",
+        [&r.run],
+        |row| row.get::<_, bool>(0),
+    )? {
+        assessment::gap(store, e, a, &r, "missing_attempt")?;
+    } else if matches!(r.verify()?.next(), Some(Role::Assessor | Role::Checker)) {
+        return Ok(Step::Invoke(Box::new(r)));
+    } else {
+        bail!("invalid evaluation stage");
+    }
+    Ok(Step::Advanced)
+}
+fn step(
+    store: &mut Store,
+    e: &ExperimentId,
+    install: &Installation,
+    first: bool,
+    review: Option<&str>,
+) -> Result<Step> {
+    if let Some(id) = review {
+        let a = review_activity(&store.db, e, id)?;
+        let mut r = store.load_review(id)?;
+        ensure!(!store.running(&r.run), "evaluation in progress");
+        store.recover(&mut r)?;
+        return evaluation_step(store, e, &a, r);
+    }
     let Some((run, c, n, command)) = next_run(store, e)? else {
         return Ok(Step::Done);
     };
@@ -559,6 +600,7 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation, first: bool
     )? {
         let definition = frozen(&store.db, e)?.at(c.into(), n.into())?;
         let r = Record {
+            review: None,
             schema: "record/3".into(),
             run: run.clone(),
             command,
@@ -577,22 +619,17 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation, first: bool
         }
         "failed" | "timed_out" => {
             store.permit("evaluate", e.as_str())?;
-            gap(store, &w, &run, "submission_unavailable")?
-        }
-        "completed" => {
-            store.permit("evaluate", e.as_str())?;
-            if crate::preservation::verify(store, &r).is_err() {
-                gap(store, &w, &run, "evidence_unavailable")?;
-            } else if store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM capture_gaps WHERE run=?)",
-                [&run],
-                |row| row.get::<_, bool>(0),
-            )? {
-                gap(store, &w, &run, "missing_attempt")?;
-            } else if r.verify()?.next().is_some() {
-                return Ok(Step::Invoke(Box::new(r)));
+            if !assessment::finalize(store, e, w.evaluation.as_str(), &r)? {
+                assessment::gap(
+                    store,
+                    e,
+                    w.evaluation.as_str(),
+                    &r,
+                    "submission_unavailable",
+                )?;
             }
         }
+        "completed" => return evaluation_step(store, e, &w.evaluation, r),
         "pending" => {
             ensure!(r.verify()? == Stage::Pending, "execution_mismatch");
             return Ok(Step::Invoke(Box::new(r)));
@@ -623,8 +660,11 @@ pub async fn drive(
     e: &ExperimentId,
     install: &Installation,
     steps: u16,
+    review: Option<&str>,
 ) -> Result<()> {
-    {
+    if let Some(id) = review {
+        assessment::permit(&writer.borrow(), e, id, install)?;
+    } else {
         let mut store = writer.borrow_mut();
         validate(&store, e, install)?;
         reconcile(&mut store, e, Some(install))?;
@@ -639,7 +679,7 @@ pub async fn drive(
             )? {
                 break;
             }
-            step(&mut store, e, install, index == 0)?
+            step(&mut store, e, install, index == 0, review)?
         };
         match next {
             Step::Done => break,
@@ -654,6 +694,16 @@ pub async fn drive(
                     rt.live.remove(&id);
                 }
                 result?;
+                let mut store = writer.borrow_mut();
+                let pending:Option<String>=store.db.query_row("SELECT activity FROM evaluations WHERE source_run=? AND pending IS NOT NULL",[&id],|row|row.get(0)).optional()?;
+                if let Some(a) = pending {
+                    let r = if let Some(eval) = review {
+                        store.load_review(eval)?
+                    } else {
+                        store.load(&id)?
+                    };
+                    assessment::finalize(&mut store, e, &a, &r)?;
+                }
             }
         }
         crate::runtime::turn().await;
@@ -665,6 +715,104 @@ pub async fn drive(
 mod tests {
     use super::*;
 
+    #[test]
+    fn report_child() -> Result<()> {
+        if let Some(path) = std::env::var_os("ISOBENCH_REPORT_TEST") {
+            let mut s = Store::open(std::path::Path::new(&path), true)?;
+            let r = s.load(&std::env::var("ISOBENCH_REPORT_RUN")?)?;
+            let w = work(&s.db, &r.run)?.unwrap();
+            assessment::finalize(&mut s, &w.experiment, w.evaluation.as_str(), &r)?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn recover_authenticated_report_without_reissuing_either_role() -> Result<()> {
+        for point in ["before_report", "after_report"] {
+            let (dir, mut store, e, mut r) = super::super::tests::pending();
+            let w = work(&store.db, &r.run)?.unwrap();
+            for role in [Role::Executor, Role::Assessor, Role::Checker] {
+                let op = id();
+                let request_sha = digest(&r.request(role, &op)?)?;
+                store.advance(
+                    &mut r,
+                    Event::Start {
+                        role,
+                        instance_sha: None,
+                        operation: op.clone(),
+                        request_sha,
+                    },
+                )?;
+                let output = match role {
+                    Role::Executor => wire::Output::Submission(wire::Submission {
+                        items: vec![],
+                        events: vec![],
+                    }),
+                    Role::Assessor => wire::Output::Assessment(wire::Assessment {
+                        target: r.submission().unwrap().1.into(),
+                        findings: vec![wire::Finding {
+                            task: None,
+                            verdict: wire::Verdict::Pass,
+                            detail: json!({"count":0}),
+                        }],
+                    }),
+                    _ => wire::Output::Checked(true),
+                };
+                let event = crate::finish(&r, &op, output)?;
+                store.advance(&mut r, event)?;
+                if role == Role::Executor {
+                    publish(&mut store, &w, &r)?;
+                }
+            }
+            let pin = digest(&r)?;
+            let eval: String = store
+                .db
+                .query_row("SELECT id FROM evaluations", [], |row| row.get(0))?;
+            drop(store);
+            let exit = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "experiment::execution::tests::report_child"])
+                .env("ISOBENCH_REPORT_TEST", dir.path())
+                .env("ISOBENCH_REPORT_RUN", &r.run)
+                .env("ISOBENCH_TEST_STOP", point)
+                .output()?;
+            assert_eq!(exit.status.code(), Some(73), "{exit:?}");
+            let mut store = Store::open(dir.path(), true)?;
+            assert_eq!(state(&store.db, &w.evaluation)?, "finalizing");
+            assert!(assessment::read(&store, &e, &eval).is_err());
+            assert_eq!(
+                store
+                    .root
+                    .join("reports")
+                    .join(format!("{eval}.json"))
+                    .exists(),
+                point == "after_report"
+            );
+            let r = store.load(&r.run)?;
+            assert_eq!(digest(&r)?, pin);
+            assert!(matches!(
+                evaluation_step(&mut store, &e, &w.evaluation, r.clone())?,
+                Step::Done
+            ));
+            assert_eq!(state(&store.db, &w.evaluation)?, "completed");
+
+            assert!(!assessment::finalize(
+                &mut store,
+                &e,
+                w.evaluation.as_str(),
+                &r
+            )?);
+            assert_eq!(assessment::read(&store, &e, &eval)?["outcome"], "assessed");
+            let v = query::inspect(&store, &e, false)?;
+            for (name, n) in [
+                ("operations", 3),
+                ("assignments", 3),
+                ("assessments", 1),
+                ("result_revisions", 1),
+            ] {
+                assert_eq!(v[name].as_array().unwrap().len(), n);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn publish_child() -> Result<()> {
         if let Some(path) = std::env::var_os("ISOBENCH_CAPTURE_TEST") {

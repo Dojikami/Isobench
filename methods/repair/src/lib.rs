@@ -108,23 +108,23 @@ fn assess(t: Target) -> Result<Assessment> {
 }
 
 pub fn handle(req: &Request) -> Result<Output> {
-    let body = req.body.clone();
+    let body = &req.body;
     Ok(match req.binding.role {
         Role::Validator => {
-            task(&serde_json::from_value(body)?)?;
+            task(&wire::decode_body(body)?)?;
             Output::Valid
         }
-        Role::Executor if body.get("turns").is_some() => step(serde_json::from_value(body)?)?,
+        Role::Executor if body.get("turns").is_some() => step(wire::decode_body(body)?)?,
         Role::Executor => {
-            task(&serde_json::from_value(body)?)?;
+            task(&wire::decode_body(body)?)?;
             Output::Tool("inspect".into())
         }
-        Role::Assessor => Output::Assessment(assess(serde_json::from_value(body)?)?),
+        Role::Assessor => Output::Assessment(assess(wire::decode_body(body)?)?),
         Role::Checker => {
-            let (target, assessment): (Target, Assessment) = serde_json::from_value(body)?;
+            let (target, assessment): (Target, Assessment) = wire::decode_body(body)?;
             Output::Checked(assess(target)? == assessment)
         }
-        Role::Reader => Output::View(body),
+        Role::Reader => Output::View(body.clone()),
     })
 }
 

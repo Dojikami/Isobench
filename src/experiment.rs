@@ -1,5 +1,6 @@
 //! One durable decision per local command. Redelivery returns the original
 //! references. An accepted resume is never a second request for execution.
+mod assessment;
 mod decision;
 pub mod execution;
 pub mod query;
@@ -13,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, pa
 use serde_json::{Value, json};
 use std::path::Path;
 use wire::commands::{
-    self, Action, Command, CommandId, ExperimentId, ObligationId, OperationId, RunId,
+    self, Action, Command, CommandId, EvaluationId, ExperimentId, ObligationId, OperationId, RunId,
 };
 
 fn fresh<T: TryFrom<String, Error = &'static str>>() -> T {
@@ -43,6 +44,33 @@ pub enum Cli {
         experiment: ExperimentId,
         #[arg(long, default_value_t = 32)]
         steps: u16,
+    },
+    /// Commission a new evaluation against a sealed source and its last evaluation.
+    Reassess {
+        experiment: ExperimentId,
+        run: RunId,
+        #[arg(long)]
+        previous: EvaluationId,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        funding: String,
+    },
+    /// Continue an approved reassessment. Never starts a workload.
+    Evaluate {
+        experiment: ExperimentId,
+        evaluation: EvaluationId,
+        #[arg(long, default_value_t = 2)]
+        steps: u16,
+    },
+    /// Read a verified private report with evaluator authority.
+    EvaluationReport {
+        experiment: ExperimentId,
+        evaluation: EvaluationId,
     },
     Cancel {
         experiment: ExperimentId,
@@ -142,6 +170,41 @@ impl Cli {
                     evaluation_funding,
                 }
             }
+            Self::EvaluationReport {
+                experiment,
+                evaluation,
+            } => {
+                let store = session.open(actor, || Store::inspect(home))?;
+                store.permit("read", experiment.as_str())?;
+                store.permit("evaluate", experiment.as_str())?;
+                return assessment::read(store, &experiment, evaluation.as_str());
+            }
+            Self::Reassess {
+                experiment,
+                run,
+                previous,
+                target,
+                kind,
+                reason,
+                funding,
+            } => Action::Reassess {
+                experiment,
+                run,
+                previous,
+                target,
+                kind,
+                reason,
+                funding,
+            },
+            Self::Evaluate {
+                experiment,
+                evaluation,
+                steps,
+            } => Action::Evaluate {
+                experiment,
+                evaluation,
+                steps,
+            },
             Self::Resume { experiment, steps } => Action::Resume { experiment, steps },
             Self::Retry { experiment, run } => Action::Retry { experiment, run },
             Self::Conclude {
@@ -271,6 +334,8 @@ fn accept(
     }
     let (action, scope) = match &cmd.request {
         Action::Start { .. } => ("start", "*"),
+        Action::Reassess { experiment, .. } => ("administer", experiment.as_str()),
+        Action::Evaluate { experiment, .. } => ("evaluate", experiment.as_str()),
         Action::Resume { experiment, .. } => ("resume", experiment.as_str()),
         Action::Cancel { experiment } => ("cancel", experiment.as_str()),
         Action::Retry { experiment, .. } => ("retry", experiment.as_str()),
@@ -283,7 +348,29 @@ fn accept(
     let mut cancellation = Vec::new();
     let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
+    let mut commission = None;
     let prepared = match &cmd.request {
+        Action::Reassess { run, .. } => {
+            store.permit("read", scope)?;
+            store.permit("evaluate", scope)?;
+            let install = load()?;
+            ensure!(
+                store.run_scope(run.as_str())? == scope,
+                "wrong review source"
+            );
+            let r = store.load(run.as_str())?;
+            commission = Some((r, install));
+            None
+        }
+        Action::Evaluate {
+            experiment,
+            evaluation,
+            ..
+        } => {
+            store.permit("resume", scope)?;
+            assessment::permit(store, experiment, evaluation.as_str(), &load()?)?;
+            None
+        }
         Action::Start { input, key, .. } => Some(planning::prepare_input(
             input.clone(),
             key.clone(),
@@ -347,13 +434,20 @@ fn accept(
     for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event)?;
     }
-    let references = decision::apply(
-        &tx,
-        &cmd.request,
-        prepared.as_ref(),
-        effect,
-        (&owner, &cmd.command_id),
-    )?;
+    let references = if let Some((r, install)) = commission {
+        for action in ["read", "evaluate"] {
+            crate::governance::authorize(&tx, &store.history, action, scope)?;
+        }
+        assessment::commission(&tx, &cmd.request, &r, &install, store.history.actor())?
+    } else {
+        decision::apply(
+            &tx,
+            &cmd.request,
+            prepared.as_ref(),
+            effect,
+            (&owner, &cmd.command_id),
+        )?
+    };
     let result = json!({"schema":"receipt/1","command_id":cmd.command_id,"fingerprint":sha,"references":references});
     let bytes = commands::canonical(&result)?;
     ensure!(bytes.len() <= commands::FRAME, "receipt_too_large");
@@ -428,8 +522,18 @@ fn deliver(
             return Err(err);
         }
     };
-    if new && let Action::Resume { experiment, steps } = cmd.request {
+    let resume = match cmd.request {
+        Action::Resume { experiment, steps } => Some((experiment, steps, None)),
+        Action::Evaluate {
+            experiment,
+            evaluation,
+            steps,
+        } => Some((experiment, steps, Some(evaluation))),
+        _ => None,
+    };
+    if new && let Some((experiment, steps, evaluation)) = resume {
         let launch = crate::runtime::Resume {
+            evaluation,
             actor: store.history.actor().into(),
             experiment,
             steps,
@@ -565,6 +669,7 @@ mod tests {
         };
         let d = Definition {
             pins: Pins {
+                evaluation: None,
                 preservation: None,
                 admission: None,
                 inference: None,
@@ -635,6 +740,7 @@ mod tests {
         store.history.commit(tx, "fixture.start").unwrap();
         let e = serde_json::from_value(refs["experiment"].clone()).unwrap();
         let r = Record {
+            review: None,
             schema: "record/3".into(),
             run: refs["runs"][0].as_str().unwrap().into(),
             command: cmd.as_str().into(),

@@ -1,0 +1,258 @@
+"""Authenticated assessment, protected publication and independent review."""
+import json
+import os
+import sqlite3
+import subprocess
+import time
+import unittest
+from contextlib import closing
+
+import test_methods as fixture
+
+
+class Evaluations(unittest.TestCase):
+    setUp = fixture.Methods.setUp
+    tearDown = fixture.Methods.tearDown
+    bind = fixture.Methods.bind
+    cli = fixture.Methods.cli
+
+    @classmethod
+    def setUpClass(cls):
+        fixture.Methods.setUpClass.__func__(cls)
+        # A separate target directory keeps the original role bytes frozen.
+        build = fixture.ROOT / "target" / "review-fixture"
+        subprocess.run(["cargo", "build", "--manifest-path", "tests/fixture/Cargo.toml",
+                        "--target-dir", build, "--release", "--target", "wasm32-unknown-unknown",
+                        "--locked", "--offline", "--features", "review"], cwd=fixture.ROOT,
+                       env=dict(os.environ, FIXTURE_CANARY=str(cls.canary),
+                                FIXTURE_ENDPOINT="127.0.0.1:%s" % cls.endpoint.getsockname()[1]),
+                       check=True)
+        cls.second = build / "wasm32-unknown-unknown/release/method_fixture.wasm"
+
+    @classmethod
+    def tearDownClass(cls):
+        fixture.Methods.tearDownClass.__func__(cls)
+
+    def prepare(self, fault=None, missing=False):
+        jobs = [fixture.task("left", {"out": [1]}), fixture.task("right", {"out": [2]})]
+        keys = fixture.keys(left=[[1]], right=[[2]])
+        if missing:
+            del keys["digests"]["right"]
+        self.inputs = [fixture.save(self.root / "plan", fixture.fixture(jobs, fault=fault)),
+                       "--key", fixture.save(self.root / "key", keys)]
+        self.scope = self.cli("plan", *self.inputs)["evaluation_scope"]
+        self.original = self.profile.read_bytes()
+
+    def approve(self, **overrides):
+        p = json.loads(self.original)
+        module = dict(file=str(self.second), sha256=fixture.sha(self.second.read_bytes()))
+        self.assertNotEqual(p["roles"]["assessor"]["sha256"], module["sha256"])
+        p["roles"].update(assessor=module, checker=module)
+        proof = self.root / "review"
+        proof.write_bytes(b"bounded synthetic fixture comparison")
+        policy = dict(revision="direct.2", criterion="fixture.1", scope="submission",
+                      scope_sha=self.scope, rule="latest_checked", issuer="reviewer",
+                      limitations="Synthetic data only", evidence_sha=fixture.sha(proof.read_bytes()),
+                      expires=int(time.time())+600, assessor_sha=module["sha256"],
+                      checker_sha=module["sha256"], checker_key=True)
+        p["evaluation"] = dict(file=str(proof), approval=policy | overrides)
+        fixture.save(self.profile, p)
+        return p
+
+    def start(self, steps=4):
+        refs = self.cli("experiment", "start", *self.inputs)["references"]
+        self.e, self.run = refs["experiment"], refs["runs"][0]
+        self.action("resume", "--steps", str(steps))
+        return self.show()
+
+    def action(self, name, *args, **options):
+        return self.cli("experiment", name, self.e, *args, **options)
+
+    def show(self):
+        return self.action("show")
+
+    def commission(self, prior, kind, ok=True, *more):
+        result = self.action("reassess", self.run, "--previous", prior["id"],
+                             "--target", prior["target"], "--kind", kind, "--funding", "audit",
+                             "--reason", "compare sealed digests", *more, ok=ok)
+        if result:
+            return result["references"]["evaluation"]
+
+    def test_correct_repeat_explore_and_preserve(self):
+        self.prepare(fault="misgrade")
+        before = self.start()
+        first, = before["evaluations"]
+        self.assertEqual(first["outcome"], "disputed")
+        self.assertEqual({a["limitation"] for a in before["assessments"]}, {"checker_disagreement"})
+        self.assertEqual(before["credited_tasks"], [])
+        self.assertEqual(before["runs"][0]["state"], "completed")
+        report = self.action("evaluation-report", first["id"])
+        self.assertFalse(report["events"][-1]["agrees"])
+        original = self.cli("show", self.run)["record_sha"]
+        self.action("charge", before["operations"][0]["id"], "--unit", "ticks", "--amount", "11",
+                    "--report-id", "unrelated")
+        self.action("conclude", "--findings", "original comparison")
+        self.commission(first, "correction", False)
+        self.approve(corrects=first["method_sha"])
+        self.commission(dict(first, target="0"*64), "correction", False)
+        args = [first, "correction", True, "--command-id", "a"*32]
+        second = self.commission(*args)
+        self.assertEqual(second, self.commission(*args))
+        self.commission(first, "correction", False)
+        self.action("evaluate", second, "--steps", "1")
+        self.assertEqual(self.show()["activities"][-1]["state"], "finalizing")
+        cmd = ["evaluate", second, "--command-id", "b"*32]
+        self.assertEqual(self.action(*cmd), self.action(*cmd))
+        revised = self.show()
+        self.assertEqual(len(revised["credited_tasks"]), 2)
+        self.assertEqual(revised["assessments"][:2], before["assessments"])
+        self.assertEqual(revised["evaluations"][0], first)
+        self.assertEqual(revised["result_revisions"][:2], before["result_revisions"])
+        for new, old in zip(revised["result_revisions"][2:], before["result_revisions"]):
+            self.assertEqual(new["predecessor"], old["id"])
+            self.assertEqual(new["target"], old["target"])
+            self.assertEqual(new["perspective"], "retrospective")
+        self.assertEqual(revised["activities"][-1]["funding"], "audit")
+        self.assertEqual(revised["evaluations"][-1]["input_sha"], first["input_sha"])
+        self.assertNotEqual(revised["evaluations"][-1]["method_sha"], first["method_sha"])
+        self.assertEqual(self.action("evaluation-report", first["id"]), report)
+        self.assertEqual(self.action("evaluation-report", second)["inputs"], report["inputs"])
+        self.assertEqual([j["verdict"] for j in report["judgments"]], ["inconclusive"]*2)
+        self.assertEqual(report["qualification"], "unverified")
+        self.assertEqual(self.action("evaluation-report", second)["qualification"], "operator_evidence")
+        self.approve()
+        repeat = self.commission(revised["evaluations"][-1], "repeat")
+        self.action("evaluate", repeat)
+        prior = self.show()["evaluations"][-1]
+        self.approve(criterion="new.1", corrects=prior["method_sha"])
+        self.commission(prior, "correction", False)
+        self.approve(criterion="new.1")
+        self.commission(prior, "repeat", False)
+        exploratory = self.commission(prior, "exploratory")
+        self.action("evaluate", exploratory)
+        after = self.show()
+        self.assertEqual(after["result_revisions"][-1]["perspective"], "exploratory")
+        self.assertEqual(after["runs"], before["runs"])
+        self.assertEqual(after["attempts"], before["attempts"])
+        self.assertEqual(after["credited_tasks"], revised["credited_tasks"])
+        self.assertEqual([o["action"] for o in after["operations"]], ["execute"]+["assess","check"]*4)
+        self.assertEqual(after["accounting"], "outstanding")
+        self.assertEqual(after["findings"], "original comparison")
+        self.assertEqual(after["state"], "concluded")
+        self.assertEqual(self.cli("show", self.run)["record_sha"], original)
+        self.assertTrue(all(a["state"] == "closed" for a in after["assignments"]))
+        self.cli("integrity")
+
+    def test_swapped_attempts_under_valid_manifest_rejected(self):
+        self.prepare(fault="swap")
+        self.approve(scope="attempts")
+        state = self.start()
+        self.assertEqual(len(state["assessment_targets"]), 2)
+        self.assertEqual(state["operations"][-1]["state"], "failed")
+        self.assertEqual(state["runs"][0]["state"], "completed")
+        self.assertEqual(state["assessments"], [])
+        self.assertEqual(state["operations"][-1]["action"], "assess")
+        self.assertEqual(self.cli("show", self.run)["failure"]["reason"], "invalid_reply")
+
+    def test_exact_attempt_keys_and_inconclusive(self):
+        self.prepare(missing=True)
+        self.approve(scope="attempts")
+        state = self.start()
+        self.assertEqual([a["verdict"] for a in state["assessments"]], ["pass", "inconclusive"])
+        self.assertEqual(len(state["credited_tasks"]), 1)
+        first, second = state["assessments"]
+        with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE assessments SET task=? WHERE id=?", (second["task"],first["id"]))
+            db.rollback()
+        self.cli("integrity")
+
+    def test_scoped_run_and_evidence_loss(self):
+        self.prepare()
+        self.approve(scope="run")
+        state = self.start()
+        finding, = state["assessments"]
+        self.assertIsNone(finding["task"])
+        self.assertEqual(finding["verdict"], "pass")
+        self.assertEqual(state["credited_tasks"], [])
+        prior, = state["evaluations"]
+        second = self.commission(prior, "repeat")
+        root = self.home / "published" / self.run
+        item = next((root / "objects").iterdir())
+        item.rename(self.root / "removed")
+        self.action("evaluate", second)
+        after = self.show()
+        self.assertEqual(state["operations"], after["operations"])
+        self.assertEqual(after["assessments"][-1]["verdict"], "inconclusive")
+        self.assertEqual(after["assessments"][-1]["limitation"], "evidence_unavailable")
+        self.assertEqual(after["runs"], state["runs"])
+        self.assertEqual(self.action("evaluation-report", second)["events"], [])
+
+    def test_approval_freeze_and_report_tamper(self):
+        self.prepare()
+        first, = self.start()["evaluations"]
+        self.approve(scope_sha="f"*64)
+        self.commission(first, "exploratory", False)
+        self.approve(expires=1)
+        self.commission(first, "exploratory", False)
+        self.approve()
+        (self.root / "review").write_bytes(b"different evidence")
+        self.commission(first, "exploratory", False)
+        profile = self.approve()
+        second = self.commission(first, "exploratory")
+        self.approve(revision="changed")
+        self.action("evaluate", second, ok=False)
+        self.assertEqual(len(self.show()["operations"]), 3)
+        fixture.save(self.profile, profile)
+        self.action("evaluate", second)
+        path = self.home / "reports" / (second + ".json")
+        path.rename(self.root / "authentic")
+        path.write_bytes(b"{}")
+        self.action("evaluation-report", second, ok=False)
+        self.assertEqual(self.show()["evaluations"][0], first)
+
+    def test_evaluation_cannot_draw_new_money_from_a_different_installation(self):
+        self.prepare()
+        profile = json.loads(self.original)
+        profile["admission"] = dict(limits=dict(admissions=dict(total=3, activity=2, assignment=1)))
+        fixture.save(self.profile, profile)
+        before = self.start()
+        first, = before["evaluations"]
+        self.approve()
+        self.commission(first, "exploratory", False)
+        after = self.show()
+        for key in ("activities", "operations", "assignments", "assessments", "balances", "charges"):
+            self.assertEqual(before[key], after[key])
+
+    def test_cancel_review_preserves_source_and_returns_unused_share(self):
+        self.prepare()
+        before = self.start()
+        self.approve()
+        second = self.commission(before["evaluations"][0], "exploratory")
+        self.action("evaluate", second, "--steps", "1")
+        self.action("cancel")
+        after = self.show()
+        self.assertEqual(after["activities"][-1]["state"], "cancelled")
+        self.assertEqual(after["attempts"], before["attempts"])
+        self.assertEqual(after["assessments"], before["assessments"])
+        self.assertEqual(after["evaluations"][0], before["evaluations"][0])
+        self.assertEqual(after["operations"][-1]["action"], "assess")
+        self.assertTrue(all(r["released_by"] for r in after["reservations"]))
+        self.action("evaluate", second, ok=False)
+        self.cli("integrity")
+
+    def test_conflicting_report_is_never_selected(self):
+        self.prepare()
+        state = self.start(3)
+        ev, = state["evaluations"]
+        folder = self.home / "reports"
+        folder.mkdir(exist_ok=True)
+        (folder / (ev["id"]+".json")).write_bytes(b"wrong")
+        self.action("resume")
+        after = self.show()
+        self.assertEqual(after["activities"][-1]["reason"], "report_publication_failed")
+        self.assertEqual(after["result_revisions"], [])
+        self.assertIsNone(after["evaluations"][0]["report_sha"])
+        self.assertEqual(after["runs"][0]["state"], "completed")
+        self.assertEqual(len(after["operations"]), 3)

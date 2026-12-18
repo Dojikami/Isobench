@@ -132,9 +132,10 @@ pub fn apply(
             let (planned,data,wf,ef):(String,Vec<u8>,String,String)=tx.query_row(
                 "SELECT x.planned,p.frozen,p.work_funding,p.evaluation_funding FROM executions x
                  JOIN planned_runs b ON b.id=x.planned JOIN plans p ON p.experiment=b.experiment AND p.revision=b.revision
-                 JOIN evaluations v ON v.source_run=x.id
+                 JOIN evaluations v ON v.source_run=x.id AND v.predecessor IS NULL
                  WHERE x.experiment=? AND x.id=? AND x.state NOT IN ('pending','running')
                  AND NOT EXISTS(SELECT 1 FROM activities WHERE id IN (x.activity,v.activity) AND state IN ('pending','running','finalizing'))
+                 AND NOT EXISTS(SELECT 1 FROM evaluations ev JOIN activities a ON a.id=ev.activity WHERE ev.source_run=x.id AND a.state IN ('pending','running','finalizing'))
                  AND NOT EXISTS(SELECT 1 FROM operations WHERE run=x.id AND reconciliation<>'resolved')
                  AND NOT EXISTS(SELECT 1 FROM executions WHERE predecessor=x.id)",
                 params![e.as_str(),run.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.context("retry_unavailable")?;
@@ -143,6 +144,15 @@ pub fn apply(
             let next = add_run(tx, e, &planned, Some(run), &d, (&wf, &ef), origin)?;
             bump(tx, e)?;
             Ok(json!({"experiment":e,"planned":planned,"run":next,"predecessor":run}))
+        }
+        Action::Reassess { .. } => bail!("evaluation approval required"),
+        Action::Evaluate {
+            experiment,
+            evaluation,
+            steps,
+        } => {
+            ensure!((1..=2).contains(steps), "invalid_steps");
+            Ok(json!({"experiment":experiment,"evaluation":evaluation,"accepted_steps":steps}))
         }
         Action::Resume {
             experiment: e,
@@ -162,7 +172,7 @@ pub fn apply(
             tx.execute("UPDATE activities SET revision=revision+1,state='cancelled',reason='owner_cancelled' WHERE experiment=? AND state IN ('pending','running','finalizing')",[e.as_str()])?;
             tx.execute("UPDATE planned_tasks SET disposition='cancelled' WHERE disposition='pending' AND run IN (SELECT id FROM executions WHERE experiment=?)",[e.as_str()])?;
             tx.execute("UPDATE publications SET state='cancelled' WHERE state='pending' AND run IN (SELECT id FROM executions WHERE experiment=?)",[e.as_str()])?;
-            tx.execute("UPDATE evaluations SET gap='owner_cancelled' WHERE experiment=? AND activity IN (SELECT id FROM activities WHERE state='cancelled')",[e.as_str()])?;
+            tx.execute("UPDATE evaluations SET gap='owner_cancelled',pending=NULL WHERE experiment=? AND activity IN (SELECT id FROM activities WHERE state='cancelled')",[e.as_str()])?;
             let mut stmt=tx.prepare("SELECT DISTINCT b.scope FROM balances b WHERE experiment=? AND level='activity' AND settled=0")?;
             for activity in stmt.query_map([e.as_str()], |r| r.get::<_, String>(0))? {
                 crate::admission::activity_end(tx, &activity?)?;

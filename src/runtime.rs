@@ -42,6 +42,7 @@ pub struct Runtime {
 // connection or transaction on any transport, pipe or workload thread.
 pub type Writer<'a> = RefCell<&'a mut Store>;
 pub struct Resume {
+    pub evaluation: Option<wire::commands::EvaluationId>,
     pub actor: String,
     pub experiment: wire::commands::ExperimentId,
     pub installation: crate::Installation,
@@ -51,16 +52,29 @@ impl Resume {
     pub async fn run(self, writer: &Writer<'_>) -> Result<()> {
         // Disposable interface checks never run on the resident writer.
         let installation = self.installation;
+        let review = self.evaluation.is_some();
         let install = thread::Builder::new().spawn(move || {
-            installation.preflight()?;
+            if review {
+                for role in [wire::Role::Assessor, wire::Role::Checker] {
+                    supervision::inspect(&installation.code(role)?, &installation.pins.method)?;
+                }
+            } else {
+                installation.preflight()?;
+            }
             Ok(installation)
         })?;
         let install = wait(install, || Ok(()))
             .await
             .map_err(experiment::resume_error)?;
-        experiment::execution::drive(writer, &self.experiment, &install, self.steps)
-            .await
-            .map_err(experiment::resume_error)
+        experiment::execution::drive(
+            writer,
+            &self.experiment,
+            &install,
+            self.steps,
+            self.evaluation.as_ref().map(|id| id.as_str()),
+        )
+        .await
+        .map_err(experiment::resume_error)
     }
 }
 struct Task<'a> {
@@ -291,6 +305,7 @@ impl Store {
                     cli.action,
                     Command::Experiment {
                         action: experiment::Cli::Resume { .. }
+                            | experiment::Cli::Evaluate { .. }
                             | experiment::Cli::Cancel { .. }
                             | experiment::Cli::Show { .. }
                             | experiment::Cli::Obligations { .. }
@@ -355,7 +370,8 @@ impl Store {
                         Ok((
                             wire::commands::Command {
                                 request: wire::commands::Action::Cancel { .. }
-                                    | wire::commands::Action::Resume { .. },
+                                    | wire::commands::Action::Resume { .. }
+                                    | wire::commands::Action::Evaluate { .. },
                                 ..
                             },
                             _

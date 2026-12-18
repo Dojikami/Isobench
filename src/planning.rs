@@ -324,6 +324,10 @@ pub fn prepare_input(
     crate::governance::validate_definition(&input)?;
     let controller = crate::build()?;
     let pins = install.pins.clone();
+    if let Some(p) = &pins.evaluation {
+        p.current()?;
+        ensure!(p.corrects.is_none(), "unexpected evaluation correction");
+    }
     let desc = Description::for_installation(&pins, &controller)?;
     if input["schema"] == "workload/2" {
         ensure!(
@@ -346,7 +350,7 @@ pub fn prepare_input(
         install.preflight()?;
         validate(install, &d.plan)?;
         let fingerprint = digest(&d)?;
-        let preview = json!({"schema":"preview/1","preservation":d.pins.preservation.clone().unwrap_or_default(),"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":fingerprint,
+        let preview = json!({"schema":"preview/1","evaluation_scope":crate::evaluation::scope(&d.plan,&d.key)?,"preservation":d.pins.preservation.clone().unwrap_or_default(),"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":fingerprint,
             "deployment":"unqualified","qualification":"unverified","description":desc});
         return Ok(Prepared {
             definition: d,
@@ -423,7 +427,7 @@ pub fn prepare_input(
         .iter()
         .map(|(k, e)| Ok((k, digest(e)?)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    let preview = json!({"schema":"preview/1","preservation":pins.preservation.clone().unwrap_or_default(),"fingerprint":fingerprint,"deployment":"unqualified",
+    let preview = json!({"schema":"preview/1","evaluation_scope":crate::evaluation::scope(&plan,&key)?,"preservation":pins.preservation.clone().unwrap_or_default(),"fingerprint":fingerprint,"deployment":"unqualified",
         "description":desc,"method":plan.method,"tasks":plan.tasks.len(),"revisions":revisions,
         "request":resolution.request,"combinations":resolution.combinations,"reviews":resolution.reviews,
         "qualification":if resolution.reviews.is_empty(){"unverified"}else{"scoped_evidence_only"}});
@@ -441,6 +445,11 @@ pub fn prepare_input(
         selection: Some(selection),
     };
     definition.validate()?;
+    if definition.pins.evaluation.is_some() {
+        for (c, n) in definition.coordinates() {
+            definition.clone().at(c, n)?;
+        }
+    }
     ensure!(
         serde_json::to_vec(&definition)?.len() <= 2 * 1024 * 1024,
         "plan too large"
