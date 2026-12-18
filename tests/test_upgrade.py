@@ -1,9 +1,11 @@
 """Rehearse a verified upgrade with the pinned offline controller on synthetic stores."""
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 import test_inference
@@ -19,8 +21,12 @@ class Upgrade:
         self.original = os.environ.get(self.source)
         if not self.original:
             self.skipTest("supply pinned controller via " + self.source)
+        binary = Path(self.original)
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        self.addCleanup(lambda: self.assertEqual(hashlib.sha256(binary.read_bytes()).hexdigest(), digest))
         version = subprocess.check_output([self.original, "--version"], text=True).strip()
         self.assertEqual(version, self.version)
+        print(f"{self.source} {version} SHA-256 {digest}")
         with patch.object(test_inference, "BIN", self.original):
             super().setUp()
 

@@ -247,7 +247,18 @@ pub fn release(db: &Connection, op: &str, kind: &str, evidence: &str) -> Result<
     Ok(())
 }
 
-pub fn finish(db: &Connection, op: &str, ceased: bool, delegated: bool) -> Result<()> {
+// A parent may have both positions, or a historical release already on file.
+// Its cessation never establishes the availability of a child service.
+pub fn release_execution(db: &Connection, op: &str, evidence: &str) -> Result<()> {
+    db.execute(
+        "UPDATE reservations SET released_by=? WHERE operation=? AND released_by IS NULL
+         AND kind IN ('method','guest')",
+        params![evidence, op],
+    )?;
+    Ok(())
+}
+
+pub fn finish(db: &Connection, op: &str, execution_available: bool, delegated: bool) -> Result<()> {
     ensure!(
         db.execute(
             "UPDATE admissions SET delivery='finished' WHERE operation=? AND delivery<>'finished'",
@@ -255,11 +266,17 @@ pub fn finish(db: &Connection, op: &str, ceased: bool, delegated: bool) -> Resul
         )? == 1,
         "duplicate close"
     );
-    db.execute(
-        "UPDATE reservations SET released_by=?1 WHERE operation=?1 AND released_by IS NULL
-        AND (kind='method' OR (kind='guest' AND ?2) OR (kind IN ('inference','tool') AND ?3))",
-        params![op, ceased, delegated],
-    )?;
+    if execution_available {
+        release_execution(db, op, op)?;
+    }
+    if delegated {
+        // Outstanding service positions have already moved to their children.
+        db.execute(
+            "UPDATE reservations SET released_by=?1 WHERE operation=?1 AND released_by IS NULL
+             AND kind IN ('inference','tool')",
+            [op],
+        )?;
+    }
     funds::finish(db, op)
 }
 

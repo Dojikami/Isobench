@@ -518,6 +518,16 @@ async fn dispatch(
             json!({"phase":"dispatch","offer_sha":sha,"operation":op,"assignment":assignment,
             "parameters_sha":parameters}),
         )?;
+        // Persist the locally prepared parameters before discovery can yield.
+        // Only activation can bind offer_sha and authorize a service effect.
+        ensure!(
+            tx.execute(
+                "UPDATE inference_details SET parameters_sha=?
+            WHERE operation=? AND parameters_sha IS NULL AND offer_sha IS NULL AND outcome IS NULL",
+                params![parameters, op]
+            )? == 1,
+            "no reservation"
+        );
         let permitted = decision.require().is_ok();
         store
             .history
@@ -587,9 +597,9 @@ async fn dispatch(
         }
         activate(&tx, assignment, op, &r.run, scope)?;
         {
-            ensure!(tx.execute("UPDATE inference_details SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
-        WHERE operation=? AND outcome IS NULL AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
-        params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
+            ensure!(tx.execute("UPDATE inference_details SET offer_sha=?,expires=?,max_tokens=?
+        WHERE operation=? AND parameters_sha=? AND outcome IS NULL AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
+        params![sha,expires,max_tokens.as_i64(),op,parameters,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
         }
         cursor.commit(&tx, op)?;
         store

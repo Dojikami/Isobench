@@ -113,7 +113,7 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         if not node or not harness.exists():
             self.skipTest("requires Node and the portable harness build")
         bridge = Path(__file__).resolve().parents[1] / "adapters" / "workload.mjs"
-        fixture = self.root / "guest.mjs"
+        fixture = self.guest_path = self.root / "guest.mjs"
         script = bridge.read_text()
         if disconnect:
             script = script.replace("const result = api.turn()", "process.exit(7); const result = api.turn()")
@@ -123,34 +123,66 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.binding["workload"] = dict(program=node, harness=str(harness), bridge=str(fixture),
             dependencies=[str(self.module)], args=[str(fixture),str(harness),sha(harness),
                                                    str(self.module),sha(self.module)])
-        # A pinned status-only test provider, separate from the guest.
+        self.pin_observer()
+
+    def pin_observer(self):
+        # A pinned status-only test provider, separate from the executor.
         self.report = self.root / "fact.json"
         self.binding["observer"] = dict(program=sys.executable, dependencies=[],
             args=["-I","-B","-c","import sys;sys.stdin.readline();print(open(sys.argv[1]).read())",str(self.report)])
 
     def confirm(self, terminal):
         before = self.show()
+        record = self.cli("show", self.run_id)
         parent = before["operations"][0]
+        held = [r for r in before["reservations"] if r["operation"] == parent["id"]
+                and r["kind"] in ("method", "guest")]
+        expected = {"method", "guest"} if hasattr(self, "guest_path") else {"method"}
+        self.assertEqual({r["kind"] for r in held}, expected)
+        self.assertTrue(all(r["released_by"] is None for r in held))
         self.assertEqual((before["assignments"][0]["state"],parent["reconciliation"]), ("closing","unresolved"))
         args = ["experiment","reconcile",self.e,parent["id"]]
         fact = dict(schema="execution.ceased/1", operation=parent["id"], assignment=parent["assignment"],
                     request_sha=parent["request_sha"], ownership=1, run=self.run_id,
                     source_sha="7"*64, terminal=terminal)
-        for bad in (dict(operation="1"*32), dict(assignment="2"*32),dict(request_sha="0"*64),
-                    dict(ownership=2),dict(terminal="completed" if terminal!="completed" else "failed")):
+        self.report.write_text(json.dumps(fact))
+        changed = json.loads(self.profile.read_bytes())
+        changed["observer"]["args"].append("different")
+        self.profile.write_text(json.dumps(changed))
+        self.cli(*args, error="installation_changed")
+        self.profile.write_text(json.dumps(self.binding))
+        invalid = "failed" if parent["state"] == "completed" else "running"
+        for bad in (dict(operation="1"*32), dict(assignment="2"*32), dict(request_sha="0"*64),
+                    dict(ownership=2), dict(run="3"*32), dict(source_sha="bad"), dict(terminal=invalid)):
             self.report.write_text(json.dumps(dict(fact, **bad)))
             self.cli(*args, error="invalid execution evidence")
-        self.assertEqual(self.show()["execution_evidence"], [])
+        rejected = self.show()
+        self.assertEqual(rejected["execution_evidence"], [])
+        self.assertEqual(before["reservations"], rejected["reservations"])
         self.report.write_text(json.dumps(fact))
         args += ["--command-id", "8"*32]
-        self.assertEqual(self.cli(*args), self.cli(*args))
+        receipt = self.cli(*args)
+        self.report.unlink()
+        self.assertEqual(receipt, self.cli(*args))
         self.cli(*args[:-2], error="reconciliation_unavailable")
         after = self.show()
         self.assertEqual(after["assignments"][0]["state"], "closed")
-        self.assertEqual(len(after["execution_evidence"]), 1)
-        for key in ("runs","activities","agent_calls","inference_budget","tool_budget"):
-            self.assertEqual(before[key], after[key])
+        evidence, = after["execution_evidence"]
+        self.assertEqual((evidence["operation"], evidence["terminal"]), (parent["id"], terminal))
+        self.assertEqual(evidence["source_sha"], fact["source_sha"])
+        self.assertEqual(after["operations"][0]["state"], terminal)
+        self.assertEqual(after["operations"][0]["reconciliation"], "resolved")
+        self.assertEqual(after["operations"][1:], before["operations"][1:])
+        self.assertEqual(after["assignments"][1:], before["assignments"][1:])
+        self.assertEqual(after["reservations"], [
+            dict(r, released_by=evidence["report_sha"]) if r in held else r
+            for r in before["reservations"]])
+        self.assertEqual(record, self.cli("show", self.run_id))
+        for key in ("runs", "activities", "tasks", "attempts", "agent_calls", "inference_calls",
+                    "inference_budget", "tool_budget", "balances", "charges", "obligations"):
+            self.assertEqual(before[key], after[key], key)
         self.cli("integrity")
+        return fact
 
     def test_guest_clock_and_independent_cessation(self):
         self.guest(skew=1)
@@ -162,7 +194,7 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         record = self.cli("show", self.run_id)
         # Retire the launcher and both service bindings. Only the original
         # read-only observer can attest to cessation.
-        (self.root / "guest.mjs").unlink()
+        self.guest_path.unlink()
         for key in ("workload", "inference", "tool"):
             del self.binding[key]
         self.profile.write_text(json.dumps(self.binding))
@@ -177,7 +209,20 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.assertFalse(self.server.requests)
         self.confirm("failed")
 
+    def test_guest_loss_then_verified_success(self):
+        self.guest(disconnect=True)
+        self.start()
+        self.cli(*self.run_agent)
+        self.assertEqual(self.show()["runs"][0]["state"], "failed")
+        self.confirm("completed")
+
     def test_guest_cancellation_and_late_cessation_keep_child(self):
+        self.cancel_guest("cancelled")
+
+    def test_guest_cancellation_then_verified_success_keeps_child(self):
+        self.cancel_guest("completed")
+
+    def cancel_guest(self, terminal):
         self.guest(skew=4102444800000)
         self.start()
         self.server.release.clear()
@@ -186,13 +231,57 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.cli("experiment","cancel",self.e)
         self.server.release.set()
         self.assertEqual(client.wait(8),0)
-        self.confirm("cancelled")
+        self.confirm(terminal)
         view = self.show()
         self.assertEqual(view["runs"][0]["state"],"cancelled")
         self.assertEqual(view["inference_budget"]["committed"],1)
         self.assertEqual(view["inference_calls"][0]["slot"],"held")
         self.assertEqual(len(view["unresolved_operations"]),1)
         self.assertEqual(len(self.server.requests),1)
+
+    def test_local_method_capacity_waits_for_cessation(self):
+        self.pin_observer()
+        # Cancel after local activation but before the chat offer is accepted.
+        # No uncertain service commitment should be needed to hold a method.
+        self.start()
+        pending = self.e, self.run_id, self.run_agent
+        self.server.accept.clear()
+        for position in range(1, 9):
+            self.start()
+            self.server.discovered.clear()
+            client = self.background(*self.run_agent)
+            self.assertTrue(self.server.discovered.wait(8))
+            if position == 8:
+                self.cli(*pending[2], error="method_capacity_unavailable")
+                self.assertIsNone(client.poll())
+            self.cli("experiment", "cancel", self.e)
+            self.assertEqual(client.wait(8), 0)
+            view = self.show()
+            self.assertEqual(view["inference_budget"]["committed"], 0)
+            held, = [r for r in view["reservations"] if r["released_by"] is None]
+            self.assertEqual((held["kind"], held["position"]), ("method", position))
+            if position == 7:
+                peer = self.e, self.run_id, view["operations"][0]
+        self.stop()
+        self.serve()
+        self.cli(*pending[2], error="method_capacity_unavailable")
+        refused = self.cli("experiment", "show", pending[0])
+        for key in ("assignments", "reservations", "charges"):
+            self.assertEqual(refused[key], [])
+        self.assertFalse(self.server.requests)
+        fact = self.confirm("completed")
+        # Even a correctly addressed report cannot reuse another parent's source.
+        experiment, run, op = peer
+        fact.update(run=run, operation=op["id"], assignment=op["assignment"], request_sha=op["request_sha"])
+        self.report.write_text(json.dumps(fact))
+        self.cli("experiment", "reconcile", experiment, op["id"], error="execution_evidence_conflict")
+        self.e, self.run_id, self.run_agent = pending
+        self.server.accept.set()
+        self.cli(*self.run_agent)
+        slot, = [r for r in self.show()["reservations"] if r["kind"] == "method"]
+        self.assertEqual(slot["position"], 8)
+        self.assertEqual(slot["released_by"], slot["operation"])
+        self.cli("integrity")
 
     def test_interrupted_intent_is_held_and_pinned_after_import(self):
         self.start()
@@ -229,6 +318,8 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.assertEqual(view["tool_budget"]["consumed"],1)
         self.assertEqual(view["inference_calls"][0]["operation"], current["latest_call"])
         self.assertEqual(view["assignments"][0]["state"],"closing")
+        method, = [r for r in view["reservations"] if r["kind"] == "method"]
+        self.assertIsNone(method["released_by"])
         self.assertEqual(len(self.server.requests),1)
         self.assertEqual(log.read_bytes(),snapshot)
         self.assertEqual(witness.read_bytes(),proof[:-13]+b"!")

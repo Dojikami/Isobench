@@ -200,6 +200,7 @@ pub fn transition(
             _ => ("completed", "reply_recorded"),
         };
         let live = role == Role::Executor && r.definition.pins.inference.is_some();
+        let delegated = live && r.definition.pins.tool.is_some();
         let resolved = if !live {
             // Before activation a local role cannot run. After activation
             // only the verified supervisor result proves the child ended.
@@ -208,7 +209,7 @@ pub fn transition(
                 [op],
                 |row| row.get::<_, bool>(0),
             )?
-        } else if r.definition.pins.tool.is_some() {
+        } else if delegated {
             executor_ceased
         } else {
             crate::inference::settle(
@@ -234,7 +235,7 @@ pub fn transition(
             )? == 1,
             "operation_closed"
         );
-        if live && r.definition.pins.tool.is_some() {
+        if delegated {
             crate::inference::agent::finish_assignment(tx, op, resolved, reason)?;
         } else {
             tx.execute("UPDATE assignments SET state=?,revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![assignment,reason,op])?;
@@ -321,7 +322,24 @@ pub fn transition(
             }
             _ => bail!("unsupported operation transition"),
         }
-        crate::admission::finish(tx, op, resolved, live && r.definition.pins.tool.is_some())?;
+        // A direct service offer follows the verified local preparation wait.
+        // A lost remote reply alone cannot keep that local position occupied.
+        let execution_available = if live && !delegated {
+            // Ordinary synchronous failures also follow a confirmed wait.
+            !matches!(
+                event,
+                Event::Failure {
+                    reason: Failure::Interrupted | Failure::Cancelled | Failure::Unconfirmed
+                }
+            ) || tx.query_row(
+                "SELECT parameters_sha IS NOT NULL FROM inference_details WHERE operation=?",
+                [op],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            resolved
+        };
+        crate::admission::finish(tx, op, execution_available, delegated)?;
     }
     decision::bump(tx, &w.experiment)
 }
@@ -633,7 +651,56 @@ mod tests {
         transition(&tx, &record, store.history.actor(), false)?;
         assert!(tx.query_row("SELECT o.state='unconfirmed' AND o.reconciliation='unresolved'
             AND a.state='closing' AND x.state='failed' FROM operations o JOIN assignments a ON a.id=o.assignment
-            JOIN executions x ON x.id=o.run WHERE o.id=?", [op],|r|r.get::<_,bool>(0))?);
+            JOIN executions x ON x.id=o.run WHERE o.id=?", [&op],|r|r.get::<_,bool>(0))?);
+        assert!(tx.query_row(
+            "SELECT released_by IS NULL FROM reservations WHERE operation=? AND kind='method'",
+            [&op],
+            |row| row.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_preparation_retains_only_the_local_method() -> Result<()> {
+        let (_dir, mut store, e, mut record) = super::super::tests::pending();
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        let op = id();
+        record.definition.pins.inference = Some(crate::installation::Inference {
+            adapter_sha: "a".repeat(64),
+            destination: "fixture".into(),
+            model: "fixture".into(),
+            requests: 1,
+            max_tokens: 64,
+            timeout_ms: 5000,
+        });
+        record.definition.plan.config = json!({"limit":{"value":64}});
+        tx.execute(
+            "INSERT INTO balances(scope,unit,experiment,level,allocated,destination)
+            VALUES(?1,'requests',?1,'experiment',1,'fixture')",
+            [e.as_str()],
+        )?;
+        record.log.push(Event::Start {
+            role: Role::Executor,
+            operation: op.clone(),
+            request_sha: "c".repeat(64),
+        });
+        let caller = store.history.actor();
+        transition(&tx, &record, caller, false)?;
+        record.log.push(Event::Failure {
+            reason: Failure::Interrupted,
+        });
+        transition(&tx, &record, caller, false)?;
+        let held: String = tx.query_row(
+            "SELECT group_concat(kind) FROM reservations WHERE operation=? AND released_by IS NULL",
+            [&op],
+            |row| row.get(0),
+        )?;
+        assert_eq!(held, "method");
+        assert!(tx.query_row(
+            "SELECT committed=0 AND consumed=0 FROM balances WHERE unit='requests' AND scope=?",
+            [e.as_str()],
+            |row| row.get::<_, bool>(0),
+        )?);
         Ok(())
     }
 

@@ -134,7 +134,8 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                 && crate::catalog::sha(&fact.source_sha)
                 && match state.as_str() {
                     "completed" => fact.terminal == "completed",
-                    "unconfirmed" => matches!(fact.terminal.as_str(), "failed" | "cancelled"),
+                    "unconfirmed" =>
+                        matches!(fact.terminal.as_str(), "completed" | "failed" | "cancelled"),
                     _ => false,
                 },
             "invalid execution evidence"
@@ -408,7 +409,7 @@ impl Evidence {
                     )? == 1,
                     "stale assignment"
                 );
-                tx.execute("UPDATE reservations SET released_by=? WHERE operation=? AND kind='guest' AND released_by IS NULL",params![self.digest,op])?;
+                crate::admission::release_execution(tx, op, &self.digest)?;
                 return Ok((
                     json!({"experiment":e,"operation":op,"terminal":r.terminal,
                     "reconciliation":"resolved","report_sha":self.digest}),

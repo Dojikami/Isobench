@@ -276,14 +276,14 @@ async fn drive(
             let (sender, check) = std::sync::mpsc::channel::<()>();
             let mut stop = Some(sender);
             let worker = std::thread::Builder::new().spawn(move || {
-                supervision::launch_checked(&code, &req, &scope, || {
+                Ok(supervision::launch_checked(&code, &req, &scope, || {
                     ensure!(
                         matches!(check.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
                             && governance::now()? < scope.expires,
                         supervision::Deadline
                     );
                     Ok(())
-                })
+                }))
             })?;
             let output = runtime::wait(worker, || {
                 if !inference::allowed(&writer.borrow(), &operation, false)? {
@@ -291,9 +291,31 @@ async fn drive(
                 }
                 Ok(())
             })
-            .await;
+            .await?;
+            // A cancelled run can finish before its preparation worker. Only
+            // a joined worker with a confirmed stop can return that position.
+            let uncertain = output
+                .as_ref()
+                .is_err_and(|e| e.is::<supervision::Unconfirmed>());
             if !writer.borrow().load(&r.run)?.verify()?.running() {
-                return experiment::query::summary(&writer.borrow(), &r.run);
+                let store = &mut **writer.borrow_mut();
+                if !uncertain {
+                    let tx = store
+                        .db
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    admission::release(&tx, &operation, "method", &operation)?;
+                    store.history.commit(tx, "preparation.ceased")?;
+                }
+                return experiment::query::summary(store, &r.run);
+            }
+            if uncertain {
+                writer.borrow_mut().advance(
+                    &mut r,
+                    Event::Failure {
+                        reason: Failure::Unconfirmed,
+                    },
+                )?;
+                continue;
             }
             if !inference::allowed(&writer.borrow(), &operation, false)? {
                 writer.borrow_mut().advance(

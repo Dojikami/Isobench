@@ -164,7 +164,8 @@ class Shared(Contention, ServiceFixture):
         self.assertEqual([r["state"] for r in view["runs"]], ["cancelled", "cancelled"])
         self.assertEqual(len(view["unresolved_operations"]), 2)
         self.assertEqual(balance(view, "tokens")["committed"], 128)
-        self.assertEqual(sum(r["released_by"] is None for r in view["reservations"]), 2)
+        self.assertEqual([r["kind"] for r in view["reservations"] if r["released_by"] is None],
+                         ["inference", "inference"])
         self.cli("integrity")
 
 
@@ -259,6 +260,9 @@ class Trajectories(Contention, AgentFixture):
             self.done(client)
         view = self.show()
         self.check_balances(view)
+        held = [r["position"] for r in view["reservations"]
+                if r["kind"] == "method" and r["released_by"] is None]
+        self.assertEqual(held, [1, 2])
         self.assertEqual(balance(view, "tokens")["committed"], 1536)
         self.assertEqual(balance(view, "calls")["consumed"], 2)
         self.assertEqual(balance(view, "usd_micros")["consumed"], 4)

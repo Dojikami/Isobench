@@ -64,6 +64,8 @@ class Agent(AgentFixture):
         ceased = last["event"] == "finished" and last["data"]["local_ceased"]
         self.assertEqual(parent["reconciliation"], "resolved" if ceased else "unresolved")
         self.assertEqual(view["assignments"][0]["state"], "closed" if ceased else "closing")
+        method, = [r for r in view["reservations"] if r["kind"] == "method" and r["operation"] == parent["id"]]
+        self.assertEqual(method["released_by"], parent["id"] if ceased else None)
         return [r for r in view["unresolved_operations"] if r["id"] != parent["id"]]
 
     def check_observations(self, count):

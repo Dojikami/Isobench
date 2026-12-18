@@ -63,7 +63,9 @@ class Contact(Resident, ServiceFixture):
         self.assertEqual(client.wait(4), 0)
         self.assertLess(measure("cancel_during_discovery", start), 3000)
         self.assertFalse(self.server.requests)
-        self.assertEqual(self.show()["inference_budget"]["committed"], 0)
+        view = self.show()
+        self.assertEqual(view["inference_budget"]["committed"], 0)
+        self.assertTrue(all(r["released_by"] for r in view["reservations"]))
 
     def test_revoke_and_restore_during_preparation(self):
         self.start()
