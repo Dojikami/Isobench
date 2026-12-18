@@ -8,8 +8,10 @@ references, reservations and every applicable unit. A failed check rolls back
 the entire issue. A resume receipt acknowledges the command. Inspect
 `experiment show EXP` to see what actually ran.
 
-The installation still has one writer and one active method operation. A
-separate allowance limits guest execution to one. A held inference position
+The [resident controller](implementation.md#concurrent-execution) owns the
+only writer. Up to eight local method operations can hold positions across
+runs. The offline path executes one at a time. A separate allowance limits
+guest execution to one. A held inference position
 cannot supply either allowance. A guest remains charged against that execution
 allowance until verified cessation. The allowance says nothing about physical
 VM cleanup or retirement. The operator still controls deployment.
@@ -123,21 +125,29 @@ output setting. It cannot independently establish provider limits or billing.
    `max_delay_ms` requirement. Installation changes invalidate the old match.
    Keep reviewed files and deployed components under trusted operator control.
 
-The default is exclusive use of one logical position per destination and
-service kind. Optional `inference` and `tool` pool settings each require
-1–1,024 positions and a sharing identifier. Use one stable destination for
-each resource within its kind. Distinct kinds must have independent physical
-capacity. Sharing requires an identical installation target, sharing group
-and capacity. The controller selects the lowest free position. A hold blocks
-only its position under compatible sharing. Exclusive use requires an empty
-pool. Older holds without a resource identity exclude the entire kind.
+Each service defaults to one exclusive logical position at its destination. Optional `inference` and `tool` pool settings each require
+1–1,024 positions and a sharing identifier. Use stable destination names.
+If different bindings describe the same physical capacity, give each a
+common identity in `admission.resources`. For example, set
+`"resources": {"chat-a": "device-1"}` in one profile and
+`"resources": {"chat-b": "device-1"}` in the other. Each key must be an
+installed service destination. Values cannot be keys in the same map.
+An omitted destination uses its own name. Never rename an occupied
+resource or change its aliases to evade a hold. The controller cannot
+discover an undeclared physical overlap.
+
+A match on destination or physical identity checks outstanding holds,
+including across service kinds. Sharing requires the same kind, physical
+identity, installation target, sharing group and capacity. The controller
+selects the lowest free position. A hold blocks only its position under
+compatible sharing. Exclusive use requires an empty pool. A historical
+service hold without an identity blocks new service reservations.
 
 A capacity refusal leaves work pending. Resume with a fresh command ID after
 verified release. The local probe covers module readiness only. Live
-occupancy comes from controller reservations. Multiple accounting positions
-allow admission beside unresolved holds. Concurrent live execution,
-physical inventory discovery, remote cleanup and provider guarantees are
-outside this qualification.
+occupancy comes from controller reservations. Compatible positions allow
+admission beside active work or unresolved holds. Physical inventory discovery, remote cleanup and
+provider guarantees remain outside this qualification.
 
 ## Trace a decision
 
@@ -145,7 +155,7 @@ Use `experiment show EXP` or `experiment obligations EXP`.
 
 | Projection | Interpretation |
 | --- | --- |
-| `admissions` | Operation, configuration, contract digest, review expiry, activity and plan revisions, delivery status. Local role issue stays pending until completion. Service activation records active delivery. |
+| `admissions` | Operation, configuration, contract digest, review expiry, activity and plan revisions, delivery status. Issue starts pending. Verified activation records active delivery for local roles and service assignments. Finished delivery can still have unresolved effects. |
 | `reservations` | One position per operation and resource kind. A null `released_by` means held. A delegated call borrows the parent position and inherits a hold on uncertain dispatch. |
 | `balances` | One row per funding scope and unit. `original − returned = allocated = available + committed + consumed`. Only experiment rows are additive across distinct experiments in the same unit. |
 | `charges` | Unique operation, unit and billable part with maximum, verified amount, final evidence reference, actor, activity, assignment, run and funding label. |

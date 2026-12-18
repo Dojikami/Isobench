@@ -1,6 +1,6 @@
 # Governed single-agent execution
 
-Isobench runs a serial agent within one registered experiment. The
+Each agent trajectory issues its calls in order. Separate trajectories can overlap. The
 [executor module](../methods/repair/src/lib.rs) owns the prompt, action
 grammar, context selection and stopping rule. The
 [supervisor](../src/inference/supervisor/allocation.rs) accepts a generation request, a
@@ -123,8 +123,9 @@ deadline. Each invocation has a separate operation ID, one-use challenge,
 body digest and local reservation. The supervisor checks these and the active
 permissions before sending a body. Only validated results reach the harness.
 
-During execution, `supervisor_allocation` identifies the parent, most recent
-call and last witnessed event. The `committed` total includes unused
+During execution, `supervisor_allocations` lists each live parent, its most
+recent call and last witnessed event. For a single allocation the same
+entry is available as `supervisor_allocation`. The `committed` total includes unused
 `delegated` shares and `in_flight` calls. Subtract consumed and committed
 from allocated to recover the available balance. Never subtract subsets twice. The controller imports all child records at the parent transition,
 including any call that still needs a status lookup. Authorization is indexed
@@ -150,9 +151,10 @@ of its application-level result.
   The controller reserves both service positions at issue. A denied or
   unavailable tool leaves the run pending before the first turn.
 - The resident controller serves controls on the same writer during waits.
-  A separate operation lock excludes competing recovery. Cancellation or
-  revocation can interrupt a wait. Wasm and publication still serialize
-  writes. Mandatory live stop bounds remain unsupported.
+  It protects live runs from competing recovery. The offline path uses a
+  separate operation lock. Cancellation or revocation interrupts preparation
+  and service waits. See [supervisor limits](implementation.md#concurrent-execution)
+  for storage, containment and contact loss. Mandatory live stop bounds remain unsupported.
 - Cancel with `experiment cancel EXP`. After a crash inspect the original
   command and resume with a new command ID and the original installation.
   A staged result can finish publication. Otherwise recovery interrupts
@@ -248,10 +250,12 @@ without a qualified source. No successor transfer is implemented.
 ### Stop and preserve evidence
 
 On cancellation, revocation or lease expiry, the local supervisor closes
-the pipe and allows up to 500 ms for cooperative tool shutdown before
-terminating the client. The adapter also watches for controller loss. It
-requests termination of the POSIX worker group, escalating after 200 ms
-if the direct child is still alive. Windows targets the direct worker.
+the pipe and allows up to 160 ms for cooperative tool shutdown before
+terminating the local tree. The adapter watches the pipe and kills its direct
+worker on disconnect. The supervisor owns the Windows job or Unix process
+group and checks for termination. A failed activation write skips the
+cooperative delay. A Windows adapter with a surviving descendant is stopped
+before reuse, including when the descendant redirected its output.
 Use an independent environment deadline and verify helper cessation,
 including across privilege and process-group boundaries. A stopped launcher,
 nonzero exit, deadline, missing journal or retired VM cannot settle an

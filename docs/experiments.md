@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 1000. The example uses a POSIX shell. On Windows
+private directory for schema 1100. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -48,7 +48,9 @@ controller dispatches work only on resume.
 ```
 
 The first step normally leaves one run completed and its workload activity
-finalizing. Resume processes eligible runs in creation order. An ordinary
+finalizing. Resume processes eligible runs in creation order, skipping
+coordinates already owned by a live invocation. See [concurrent execution](implementation.md#concurrent-execution)
+for overlapping resumes and capacity refusals. An ordinary
 successful run takes four steps for execution, publication, assessment and
 checker agreement. The default is 32 steps per command, with a maximum of
 256. Repeat with a **new command ID** while required deliverables remain.
@@ -69,7 +71,7 @@ findings, obligations and recovery history.
 | Run | One actual execution. A retry has a new ID, the same planned run and a predecessor. Execution completion is independent of task verdicts. |
 | Task attempt | A produced item establishes one attempt under this bounded handoff. A skip, blocked item or missing evidence cannot establish another attempt. Selection follows successful publication. |
 | Activity | A required deliverable, funding reference and lifecycle. A workload must publish its submission. Its dependent evaluation must record a checked assessment or a documented evidence gap. |
-| Assignment | The local supervisor's scope for one activity and ownership sequence. This release has one local supervisor and no transfers. |
+| Assignment | The local supervisor's scope for one activity and ownership sequence. Each concurrent assignment has one local supervisor. Ownership transfers are unavailable. |
 | Operation | One role invocation with an initiator, request digest, assignment, execution and reconciliation state, and zero or more task references. A batch call still has one ID. |
 
 A run can be `completed` while its workload activity is `finalizing`.

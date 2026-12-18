@@ -118,11 +118,51 @@ untrusted writes. These checks cannot defend against a compromised host.
 Explicit `integrity` and snapshot commands still perform full verification.
 Stop the service before upgrading, repairing or resolving an intent.
 
+### Concurrent execution
+
+Start the resident controller once. From separate clients, issue
+`experiment resume EXP --steps 1` with the correct installation profile and
+a distinct command ID per request. Use one experiment with several eligible
+runs or distinct experiments. Each resume advances one coordinate at a time.
+Repeated delivery of an accepted ID retrieves the receipt. A larger step
+count advances additional phases as work becomes eligible. No resume
+command implies a queue of future retries.
+
+The [controller loop](../src/runtime.rs) polls pending work on one
+thread. It restores the actor for each turn. Only that thread owns SQLite.
+Transport threads, module inspection and request preparation have no
+database access. An in-memory set prevents a live run being recovered by
+a peer. The database still checks ownership and activity revision,
+enforces one live role per run and reserves every position and budget
+in the same transaction. Eight local method positions bound admission.
+Each concurrent assignment gets a separate supervisor process. The same
+service supervisor may later serve a different assignment on new authority.
+Local assessment and checking use fresh processes. Only the resident
+experiment path admits overlapping runs. Calls within a trajectory stay
+ordered. There is no fairness or throughput guarantee.
+
+Use `experiment show EXP` to inspect each operation and assignment,
+`experiment obligations EXP` for unfinished work and `experiment cancel EXP`
+to cancel the experiment. Cancellation covers every running coordinate.
+A committed result or staged result takes precedence over a later request
+to cancel it. A refused reservation leaves that coordinate pending.
+When all coordinates are occupied, an additional resume can return
+`inference_in_progress`. A capacity or budget error can follow a command
+receipt. Inspect state and reuse the same ID for a receipt lookup.
+
+When SQLite reports a competing writer during execution, the controller
+defers one mutation, continues serving status and withholds renewals.
+Further mutations can return `controller_busy`. Sustained contention
+for three seconds invalidates the session. Publication, hashing and
+filesystem synchronization still run synchronously. The polling interval
+is four milliseconds when idle between active turns. It is not a bound on
+command latency. Verify the receipt after any loss of contact.
+
 ## State and failure handling
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 1000 and uses SQLite
+writes schema 1100 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -312,6 +352,41 @@ activity, plan, activation challenge, deadlines, remaining counts, destination
 and token ceiling. It serializes delivery with the stop fence. Controller
 loss ends admission. A supervised invocation may still be executing remotely.
 
+The [control channel](../src/inference/supervisor/control.rs) binds each
+offer to the protected installation owner and generation, controller nonce,
+supervisor process, assignment, operation, immutable request fingerprint
+and authority revision. Authentication depends on trusted local processes,
+private inherited handles and a protected installation. There is no
+cross-host supervisor transport. The supervisor journals acceptance with a
+challenge. The writer verifies the prefix, authorizes again and durably
+activates the reservation. It yields, checks again and sends the confirmation.
+A stop, wrong owner, expired challenge or mismatched revision prevents
+dispatch. Active supervisors request contact after 400 ms. Each renewal
+echoes a fresh challenge and ordered round. Its 1.5 second allowance starts
+at request time and cannot extend the original permission or budget.
+The local watchdog adds 200 ms for cleanup before exiting a stalled
+supervisor. Loss of the private controller pipe also has a 500 ms exit
+fallback. These are configured thresholds under a functioning local OS.
+
+The supervisor records requested, sent and locally checked settings.
+Effective local limits cover permitted calls and their reservations.
+A token request ceiling cannot certify the provider's output limit, cost,
+elapsed time or termination. Missing consumption keeps its commitment.
+The supervisor checks time and contact again after durable intent.
+A delegated activation write has at most 120 ms after the flush.
+The lock also covers storage and abort cleanup, so the total can be longer.
+Successful call observations include `admission_hold_us`.
+
+On Windows the [process owner](../supervision/src/tree.rs) starts the local
+adapter, harness or role suspended and attaches it to a non-inheritable
+kill-on-close job before resuming it. Tree termination requires an empty
+job and leader exit. A reusable adapter must have no other live job member
+when checked. The tool adapter drains at most 32,769 bytes to detect
+output over 32 KiB. It checks expiration and disconnect even if a worker
+blocks input or a descendant inherits output. The Unix process group
+fallback cannot guarantee containment of detached descendants. Process
+containment provides no filesystem, network or VM isolation.
+
 The [journal](../src/inference/supervisor/journal.rs) has a length-prefixed
 hash chain per parent. Its first two frames are pinned at activation. For
 each subsequent trajectory frame the supervisor flushes a matching digest
@@ -354,6 +429,35 @@ which a request may have escaped. An assignment challenge and a relative
 lease avoid depending on synchronized clocks for dispatch. An incomplete
 journal cannot prove the absence of a charge, even if the process exited.
 The corresponding allocation stays committed.
+
+### Journal acknowledgements
+
+Stop the resident controller and reconcile any busy runs first. As the
+installation owner, with the original checkpoint configuration, run
+
+```sh
+isobench --home DIR integrity
+isobench --home DIR integrity --acknowledge-journals
+isobench --home DIR integrity --journal-backup NEW_SIBLING_DIRECTORY
+isobench --home DIR integrity
+```
+
+The [acknowledgement exchange](../src/inference/supervisor/acknowledgements.rs)
+verifies complete, committed prefixes against the source files and protected
+checkpoint. The first command after inspection records `processed_through`.
+The backup command requires that acknowledgement, copies the corresponding
+journals and witnesses to a new private sibling directory and verifies the
+copies. It records `recoverable_through` with a coverage reference and the
+prior acknowledgement digest. Inspect `supervisor_checkpoints` in
+`experiment show`. A withheld prefix can indicate an older journal,
+an acceptance without a confirmed result or a torn publication.
+Keep these files for investigation. Acknowledgements never prune files,
+resolve outstanding effects or authorize new execution.
+
+The directory contains sensitive journal material. Protect it as carefully
+as the original. The verified journal copy shares the installation's local
+failure boundary. Keep full verified snapshots and protected records
+separately for disaster recovery. Independent restore remains unqualified.
 
 ### Resolving late effects
 
@@ -404,15 +508,17 @@ from a transport failure.
 
 ### Local operation protocol
 
-Offline assignments in this local protocol move from `issued` to `closed` when
-the operation is reconciled. An issued assignment supports the local
-exchange only. There is no remote supervisor activation or closing handshake.
+A governed local role moves from `issued` to `active` before execution.
+A confirmed result closes the assignment. An activated role without a
+verified result stays in `closing` with unresolved cessation. In that case
+retain the journal. There is no automatic takeover or administrative closure.
+Standalone runs have no experiment assignment.
 Guest rejection reports a bounded failure category. The controller does
 not copy unrestricted guest diagnostics into reports.
 
 The controller records the start of each work, assessment and verification
 operation before invoking the child. Separate unique indexes limit running
-work to one method operation and one service call. Each operation binds its role, ID and complete request
+work to one method operation and one service call per run. Each operation binds its role, ID and complete request
 hash. The controller accepts an output of the expected kind only when its
 binding matches. It seals submitted bytes together with the run, work
 operation and definition fingerprint. The assessor receives only that fixed
@@ -446,10 +552,11 @@ decision. Use a new run for a fresh execution.
 | Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or guaranteed in-flight stop |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
-| [Admission](admission.md) | Shared and exclusive positions, failed issue rollback, actor ceilings, delegated token, time and price checks, late per-unit settlement, historical upgrades | Controlled fixtures. No concurrent live service dispatch, physical resource enforcement or cross-experiment spending pool |
+| [Admission](admission.md) | Shared and exclusive positions, failed issue rollback, actor ceilings, delegated token, time and price checks, late per-unit settlement, historical upgrades | Controlled fixtures. No physical resource enforcement or cross-experiment spending pool |
+| [Supervision](#concurrent-execution) | Overlapping assignments, contention, revocation, contact loss, inherited output, interrupted publication and verified prefix copies | Local Windows jobs and controlled loopback services. No authenticated cross-host supervision, hard real-time stop or automated ownership transfer |
 | [Inference](inference.md) | One admitted request, independent service and execution permissions, activation, interruption, recovery, settlement and denial | One trusted command, exclusive by default, reported tokens and no provider stop proof |
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
-| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. Preview reserves nothing |
+| Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, explicit resume per concurrent client. Preview reserves nothing |
 | Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One engine and one optional tool. VM lifecycle remains external |
 | [Agent](agents.md) | Parent activation, serial reservations, interruption, tool stop, late evidence, independent release and accounting | One represented actor and controlled harness. No agent login, hard live stop or general recovery of external effects |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
@@ -477,6 +584,6 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 1000 upgrade](history.md#admission-and-accounting) accepts 9 and 901 through 908.
+The [schema 1100 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908 and 1000.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

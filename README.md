@@ -16,7 +16,10 @@ the command ID to check acceptance. Stop an idle controller with
 assignment and actor limits in the operator profile. Inspect capacity holds,
 charges and unused allocations separately. Additional service units and
 shared positions require reviewed evidence for the exact configuration.
-Execution remains serial.
+For [concurrent work](docs/implementation.md#concurrent-execution), send
+separate resume commands to the same resident controller. Each admitted
+run has its own supervisor while it executes. A trajectory still makes
+one service call at a time.
 
 **[Governed agent execution](docs/agents.md)** A registered
 workload can alternate model and tool calls under one represented agent.
@@ -160,8 +163,8 @@ and the distinction between call review and dispatch. The method suite
 opens a test listener on loopback
 to detect unexpected access. The inference tests use a counting loopback
 fixture. No provider or VM is needed. Set `ISOBENCH_RC21` to the pinned
-`runtime-consolidation-2.1` executable to include the synthetic upgrade
-rehearsals. Build `isobench-supervision` for the same Wasm target and
-install Node to include the portable harness checks.
+`runtime-consolidation-2.1` executable and `ISOBENCH_M10` to the pinned
+`milestone-10` executable to include both sets of synthetic upgrade rehearsals.
+Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 
 Licensed under [Apache 2.0](LICENSE).

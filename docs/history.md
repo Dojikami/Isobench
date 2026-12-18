@@ -26,10 +26,16 @@ A missing input stays missing.
 | runtime-consolidation-1 | Schema 907 collects supervisor checkpoints and late effects. |
 | runtime-consolidation-2, runtime-consolidation-2.1 | Schema 908 retains the delegated journal, witness and activation revision. |
 | milestone-10 | Schema 1000 uses common position, allocation and charge records. |
+| milestone-11 | Schema 1100 scopes live operations to each run and records physical resource identities and explicit journal acknowledgements. |
 
 ## Admission and accounting
 
-Version 0.10 reads verified schema 9 and 901 through 908 installations.
+Version 0.11 reads verified schema 9, 901 through 908 and 1000 installations.
+Upgrading from 1000 keeps balances and charges intact. The [migration](../src/concurrent.sql)
+uses the recorded service destination for physical identity, keeps unknown
+identities unknown and leaves both acknowledgement fields empty. Historical
+checksums and evidence keep their original meanings. No new enforcement,
+ownership or cessation guarantees apply retroactively.
 Use the original controller to reconcile busy work and finish publication.
 Keep the original program, adapters, full installation, protected decisions,
 independent checkpoints, allocation witnesses, journals and a verified
@@ -40,7 +46,7 @@ controller and ensure one owner before cutover.
 1. With the new controller inspect `integrity` and `experiment obligations EXP`.
    Preserve the operation IDs, slot state and commitments for comparison.
 2. Run `integrity --upgrade` once under the owner. An unverified or busy
-   installation cannot upgrade. The audited transaction replaces service
+   installation cannot upgrade. For pre-1000 sources, the audited transaction replaces service
    counters with [common balances](admission.md), keeps protocol details,
    and projects historical request and tool states through read-only views.
    A pre-existing hold remains a hold. A previously released position stays

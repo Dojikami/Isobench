@@ -174,8 +174,12 @@ The controller reassesses issued and active assignments on authority changes and
 earlier decisions. A surviving grant may support a fresh decision. A denied
 decision leaves any unconfirmed operation unresolved. `stop_verified` remains
 false for the provider. Authority loss can interrupt a live adapter wait.
-Wasm invocations still serialize commands. Policies requiring a guaranteed
-revocation delay continue to block execution.
+During [concurrent execution](implementation.md#concurrent-execution)
+the controller restores the represented actor before each decision.
+Each active assignment keeps its original expiry. A shorter fallback
+or a denial fences the assignment even if another grant later becomes
+available. Policies requiring a guaranteed revocation delay continue to
+block execution.
 
 ## Review an inference or tool request
 

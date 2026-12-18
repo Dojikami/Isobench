@@ -141,8 +141,10 @@ new experiments. This is unsuitable for a shared spending pool.
 
 Use `experiment cancel EXP` or change authority through [governance](governance.md).
 The resident controller processes controls on the original writer while
-waiting for discovery and the response. The one-shot path releases and
-reopens it. A separate operation lock excludes competing recovery.
+waiting for discovery and the response. Live run ownership excludes
+competing recovery while allowing independent [admissions](admission.md).
+The one-shot path releases the session lock and reopens the verified
+installation. A separate operation lock excludes competing offline recovery.
 A cancellation before activation returns the request. A cancelled
 run can still have a closing assignment and an unconfirmed provider effect.
 The controller interrupts the client after observing a stop. The example
