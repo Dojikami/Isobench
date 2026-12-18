@@ -108,18 +108,7 @@ pub fn apply(
                 ],
             )?;
             let mut runs = vec![];
-            if let Some(pin) = &d.pins.inference {
-                tx.execute(
-                    "INSERT INTO inference_budgets VALUES(?,?,?)",
-                    params![e.as_str(), pin.destination, pin.requests],
-                )?;
-            }
-            if let Some(pin) = &d.pins.tool {
-                tx.execute(
-                    "INSERT INTO tool_budgets VALUES(?,?,?)",
-                    params![e.as_str(), pin.destination, pin.calls],
-                )?;
-            }
+            crate::admission::initialize(tx, e.as_str(), &d.pins)?;
             for (c, n) in d.coordinates() {
                 let row: PlannedRunId = fresh();
                 tx.execute(
@@ -173,6 +162,10 @@ pub fn apply(
             tx.execute("UPDATE activities SET revision=revision+1,state='cancelled',reason='owner_cancelled' WHERE experiment=? AND state IN ('pending','running','finalizing')",[e.as_str()])?;
             tx.execute("UPDATE planned_tasks SET disposition='cancelled' WHERE disposition='pending' AND run IN (SELECT id FROM executions WHERE experiment=?)",[e.as_str()])?;
             tx.execute("UPDATE evaluations SET gap='owner_cancelled' WHERE experiment=? AND activity IN (SELECT id FROM activities WHERE state='cancelled')",[e.as_str()])?;
+            let mut stmt=tx.prepare("SELECT DISTINCT b.scope FROM balances b WHERE experiment=? AND level='activity' AND settled=0")?;
+            for activity in stmt.query_map([e.as_str()], |r| r.get::<_, String>(0))? {
+                crate::admission::activity_end(tx, &activity?)?;
+            }
             Ok(json!({"experiment":e,"state":"cancelled"}))
         }
         Action::Conclude {

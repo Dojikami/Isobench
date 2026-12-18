@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 908;
+const SCHEMA: i64 = 1000;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -38,8 +38,9 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 907 {
         db.execute_batch(include_str!("supervision.sql"))?;
     }
-    db.execute_batch(
-        "ALTER TABLE supervisor_checkpoints RENAME TO old_heads;
+    if from < 908 {
+        db.execute_batch(
+            "ALTER TABLE supervisor_checkpoints RENAME TO old_heads;
      CREATE TABLE supervisor_checkpoints(
        operation TEXT PRIMARY KEY REFERENCES operations,
        seq INTEGER NOT NULL CHECK(seq BETWEEN 2 AND 200), head TEXT NOT NULL,
@@ -49,41 +50,43 @@ fn migrate(db: &Connection) -> Result<()> {
      ) STRICT;
      INSERT INTO supervisor_checkpoints(operation,seq,head) SELECT * FROM old_heads;
      DROP TABLE old_heads;",
-    )?;
-    for (table, check) in [
-        (
-            "assignments",
-            "NEW.state IN ('issued','active','closing','closed')",
-        ),
-        (
-            "operations",
-            "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state='unconfirmed' AND NEW.reconciliation='unresolved') OR (NEW.state IN ('completed','failed','timed_out','cancelled') AND NEW.reconciliation IN ('unresolved','resolved'))",
-        ),
-        (
-            "planned_tasks",
-            "NEW.disposition IN ('pending','produced','unattempted','blocked','unknown','cancelled')",
-        ),
-        (
-            "evaluations",
-            "NEW.outcome IS NULL OR NEW.outcome IN ('assessed','inconclusive','disputed','unverified')",
-        ),
-    ] {
-        ensure!(
-            !db.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} AS NEW WHERE NOT ({check}))"),
-                [],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "invalid {table} state"
-        );
-        for event in ["INSERT", "UPDATE"] {
-            db.execute_batch(&format!(
-                "DROP TRIGGER IF EXISTS validate_{table}_{event};
+        )?;
+        for (table, check) in [
+            (
+                "assignments",
+                "NEW.state IN ('issued','active','closing','closed')",
+            ),
+            (
+                "operations",
+                "(NEW.state='running' AND NEW.reconciliation='pending') OR (NEW.state='unconfirmed' AND NEW.reconciliation='unresolved') OR (NEW.state IN ('completed','failed','timed_out','cancelled') AND NEW.reconciliation IN ('unresolved','resolved'))",
+            ),
+            (
+                "planned_tasks",
+                "NEW.disposition IN ('pending','produced','unattempted','blocked','unknown','cancelled')",
+            ),
+            (
+                "evaluations",
+                "NEW.outcome IS NULL OR NEW.outcome IN ('assessed','inconclusive','disputed','unverified')",
+            ),
+        ] {
+            ensure!(
+                !db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} AS NEW WHERE NOT ({check}))"),
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "invalid {table} state"
+            );
+            for event in ["INSERT", "UPDATE"] {
+                db.execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS validate_{table}_{event};
                 CREATE TRIGGER validate_{table}_{event} BEFORE {event} ON {table}
                 WHEN NOT ({check}) BEGIN SELECT RAISE(ABORT,'invalid {table} state'); END;"
-            ))?;
+                ))?;
+            }
         }
     }
+    db.execute_batch(include_str!("admission.sql"))?;
     db.pragma_update(None, "user_version", SCHEMA)?;
     Ok(())
 }
@@ -94,7 +97,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(v, 0 | 9 | 901..=SCHEMA),
+        matches!(v, 0 | 9 | 901..=908 | SCHEMA),
         "incompatible controller schema"
     );
     let mut present =
@@ -105,7 +108,9 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("inference_evidence", (903..907).contains(&v)),
         ("agent_calls", v >= 904),
         ("tool_evidence", (905..907).contains(&v)),
-        ("held_inference_resource", v >= 906),
+        ("held_inference_resource", (906..=908).contains(&v)),
+        ("balances", v >= 1000),
+        ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
         ("effect_evidence", v >= 907),
     ] {
@@ -375,12 +380,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901..=907)),
-            "schema 9, 901, 902, 903, 904, 905, 906 or 907 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901..=908)),
+            "schema 9, 901, 902, 903, 904, 905, 906, 907 or 908 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901..=907),
-            "expected schema 9, 901, 902, 903, 904, 905, 906 or 907"
+            mode != Write::Upgrade || matches!(version, 9 | 901..=908),
+            "expected schema 9, 901, 902, 903, 904, 905, 906, 907 or 908"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

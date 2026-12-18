@@ -138,18 +138,18 @@ pub fn run(
     let plan = supervisor::Allocation::issue(&store.db, r, &scope, parent)?;
     let tool = &plan.tool.as_ref().context("no tool")?.destination;
     let fail = |reason| Ok(Some(Event::Failure { reason }));
-    if store.db.query_row("SELECT EXISTS(SELECT 1 FROM agent_calls WHERE tool_slot='held' AND (tool_resource IS NULL OR tool_resource=?))",
-        [tool],|row|row.get::<_,bool>(0))? {
-        governance::denial(&store.history,"tool","tool_capacity_unavailable")?;
+    let mut pending = supervisor::prepare(store, &plan, &scope, dir.path(), install)?;
+    if let Some(s) = &r.definition.selection
+        && s.current(install, &r.definition).is_err()
+    {
         return fail(Failure::Unavailable);
     }
-    capacity(&store.db, &scope.target)?;
-    let mut pending = supervisor::prepare(store, &plan, &scope, dir.path(), install)?;
     let tx = store.db.transaction_with_behavior(Immediate)?;
     let h = &store.history;
     let ctx = json!({"phase":"allocate","operation":parent,"assignment":assignment,"request_sha":scope.request_sha,
         "allocation":digest(&plan)?,"accepted":pending.cursor.head});
-    let mut expires = governance::now()? + 300;
+    let mut expires = (governance::now()? + 300)
+        .min(crate::admission::activate(&tx, parent)?.unwrap_or(i64::MAX));
     let mut allow = |action: &str, target: &str| -> Result<Option<String>> {
         let d = governance::decide(&tx, h, h.actor(), action, target, ctx.clone())?;
         let Ok(d) = d.require() else { return Ok(None) };
@@ -178,7 +178,12 @@ pub fn run(
     pending.cursor.commit(&tx, parent)?;
     tx.execute(
         "UPDATE supervisor_checkpoints SET requests=?,calls=?,revision=? WHERE operation=?",
-        params![plan.requests, plan.calls, revision, parent],
+        params![
+            plan.count("requests"),
+            plan.count("calls"),
+            revision,
+            parent
+        ],
     )?;
     store.history.commit(tx, "agent.allocate")?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
@@ -301,11 +306,13 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
     let (experiment,actor,activity,revision):(String,String,String,i64)=tx.query_row(
         "SELECT a.experiment,o.actor,a.id,s.revision FROM operations o JOIN activities a ON o.activity=a.id
         JOIN supervisor_checkpoints s ON s.operation=o.id WHERE o.id=? AND o.run=? AND o.state='running' AND s.requests=? AND s.calls=?",
-        params![parent,r.run,plan.requests,plan.calls],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+        params![parent,r.run,plan.count("requests"),plan.count("calls")],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     ensure!(
         plan.parent == *parent
             && Some(&plan.chat) == r.definition.pins.inference.as_ref()
-            && plan.tool == r.definition.pins.tool,
+            && plan.tool == r.definition.pins.tool
+            && plan.share == crate::admission::shares(tx, parent)?
+            && plan.tariff == crate::admission::tariff(&r.definition)?,
         "allocation changed"
     );
     let mut index = 2;
@@ -318,7 +325,7 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         index += 1;
     }
     let mut seq = 0;
-    let (mut requests, mut calls) = (plan.requests, plan.calls);
+    let (mut requests, mut calls) = (plan.count("requests"), plan.count("calls"));
     let seal = if let Event::Seal { submission, .. } = &r.log[1] {
         Some(submission)
     } else {
@@ -346,7 +353,8 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         let units = if tool { &mut calls } else { &mut requests };
         let authority = &items[2]["data"]["authority"];
         ensure!(
-            *units > 0
+            item["data"]["maximum"] == json!(plan.tariff.maximum(tool)?)
+                && *units > 0
                 && plan.permits(&x, x.issued)
                 && x.target == experiment
                 && x.actor == actor
@@ -400,18 +408,30 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
                 "continued after lost effect"
             );
         }
-        let (state, recon, reason, allocation, slot) = if obs.is_some() {
-            ("completed", "resolved", "response", "consumed", "released")
+        let (state, recon, reason, allocation, release) = if let Some(data) = obs {
+            (
+                "completed",
+                "resolved",
+                "response",
+                "consumed",
+                Some(digest(data)?),
+            )
         } else if activated {
             (
                 "unconfirmed",
                 "unresolved",
                 "unconfirmed",
                 "unresolved",
-                "held",
+                None,
             )
         } else {
-            ("cancelled", "resolved", "prevented", "returned", "released")
+            (
+                "cancelled",
+                "resolved",
+                "prevented",
+                "returned",
+                Some(digest(item)?),
+            )
         };
         let (a_state, rev) = if recon == "unresolved" {
             ("closing", 3)
@@ -440,16 +460,45 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
             "INSERT INTO operation_tasks SELECT ?,run,task FROM operation_tasks WHERE operation=?",
             params![op, parent],
         )?;
-        let tool_dest = &plan.tool.as_ref().context("tool binding")?.destination;
-        tx.execute("INSERT INTO agent_calls(operation,parent,seq,experiment,parameters_sha,tool_allocation,tool_slot,
-            reserved_revision,activated_revision,observed_revision,tool_resource,offer_sha,result_sha,elapsed_us)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![op,parent,seq as u32,experiment,x.request_sha,tool.then_some(allocation),
-            tool.then_some(slot),revision,activated.then_some(revision),obs.map(|_|h.next_revision()),tool.then_some(tool_dest),
-            activated.then_some(&sha),obs.map(|v|string(v,"result_sha")).transpose()?,obs.and_then(|v|v["service_us"].as_i64())])?;
+        let elapsed = obs.and_then(|v| v["service_us"].as_i64());
+        tx.execute(
+            "INSERT INTO agent_details(operation,parent,seq,experiment,parameters_sha,
+            reserved_revision,activated_revision,observed_revision,offer_sha,result_sha,elapsed_us)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                op,
+                parent,
+                seq as u32,
+                experiment,
+                x.request_sha,
+                revision,
+                activated.then_some(revision),
+                obs.map(|_| h.next_revision()),
+                activated.then_some(&sha),
+                obs.map(|v| string(v, "result_sha")).transpose()?,
+                elapsed
+            ],
+        )?;
+        crate::admission::child(tx, parent, op, id, tool, &plan.tariff, release.as_deref())?;
+        if let (true, Some(source)) = (tool, release.as_deref()) {
+            crate::admission::settle(
+                tx,
+                op,
+                &plan.tariff,
+                crate::admission::Evidence {
+                    tool: true,
+                    settlement: Some(allocation),
+                    usage: None,
+                    elapsed,
+                    available: true,
+                    source,
+                },
+            )?;
+        }
         if !tool {
             reserve(tx, &experiment, op, &plan.chat)?;
             if activated {
-                tx.execute("UPDATE inference_calls SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=? WHERE operation=?",
+                tx.execute("UPDATE inference_details SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=? WHERE operation=?",
                     params![sha,x.request_sha,x.expires,plan.limit,op])?;
             }
             if let Some(v) = obs {
@@ -458,9 +507,9 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
                     receipt.operation == op && receipt.text_sha == v["result_sha"],
                     "wrong receipt"
                 );
-                consume(tx, op, &receipt)?;
+                consume(tx, op, &receipt, &plan.tariff)?;
             } else {
-                settle(tx, op, &r.log[1], reason)?;
+                settle(tx, op, &r.log[1], reason, &plan.tariff)?;
             }
         }
     }
@@ -523,6 +572,9 @@ pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<(
         v["supervisor_allocation"] = json!({"interrupted":segment.interrupted,"operation":op,"requests":requests,"calls":calls,"revision":revision,
             "sequence":cursor.seq,"head":cursor.head,"last_event":items.last().context("empty segment")?["event"],
             "latest_call":items.iter().rev().find(|v|v["event"]=="reserved").map(|v|&v["data"]["offer"]["operation"])});
+        if v["balances"].is_array() {
+            return project_share(&store.db, &op, v, &items);
+        }
         for (name, amount) in [("inference_budget", requests), ("tool_budget", calls)] {
             let b = &mut v[name];
             b["available"] = json!(b["available"].as_i64().context("balance")? - amount);
@@ -554,6 +606,95 @@ pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<(
             // Both outstanding effects and unused shares are commitments.
             b["in_flight"] = json!(committed);
             b["delegated"] = json!(amount - committed - consumed);
+        }
+    }
+    Ok(())
+}
+
+// Witnessed progress is a read projection. The next import posts the same
+// facts once, even after a controller restart.
+fn project_share(db: &Connection, op: &str, v: &mut Value, items: &[Value]) -> Result<()> {
+    use crate::admission::{Amounts, totals};
+    let plan: supervisor::Allocation =
+        serde_json::from_value(items[0]["data"]["allocation"].clone())?;
+    let assignment: String =
+        db.query_row("SELECT assignment FROM operations WHERE id=?", [op], |r| {
+            r.get(0)
+        })?;
+    let mut spent = Amounts::new();
+    let mut flight = Amounts::new();
+    for entry in items {
+        let data = &entry["data"];
+        match entry["event"].as_str() {
+            Some("reserved") => flight = serde_json::from_value(data["maximum"].clone())?,
+            Some("call_observed") => {
+                let tool = data["action"] == "tool";
+                let usage = if tool {
+                    None
+                } else {
+                    let obs: Observation = serde_json::from_value(data["inference"].clone())?;
+                    Some((obs.prompt_tokens, obs.completion_tokens))
+                };
+                for (u, n) in totals(&plan.tariff.parts(
+                    tool,
+                    usage,
+                    data["service_us"].as_i64(),
+                )?)? {
+                    ensure!(
+                        flight.get(&u).is_some_and(|max| *max >= n),
+                        "invalid observed amount"
+                    );
+                    *spent.entry(u).or_default() += n;
+                }
+                flight.clear();
+            }
+            _ => {}
+        }
+    }
+    for (u, amount) in plan.share {
+        let used = spent.get(&u).copied().unwrap_or(0);
+        let held = flight.get(&u).copied().unwrap_or(0);
+        ensure!(used <= amount - held, "invalid share");
+        let unused = amount - used - held;
+        let actor = format!(
+            "{}:{}",
+            v["experiment"].as_str().context("missing experiment")?,
+            plan.actor
+        );
+        for b in v["balances"].as_array_mut().context("balances")? {
+            if b["unit"] != u {
+                continue;
+            }
+            let local = b["scope"] == assignment;
+            if !local
+                && b["scope"] != plan.activity
+                && b["scope"] != actor
+                && b["level"] != "experiment"
+            {
+                continue;
+            }
+            b["consumed"] = json!(b["consumed"].as_i64().context("consumption")? + used);
+            b["committed"] = json!(if local {
+                held
+            } else {
+                b["committed"].as_i64().context("commitment")? - used
+            });
+            if local {
+                b["available"] = json!(unused);
+            }
+            b["in_flight"] = json!(held);
+            b["delegated"] = json!(unused);
+        }
+        if let Some(name) = match u.as_str() {
+            "requests" => Some("inference_budget"),
+            "calls" => Some("tool_budget"),
+            _ => None,
+        } {
+            let b = &mut v[name];
+            b["consumed"] = json!(b["consumed"].as_i64().context("consumption")? + used);
+            b["committed"] = json!(b["committed"].as_i64().context("commitment")? - used);
+            b["in_flight"] = json!(held);
+            b["delegated"] = json!(unused);
         }
     }
     Ok(())

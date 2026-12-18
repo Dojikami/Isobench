@@ -6,6 +6,8 @@ use rusqlite::OptionalExtension;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Usage {
+    #[serde(default)]
+    provisional: bool,
     prompt_tokens: u32,
     completion_tokens: u32,
     response_sha: String,
@@ -24,6 +26,7 @@ struct Report {
     terminal: String,
     slot_available: bool,
     usage: Option<Usage>,
+    elapsed_us: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -144,20 +147,20 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
             elapsed_us: None,
         });
     }
-    let (run, offer, parameters, revision, adapter, limit, tool) = store
+    let (run, offer, parameters, revision, adapter, tool) = store
         .db
         .query_row(
-            "SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,c.adapter_sha,c.max_tokens,0
+            "SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,c.adapter_sha,0
              FROM inference_calls c JOIN operations o ON c.operation=o.id
              JOIN assignments a ON a.id=o.assignment JOIN activities t ON t.id=a.activity
              WHERE c.experiment=? AND t.experiment=c.experiment AND o.id=?
              AND a.state='closing' AND a.ownership=1 AND o.reconciliation='unresolved'
              AND c.offer_sha IS NOT NULL AND c.allocation<>'reserved'
              UNION ALL
-             SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,b.destination,0,1
+             SELECT o.run,c.offer_sha,c.parameters_sha,a.revision,b.destination,1
              FROM agent_calls c JOIN operations o ON c.operation=o.id
              JOIN assignments a ON a.id=o.assignment JOIN activities t ON t.id=a.activity
-             JOIN tool_budgets b ON b.experiment=c.experiment
+             JOIN balances b ON b.scope=c.experiment AND b.unit='calls'
              WHERE c.experiment=?1 AND t.experiment=c.experiment AND o.id=?2 AND o.action='tool'
              AND a.state='closing' AND a.ownership=1 AND o.reconciliation='unresolved'
              AND a.supervisor='local-restricted' AND o.request_sha=c.parameters_sha
@@ -170,7 +173,7 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                     r.get::<_, String>(2)?,
                     r.get(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, u32>(5)?,r.get::<_,bool>(6)?,
+                    r.get::<_,bool>(5)?,
                 ))
             },
         )
@@ -267,19 +270,21 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                 && r.operation == op
                 && r.offer_sha == offer
                 && r.parameters_sha == parameters
+                && r.elapsed_us.is_none_or(|us| r.terminal != "prevented"
+                    && (0..=i64::from(pin.timeout_ms) * 1000).contains(&us))
                 && r.model == pin.model
                 && crate::catalog::sha(&r.source_sha)
-                && r.usage.as_ref().is_none_or(
-                    |u| u.completion_tokens <= limit && crate::catalog::sha(&u.response_sha)
-                ),
+                && r.usage
+                    .as_ref()
+                    .is_none_or(|u| crate::catalog::sha(&u.response_sha)),
             "invalid adapter evidence"
         );
         return Ok(Evidence {
+            elapsed_us: r.elapsed_us,
             report: Effect::Chat(r),
             digest,
             revision,
             finish: None,
-            elapsed_us: None,
         });
     }
     // A complete synchronous reply proves the end of this single call
@@ -300,7 +305,9 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
             source_sha: o.response_sha.clone(),
             terminal: "completed".into(),
             slot_available: true,
+            elapsed_us: Some(o.elapsed_us.try_into()?),
             usage: Some(Usage {
+                provisional: false,
                 prompt_tokens: o.prompt_tokens,
                 completion_tokens: o.completion_tokens,
                 response_sha: o.response_sha,
@@ -345,14 +352,44 @@ impl Evidence {
         let lookup =
             "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE operation=? AND report_sha=?)";
         let insert = "INSERT INTO effect_evidence VALUES(?,?,?,?,?,?,?,?,unixepoch())";
-        let balance = if tool {
-            "SELECT tool_slot,tool_allocation FROM agent_calls WHERE experiment=? AND operation=?"
-        } else {
-            "SELECT slot,allocation FROM inference_calls WHERE experiment=? AND operation=?"
-        };
+        let balance = "SELECT slot,allocation FROM call_status WHERE operation=?";
         let same = tx.query_row(lookup, params![op, self.digest], |row| {
             row.get::<_, bool>(0)
         })?;
+        let (data, limit): (Vec<u8>, u32) = tx.query_row(
+            "SELECT p.frozen,coalesce(c.max_tokens,0) FROM plans p
+            LEFT JOIN inference_details c ON c.operation=? WHERE p.experiment=? AND p.revision=1",
+            params![op, e],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let d: crate::record::Definition = wire::decode(&data)?;
+        let tariff = crate::admission::Tariff::new(&d.pins, limit);
+        if !same {
+            let elapsed = match &self.report {
+                Effect::Tool(r) => r.elapsed_us,
+                Effect::Chat(r) => r.elapsed_us,
+                _ => None,
+            };
+            if let Some(us) = elapsed {
+                let prior:Option<i64>=tx.query_row(if tool{
+                    "SELECT elapsed_us FROM agent_details WHERE operation=? AND experiment=?"
+                }else{"SELECT elapsed_us FROM inference_details WHERE operation=? AND experiment=?"},
+                params![op,e],|row|row.get(0))?;
+                if prior.is_some_and(|known| known != us) {
+                    return Err(Conflict {
+                        operation: op.into(),
+                        digest: self.digest.clone(),
+                        time: true,
+                        reason: if tool {
+                            "tool_evidence_conflict"
+                        } else {
+                            "inference_evidence_conflict"
+                        },
+                    }
+                    .into());
+                }
+            }
+        }
         let (terminal, source, available, settlement) = match &self.report {
             Effect::Execution(r) => {
                 ensure!(!same && r.operation==op && tx.execute(
@@ -371,6 +408,7 @@ impl Evidence {
                     )? == 1,
                     "stale assignment"
                 );
+                tx.execute("UPDATE reservations SET released_by=? WHERE operation=? AND kind='guest' AND released_by IS NULL",params![self.digest,op])?;
                 return Ok((
                     json!({"experiment":e,"operation":op,"terminal":r.terminal,
                     "reconciliation":"resolved","report_sha":self.digest}),
@@ -379,23 +417,28 @@ impl Evidence {
             }
             Effect::Available(r, _) => {
                 if !same {
-                    let update = if tool {
-                        "UPDATE agent_calls SET tool_slot='released' WHERE operation=? AND experiment=? AND coalesce(tool_resource, (SELECT destination FROM tool_budgets WHERE experiment=?2))=?3
-                            AND offer_sha=?4 AND parameters_sha=?5 AND tool_slot='held'"
-                    } else {
-                        "UPDATE inference_calls SET slot='released' WHERE operation=? AND experiment=? AND coalesce(resource,destination)=?3 AND destination=?3
-                            AND offer_sha=?4 AND parameters_sha=?5 AND slot='held'"
-                    };
+                    ensure!(r.operation==op && tx.query_row(
+                        if tool {
+                            "SELECT offer_sha=?3 AND parameters_sha=?4 AND coalesce(tool_resource,b.destination)=?5
+                             FROM agent_calls c JOIN balances b ON b.scope=c.experiment AND b.unit='calls'
+                             WHERE c.operation=?1 AND c.experiment=?2"
+                        }else{
+                            "SELECT offer_sha=?3 AND parameters_sha=?4 AND coalesce(resource,destination)=?5 AND destination=?5
+                             FROM inference_calls WHERE operation=?1 AND experiment=?2"
+                        },params![op,e,r.offer_sha,r.parameters_sha,r.destination],|row|row.get::<_,bool>(0))?,
+                        "availability_conflict");
+                    crate::admission::release(
+                        tx,
+                        op,
+                        if tool { "tool" } else { "inference" },
+                        &self.digest,
+                    )?;
                     ensure!(
-                        tx.execute(
-                            update,
-                            params![op, e, r.destination, r.offer_sha, r.parameters_sha]
-                        )? == 1
-                            && !tx.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?)",
-                                [&r.source_sha],
-                                |r| r.get::<_, bool>(0)
-                            )?,
+                        !tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?)",
+                            [&r.source_sha],
+                            |r| r.get::<_, bool>(0)
+                        )?,
                         "availability_conflict"
                     );
                 }
@@ -404,11 +447,10 @@ impl Evidence {
             Effect::Tool(r) => {
                 if !same {
                     ensure!(tx.execute(
-                        "UPDATE agent_calls SET tool_slot=CASE WHEN ?1 THEN 'released' ELSE tool_slot END,
-                         tool_allocation=coalesce(?2,tool_allocation),result_sha=coalesce(?3,result_sha),
+                        "UPDATE agent_details SET result_sha=coalesce(?3,result_sha),
                          elapsed_us=coalesce(?4,elapsed_us)
                          WHERE operation=?5 AND experiment=?6 AND offer_sha=?7 AND parameters_sha=?8
-                         AND (?2 IS NULL OR tool_allocation IN ('unresolved',?2))
+                         AND (?2 IS NULL OR EXISTS(SELECT 1 FROM call_status WHERE operation=?5 AND allocation IN ('unresolved',?2)))
                          AND (?3 IS NULL OR result_sha IS NULL OR result_sha=?3)
                          AND (?4 IS NULL OR elapsed_us IS NULL OR elapsed_us=?4)
                          AND NOT EXISTS(SELECT 1 FROM effect_evidence
@@ -425,7 +467,7 @@ impl Evidence {
             }
             Effect::Chat(r) => {
                 let settlement = match (&r.usage, r.terminal.as_str()) {
-                    (Some(_), _) => Some("consumed"),
+                    (Some(u), _) if !u.provisional => Some("consumed"),
                     (None, "prevented") => Some("returned"),
                     _ => None,
                 };
@@ -433,22 +475,57 @@ impl Evidence {
                 // replace an established outcome, provider identity or charge.
                 if !same {
                     let u = r.usage.as_ref();
+                    if let Some(u) = u {
+                        let (limit,prompt,output,final_sha,provider):(u32,Option<u32>,Option<u32>,Option<String>,Option<String>)=
+                            tx.query_row("SELECT max_tokens,prompt_tokens,completion_tokens,response_sha,provider_id FROM inference_details
+                            WHERE operation=? AND experiment=? AND offer_sha=? AND parameters_sha=? AND model=?",
+                            params![op,e,r.offer_sha,r.parameters_sha,r.model],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?;
+                        ensure!(
+                            provider.is_none() || provider == r.provider_id,
+                            "inference_evidence_conflict"
+                        );
+                        let over = u.completion_tokens > limit
+                            || tariff
+                                .prices
+                                .as_ref()
+                                .is_some_and(|p| u.prompt_tokens > p.max_prompt_tokens);
+                        let regression = prompt.is_some_and(|n| n > u.prompt_tokens)
+                            || output.is_some_and(|n| n > u.completion_tokens);
+                        let replaced = final_sha.is_some_and(|sha| {
+                            u.provisional
+                                || u.response_sha != sha
+                                || prompt != Some(u.prompt_tokens)
+                                || output != Some(u.completion_tokens)
+                        });
+                        if over || regression || replaced {
+                            return Err(Conflict {
+                                operation: op.into(),
+                                time: false,
+                                digest: self.digest.clone(),
+                                reason: if over {
+                                    "invalid adapter evidence"
+                                } else {
+                                    "inference_evidence_conflict"
+                                },
+                            }
+                            .into());
+                        }
+                    }
                     ensure!(tx.execute(
-                "UPDATE inference_calls SET
-                 provider_id=?1, slot=CASE WHEN ?2 THEN 'released' ELSE slot END,
-                 allocation=coalesce(?3,allocation), response_sha=coalesce(?4,response_sha),
+                "UPDATE inference_details SET provider_id=?1,response_sha=coalesce(?4,response_sha),
                  prompt_tokens=coalesce(?5,prompt_tokens), completion_tokens=coalesce(?6,completion_tokens),
                  finish=coalesce(?7,finish),elapsed_us=coalesce(?8,elapsed_us)
                  WHERE operation=?9 AND experiment=?10 AND offer_sha=?11 AND parameters_sha=?12 AND model=?13
                  AND (provider_id IS NULL OR provider_id=?1)
-                 AND (?3 IS NULL OR allocation='unresolved' OR
-                    (allocation=?3 AND response_sha IS ?4 AND prompt_tokens IS ?5 AND completion_tokens IS ?6))
+                 AND (?8 IS NULL OR elapsed_us IS NULL OR elapsed_us=?8)
+                 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM call_status WHERE operation=?9 AND (allocation='unresolved' OR
+                    (allocation=?3 AND response_sha IS ?4 AND prompt_tokens IS ?5 AND completion_tokens IS ?6))))
                  AND NOT EXISTS(SELECT 1 FROM effect_evidence
                     WHERE (source_sha=?14 AND operation<>?9) OR (operation=?9 AND terminal<>?15))
                  AND NOT EXISTS(SELECT 1 FROM inference_calls c WHERE c.operation<>?9
-                    AND c.destination=inference_calls.destination AND c.model=?13
+                    AND c.destination=inference_details.destination AND c.model=?13
                     AND (c.provider_id=?1 OR c.response_sha=?4))",
-                params![r.provider_id,r.slot_available,settlement,u.map(|v|&v.response_sha),
+                params![r.provider_id,r.slot_available,settlement,u.filter(|v|!v.provisional).map(|v|&v.response_sha),
                     u.map(|v|v.prompt_tokens),u.map(|v|v.completion_tokens),self.finish,self.elapsed_us,
                     op,e,r.offer_sha,r.parameters_sha,r.model,r.source_sha,r.terminal])?==1,"inference_evidence_conflict");
                 }
@@ -461,6 +538,29 @@ impl Evidence {
             }
         };
         if !same {
+            let (usage, elapsed) = match &self.report {
+                Effect::Chat(r) => (
+                    r.usage
+                        .as_ref()
+                        .map(|u| (u.prompt_tokens, u.completion_tokens)),
+                    self.elapsed_us,
+                ),
+                Effect::Tool(r) => (None, r.elapsed_us),
+                _ => (None, None),
+            };
+            crate::admission::settle(
+                tx,
+                op,
+                &tariff,
+                crate::admission::Evidence {
+                    tool,
+                    settlement,
+                    usage,
+                    elapsed,
+                    available,
+                    source: &self.digest,
+                },
+            )?;
             tx.execute(
                 insert,
                 params![
@@ -477,10 +577,14 @@ impl Evidence {
         }
         let state = terminal.map(|t| if t == "prevented" { "cancelled" } else { t });
         let (slot, allocation): (String, String) =
-            tx.query_row(balance, params![e, op], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-        let closed = slot == "released" && allocation != "unresolved";
+            tx.query_row(balance, [op], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let closed = slot == "released"
+            && allocation != "unresolved"
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM charges WHERE operation=? AND final IS NULL)",
+                [op],
+                |r| r.get::<_, bool>(0),
+            )?;
         let resolution = if closed { "resolved" } else { "unresolved" };
         if !same {
             ensure!(tx.execute("UPDATE operations SET state=coalesce(?,state),reconciliation=? WHERE id=? AND reconciliation='unresolved'
@@ -494,5 +598,33 @@ impl Evidence {
             "allocation":allocation,"reconciliation":resolution,"report_sha":self.digest}),
             !same,
         ))
+    }
+}
+
+// A contradictory, operation-bound billing report cannot replace verified
+// facts. Attach its digest to the rejection and fence further spending.
+#[derive(Debug)]
+pub struct Conflict {
+    operation: String,
+    digest: String,
+    time: bool,
+    reason: &'static str,
+}
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+impl std::error::Error for Conflict {}
+impl Conflict {
+    pub fn freeze(&self, db: &Connection) -> Result<()> {
+        let experiment:String=db.query_row("SELECT a.experiment FROM operations o JOIN activities a ON o.activity=a.id WHERE o.id=?",[&self.operation],|r|r.get(0))?;
+        if db.execute(
+            "UPDATE balances SET frozen=?1 WHERE frozen IS NULL AND level='experiment'
+             AND scope=?2 AND ((?3 AND unit='service_ms') OR (NOT ?3 AND unit IN ('requests','tokens','usd_micros')))",
+            params![format!("{}:{}", self.operation, self.digest),experiment,self.time])?>0 {
+            db.execute("UPDATE experiments SET revision=revision+1 WHERE id=?",[experiment])?;
+        }
+        Ok(())
     }
 }

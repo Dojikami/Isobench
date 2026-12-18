@@ -96,7 +96,8 @@ class Agent(AgentFixture):
         self.assertEqual(state["agent_calls"][0]["tool_allocation"], "unresolved")
         self.cli(*self.resume, "--steps", "1")
         self.cli("experiment", "retry", self.e, self.run_id, error="retry_unavailable")
-        self.cli(*self.run_agent)
+        self.cli(*self.run_agent, error="tool_capacity_unavailable")
+        self.assertEqual(self.show()["runs"][1]["state"], "pending")
         self.assertEqual(len(self.show()["agent_calls"]), 1)
         self.assertEqual(self.server.paths, [])
         self.cli("integrity")
@@ -162,10 +163,14 @@ class Agent(AgentFixture):
         self.assertEqual({c["actor"] for c in calls}, {"coder"})
         for key in ["inference_budget", "tool_budget"]:
             self.assertEqual(state[key]["consumed"], 3)
-            self.assertEqual(state[key]["committed"], 0)
+            # The assignment returned its unused three to the finalizing
+            # activity. Publication ends that activity's authority.
+            self.assertEqual(state[key]["committed"], 3)
         self.assertEqual(len(self.server.requests), 3)
         self.assertIn("SELECT 1", json.loads(self.server.requests[1])["messages"][0]["content"])
         self.cli(*self.resume, "--steps", "3")
+        for key in ("inference_budget", "tool_budget"):
+            self.assertEqual(self.show()[key]["committed"], 0)
         self.assertEqual(self.cli("show", self.run_id)["assessment"], [["latest", "pass"]])
         folder = self.root / "export"
         seal = self.cli("export", self.run_id, folder, "--include-protected")["record_sha"]
@@ -180,10 +185,13 @@ class Agent(AgentFixture):
     def test_denied_tool(self):
         self.start()
         self.policy("deny", "tool", "development-db")
-        self.cli(*self.run_agent)
+        self.cli(*self.run_agent, error="policy_denied")
         self.assertFalse(self.journal.exists())
-        self.assertEqual(self.show()["agent_calls"], [])
-        self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "revoked")
+        view = self.show()
+        self.assertEqual(view["runs"][0]["state"], "pending")
+        for key in ("agent_calls", "assignments", "reservations", "charges"):
+            self.assertEqual(view[key], [])
+        self.assertTrue(all(b["committed"] == 0 for b in view["balances"]))
 
     def test_tool_budget(self):
         self.binding["tool"]["calls"] = 1
@@ -439,7 +447,7 @@ print("private output")
         submit("tool_evidence_conflict", result_sha="e"*64, source_sha="b"*64)
         old = self.e
         self.start()
-        self.cli(*self.run_agent)
+        self.cli(*self.run_agent, error="tool_capacity_unavailable")
         self.assertEqual(self.show()["agent_calls"], [])
         self.assertFalse(self.server.requests)
         self.e = old

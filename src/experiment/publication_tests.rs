@@ -150,12 +150,18 @@ fn finishing_issue_neither_dispatches_nor_reconciles() {
     let before = view();
     assert_eq!(before["unresolved_operations"][0]["id"], "b".repeat(32));
     assert_eq!(before["runs"][0]["state"], "running");
+    assert_eq!(before["admissions"][0]["delivery"], "pending");
+    assert_eq!(before["charges"][0]["verified"], 1);
+    assert!(before["reservations"][0]["released_by"].is_null());
     assert!(!root.join("published").exists());
     cancel(root, experiment.as_str()).unwrap();
     let after = view();
     assert_eq!(after["operations"].as_array().unwrap().len(), 1);
     assert_eq!(after["operations"][0]["id"], "b".repeat(32));
     assert_eq!(after["activities"][0]["reason"], "interrupted");
+    assert_eq!(after["admissions"][0]["delivery"], "finished");
+    assert_eq!(after["charges"], before["charges"]);
+    assert!(after["reservations"][0]["released_by"].is_string());
     assert_eq!(after["unresolved_operations"], serde_json::json!([]));
 }
 
@@ -340,4 +346,45 @@ fn validate_every_authority_before_filling_a_gap() {
         );
         assert!(marker.exists());
     }
+}
+
+#[test]
+fn failed_issue_rolls_back_delivery_reservation_budget_and_assignment() {
+    let (tmp, mut store, e, mut r) = pending();
+    store
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_issue BEFORE INSERT ON assignment_authority
+        BEGIN SELECT RAISE(ABORT,'fault after reservations'); END;",
+        )
+        .unwrap();
+    let role = wire::Role::Executor;
+    let operation = crate::id();
+    let request_sha = wire::digest(&r.request(role, &operation).unwrap()).unwrap();
+    let err = store
+        .advance(
+            &mut r,
+            crate::record::Event::Start {
+                role,
+                operation,
+                request_sha,
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("fault after reservations"));
+    drop(store);
+    let view = cli(tmp.path(), &["experiment", "show", e.as_str()]).unwrap();
+    for key in [
+        "charges",
+        "reservations",
+        "admissions",
+        "operations",
+        "assignments",
+    ] {
+        assert_eq!(view[key], serde_json::json!([]));
+    }
+    assert_eq!(view["runs"][0]["state"], "pending");
+    assert_eq!(view["balances"].as_array().unwrap().len(), 1);
+    assert_eq!(view["balances"][0]["committed"], 0);
+    assert_eq!(view["balances"][0]["consumed"], 0);
 }

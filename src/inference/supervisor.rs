@@ -3,6 +3,7 @@
 //! A trajectory delegates a bounded allocation once. Only the supervisor
 //! creates adapter activations. Standalone chat has a single controller grant.
 use super::*;
+use crate::admission::{Amounts, Tariff, totals};
 use crate::installation::{Adapter, ToolAdapter};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -22,17 +23,20 @@ pub struct Allocation {
     pub(super) run: String,
     caller: String,
     module_sha: String,
-    actor: String,
+    pub(super) actor: String,
     experiment: String,
-    activity: String,
+    pub(super) activity: String,
     pub(super) chat: crate::installation::Inference,
     pub(super) tool: Option<crate::installation::Tool>,
-    pub(super) requests: u32,
-    pub(super) calls: u32,
+    pub(super) share: Amounts,
+    pub(super) tariff: Tariff,
     pub(super) limit: u32,
 }
 
 impl Allocation {
+    pub(super) fn count(&self, unit: &str) -> i64 {
+        self.share.get(unit).copied().unwrap_or(0)
+    }
     pub(super) fn permits(&self, x: &Exchange, now: i64) -> bool {
         x.schema == "local.exchange/1"
             && x.installation == self.installation
@@ -78,15 +82,6 @@ impl Allocation {
             .clone()
             .context("missing model")?;
         let tool = r.definition.pins.tool.clone();
-        let (requests, calls) = if let Some(t) = &tool {
-            let requests=db.query_row("SELECT requests-(SELECT count(*) FROM inference_calls WHERE experiment=?1 AND allocation<>'returned')
-                FROM inference_budgets WHERE experiment=?1 AND destination=?2",params![scope.target,chat.destination],|r|r.get::<_,u32>(0))?;
-            let calls=db.query_row("SELECT calls-(SELECT count(*) FROM agent_calls WHERE experiment=?1 AND tool_allocation<>'returned')
-                FROM tool_budgets WHERE experiment=?1 AND destination=?2",params![scope.target,t.destination],|r|r.get::<_,u32>(0))?;
-            (requests.min(64), calls.min(64))
-        } else {
-            (1, 0)
-        };
         Ok(Self {
             parent: parent.into(),
             workload_sha: r.definition.pins.workload_sha.clone(),
@@ -105,8 +100,8 @@ impl Allocation {
                 .to_owned(),
             chat,
             tool,
-            requests,
-            calls,
+            share: crate::admission::shares(db, parent)?,
+            tariff: crate::admission::tariff(&r.definition)?,
             limit: r.definition.plan.config["limit"]["value"]
                 .as_u64()
                 .context("missing limit")?
@@ -117,11 +112,38 @@ impl Allocation {
 
 struct Budget {
     plan: Allocation,
-    requests: u32,
-    calls: u32,
+    spent: Amounts,
     started: Instant,
 }
 impl Budget {
+    fn count(&self, unit: &str) -> i64 {
+        self.spent.get(unit).copied().unwrap_or(0)
+    }
+    fn fits(&self, tool: bool) -> Result<bool> {
+        Ok(self
+            .plan
+            .tariff
+            .maximum(tool)?
+            .into_iter()
+            .all(|(u, n)| n <= self.plan.count(&u) - self.count(&u)))
+    }
+    fn observe(&mut self, tool: bool, result: &agent::Receipt) -> Result<()> {
+        let usage = result
+            .chat
+            .as_ref()
+            .map(|o| (o.prompt_tokens, o.completion_tokens));
+        let actual = totals(&self.plan.tariff.parts(
+            tool,
+            usage,
+            Some(result.elapsed.try_into()?),
+        )?)?;
+        for (unit, max) in self.plan.tariff.maximum(tool)? {
+            let n = actual.get(&unit).copied().unwrap_or(0);
+            ensure!(n <= max, "charge exceeds bound");
+            *self.spent.get_mut(&unit).context("missing commitment")? -= max - n;
+        }
+        Ok(())
+    }
     fn reserve(&mut self, offer: &Value, tool: bool) -> Result<()> {
         let p = &self.plan;
         let x: &Exchange = &serde_json::from_value(offer["exchange"].clone())?;
@@ -130,7 +152,8 @@ impl Budget {
             p.permits(x, now)
                 && (p.tool.is_none() || offer["parameters_sha"] == x.request_sha)
                 && self.started.elapsed() < Duration::from_secs(300)
-                && self.calls + self.requests < 64
+                && self.count("calls") + self.count("requests") < 64
+                && self.fits(tool)?
                 && offer["run"] == p.run
                 && offer["ownership"] == 1
                 && offer["revision"] == 1
@@ -144,11 +167,9 @@ impl Budget {
                     && offer["destination"] == t.destination
                     && offer["adapter_sha"] == t.adapter_sha
                     && offer["timeout_ms"] == t.timeout_ms
-                    && self.calls < p.calls
-                    && p.calls <= t.calls,
+                    && p.count("calls") <= i64::from(t.calls),
                 "tool allocation exceeded"
             );
-            self.calls += 1;
         } else {
             let c = &p.chat;
             ensure!(
@@ -159,11 +180,12 @@ impl Budget {
                     && offer["model"] == c.model
                     && offer["max_tokens"] == p.limit
                     && (1..=c.max_tokens).contains(&p.limit)
-                    && self.requests < p.requests
-                    && p.requests <= c.requests,
+                    && p.count("requests") <= i64::from(c.requests),
                 "model allocation exceeded"
             );
-            self.requests += 1;
+        }
+        for (u, n) in p.tariff.maximum(tool)? {
+            *self.spent.entry(u).or_default() += n;
         }
         Ok(())
     }
@@ -330,8 +352,7 @@ pub fn run() -> Result<()> {
         let plan: Allocation = serde_json::from_value(start["allocation"].clone())?;
         let mut budget = Budget {
             plan,
-            requests: 0,
-            calls: 0,
+            spent: Amounts::new(),
             started: Instant::now(),
         };
         if start["schema"] == "agent.assign/1" {
@@ -355,7 +376,7 @@ pub fn run() -> Result<()> {
         let (mut adapter, reuse, key) =
             channels.connect(false, start["adapter"].clone(), &allocation, deadline)?;
         journal.append("received",json!({"allocation":allocation,"offer":sha,"actor":allocation.actor,
-            "requests":b.requests,"calls":b.calls,"adapter_pid":adapter.id(),"supervisor_pid":std::process::id()}))?;
+            "requests":b.count("requests"),"calls":b.count("calls"),"adapter_pid":adapter.id(),"supervisor_pid":std::process::id()}))?;
         let check = || contact(&input);
         adapter.send(offer, deadline)?;
         let accepted = adapter.receive(deadline, check)?;
@@ -453,8 +474,14 @@ mod tests {
                 timeout_ms: 5000,
             },
             tool: None,
-            requests: 1,
-            calls: 0,
+            share: Amounts::from([("requests".into(), 1)]),
+            tariff: Tariff {
+                tokens: 0,
+                meter_tokens: false,
+                prices: None,
+                chat_ms: 0,
+                tool_ms: 0,
+            },
             limit: 32,
         };
         let offer = json!({"schema":"chat.assign/1","run":plan.run,"requests":1,"ownership":1,
@@ -466,8 +493,7 @@ mod tests {
             "request_sha":hash(b"request"),"issued":now,"expires":now+30}});
         let mut budget = Budget {
             plan,
-            requests: 0,
-            calls: 0,
+            spent: Amounts::new(),
             started: Instant::now(),
         };
         for field in [
@@ -491,7 +517,7 @@ mod tests {
         assert!(budget.reserve(&offer, true).is_err());
         budget.reserve(&offer, false)?;
         assert!(budget.reserve(&offer, false).is_err());
-        assert_eq!(budget.requests, 1);
+        assert_eq!(budget.count("requests"), 1);
         Ok(())
     }
 }

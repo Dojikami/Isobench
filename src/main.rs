@@ -1,3 +1,4 @@
+mod admission;
 mod catalog;
 mod evidence;
 mod experiment;
@@ -88,7 +89,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9 or 901–905 installation in place.
+        /// Explicitly upgrade a verified schema 9 or 901–908 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -452,8 +453,8 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             session.local.take();
             let definition = prepared.definition;
             ensure!(
-                definition.pins.inference.is_none(),
-                "use experiment start for inference"
+                definition.pins.inference.is_none() && definition.pins.admission.is_none(),
+                "use experiment start for inference or admission policy"
             );
             let fingerprint = digest(&definition)?;
             let db = session.open(actor, || Store::for_write(home, actor.is_none()))?;

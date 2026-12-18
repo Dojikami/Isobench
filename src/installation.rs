@@ -23,6 +23,7 @@ struct Profile {
     roles: BTreeMap<Role, Module>,
     #[serde(default)]
     reviews: Vec<Link>,
+    admission: Option<crate::admission::Policy>,
     inference: Option<Adapter>,
     tool: Option<ToolAdapter>,
     workload: Option<Workload>,
@@ -182,6 +183,8 @@ pub enum Mechanism {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Pins {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::admission::Policy>,
     pub contract: String,
     pub mechanism: Mechanism,
     pub method: String,
@@ -198,6 +201,9 @@ pub struct Pins {
 }
 impl Pins {
     pub fn validate(&self) -> Result<()> {
+        if let Some(policy) = &self.admission {
+            policy.validate(self)?;
+        }
         if let Some(hash) = &self.observer_sha {
             ensure!(
                 self.inference.is_some() && crate::catalog::sha(hash),
@@ -295,6 +301,7 @@ impl Installation {
             roles.insert(role, entry.sha256);
         }
         let pins = Pins {
+            admission: profile.admission,
             inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,
             observer_sha: profile.observer.as_ref().map(Observer::pin).transpose()?,
             workload_sha: profile.workload.as_ref().map(Workload::pin).transpose()?,

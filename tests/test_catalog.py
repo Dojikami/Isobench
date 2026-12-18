@@ -295,6 +295,8 @@ class Catalog(unittest.TestCase):
                                          conditions={"control_channel": "disconnected"})]), "capability_unverified"),
                 (dict(capabilities=[dict(operation="invoke", name="physical_stop", scope="session",
                                          conditions={"state": "attached"})]), "capability_unverified"),
+                (dict(capabilities=[dict(operation="generate", name="isolation", scope="agent",
+                                         conditions={"level": "isolated"})]), "isolation_unverified"),
                 (dict(capabilities=[dict(operation="invoke", name="cost_attribution", scope="call",
                                          conditions={"result": "interrupted"})]), "capability_unverified")]):
             key = "required@" + str(i + 1)

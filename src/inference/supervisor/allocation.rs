@@ -77,13 +77,7 @@ impl Work<'_> {
                 return Ok(json!({"failure":Failure::InvalidReply}));
             };
             let tool = call.action == "tool";
-            if seq > 64
-                || (if tool {
-                    budget.calls >= plan.calls
-                } else {
-                    budget.requests >= plan.requests
-                })
-            {
+            if seq > 64 || !budget.fits(tool)? {
                 return Ok(json!({"failure":Failure::BudgetExhausted}));
             }
             let mut child = self.scope.clone();
@@ -102,7 +96,7 @@ impl Work<'_> {
             budget.reserve(&offer, tool)?;
             self.journal.append(
                 "reserved",
-                json!({"seq":seq,"offer":offer,"revision":self.authority.revision}),
+                json!({"seq":seq,"offer":offer,"revision":self.authority.revision,"maximum":plan.tariff.maximum(tool)?}),
             )?;
             let reserved = self.elapsed();
             let protocol = if tool { "tool" } else { "chat" };
@@ -150,6 +144,7 @@ impl Work<'_> {
             let received = self.elapsed();
             let result = agent::verify(&plan, &op, &call, &sha, response)?;
             self.check()?;
+            budget.observe(tool, &result)?;
             let event = json!({"schema":"agent.observation/1","operation":op,"actor":plan.actor,"action":call.action,
                 "assignment":child.assignment,"destination":call.destination,"parameters_sha":call.parameters,
                 "offer_sha":sha,"result_sha":hash(result.text.as_bytes()),"service_us":result.elapsed,

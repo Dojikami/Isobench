@@ -20,46 +20,11 @@ use wire::{Generation, Submission, authority::Exchange, digest, hash};
 pub mod agent;
 mod reconciliation;
 pub mod supervisor;
-pub use reconciliation::{Evidence, reconcile};
+pub use reconciliation::{Conflict, Evidence, reconcile};
 
-fn capacity(db: &Connection, e: &str) -> Result<()> {
-    ensure!(
-        db.query_row(
-            "SELECT requests>(SELECT COUNT(*) FROM inference_calls
-        WHERE experiment=?1 AND allocation<>'returned') FROM inference_budgets WHERE experiment=?1",
-            [e],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "inference_budget_exhausted"
-    );
-    ensure!(
-        !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE slot='held'
-                AND (resource IS NULL OR resource=(SELECT destination FROM inference_budgets WHERE experiment=?)))",
-            [e],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "inference_capacity_unavailable"
-    );
-    Ok(())
-}
-
-pub fn precheck(store: &Store, e: &str) -> Result<()> {
-    use rusqlite::OptionalExtension;
-    let destination: Option<String> = store
-        .db
-        .query_row(
-            "SELECT destination FROM inference_budgets WHERE experiment=?",
-            [e],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(d) = destination {
-        if store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tool_budgets WHERE experiment=?)",
-            [e],
-            |r| r.get::<_, bool>(0),
-        )? {
+pub fn precheck(store: &Store, d: &crate::record::Definition, e: &str, a: &str) -> Result<()> {
+    if let Some(pin) = &d.pins.inference {
+        if let Some(tool) = &d.pins.tool {
             ensure!(
                 store.db.query_row(
                     "SELECT kind='agent' FROM actors WHERE id=?",
@@ -68,21 +33,21 @@ pub fn precheck(store: &Store, e: &str) -> Result<()> {
                 )?,
                 "agent_actor_required"
             );
+            store.permit("tool", &tool.destination)?;
         }
-        store.permit("inference", &d)?;
-        if let Err(err) = capacity(&store.db, e) {
-            governance::denial(&store.history, "inference", &err.to_string())?;
-            return Err(err);
-        }
+        store.permit("inference", &pin.destination)?;
+    }
+    if let Err(err) = crate::admission::precheck(&store.db, d, e, a, store.history.actor(), false) {
+        governance::denial(&store.history, "admission", &err.to_string())?;
+        return Err(err);
     }
     Ok(())
 }
 
 pub fn reserve(tx: &Connection, e: &str, op: &str, pin: &Inference) -> Result<()> {
-    capacity(tx, e)?;
     tx.execute(
-        "INSERT INTO inference_calls(operation,experiment,destination,model,adapter_sha,allocation,resource)
-       VALUES(?,?,?,?,?,'reserved',?3)",
+        "INSERT INTO inference_details(operation,experiment,destination,model,adapter_sha)
+        VALUES(?,?,?,?,?)",
         params![op, e, pin.destination, pin.model, pin.adapter_sha],
     )?;
     Ok(())
@@ -116,7 +81,13 @@ struct Reply {
 // A validated controller-generated observation is part of the sealed result.
 // Recheck its binding in the same transaction that consumes the reservation,
 // including after a crash with a staged method event.
-pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<bool> {
+pub fn settle(
+    tx: &Connection,
+    op: &str,
+    event: &Event,
+    reason: &str,
+    t: &crate::admission::Tariff,
+) -> Result<bool> {
     if let Event::Seal { submission, .. } = event {
         let [e] = submission.events.as_slice() else {
             anyhow::bail!("missing observation")
@@ -138,29 +109,56 @@ pub fn settle(tx: &Connection, op: &str, event: &Event, reason: &str) -> Result<
         if let Some(cursor) = &obs.supervisor {
             cursor.commit(tx, op)?;
         }
-        consume(tx, op, &obs)?;
+        consume(tx, op, &obs, t)?;
         return Ok(true);
     }
     // An Issued assignment cannot have dispatched. Once activation was
     // durable, even a local timeout or a lost pipe can hide a real effect.
     let resolved = tx.query_row(
-        "UPDATE inference_calls SET outcome=?,
-        slot=CASE WHEN offer_sha IS NULL THEN 'released' ELSE 'held' END,
-        allocation=CASE WHEN offer_sha IS NULL THEN 'returned' ELSE 'unresolved' END
-        WHERE operation=? AND allocation='reserved' RETURNING allocation='returned'",
-        params![reason, op],
-        |r| r.get(0),
-    )?;
+        "UPDATE inference_details SET outcome=? WHERE operation=? AND outcome IS NULL RETURNING offer_sha IS NULL",
+        params![reason,op],|r|r.get::<_,bool>(0))?;
+    if resolved {
+        crate::admission::settle(
+            tx,
+            op,
+            t,
+            crate::admission::Evidence {
+                tool: false,
+                settlement: Some("returned"),
+                usage: None,
+                elapsed: None,
+                available: true,
+                source: op,
+            },
+        )?;
+    }
     Ok(resolved)
 }
 
-fn consume(tx: &Connection, op: &str, obs: &Observation) -> Result<()> {
-    ensure!(tx.execute("UPDATE inference_calls SET allocation='consumed',slot='released',response_sha=?,provider_id=?,finish=?,elapsed_us=?,
-                prompt_tokens=?,completion_tokens=?,outcome='response' WHERE operation=? AND allocation='reserved'
+fn consume(
+    tx: &Connection,
+    op: &str,
+    obs: &Observation,
+    t: &crate::admission::Tariff,
+) -> Result<()> {
+    ensure!(tx.execute("UPDATE inference_details SET response_sha=?,provider_id=?,finish=?,elapsed_us=?,
+                prompt_tokens=?,completion_tokens=?,outcome='response' WHERE operation=? AND outcome IS NULL
                 AND offer_sha=? AND parameters_sha=? AND model=? AND max_tokens>=?",
                 params![obs.response_sha,obs.provider_id,obs.finish,i64::try_from(obs.elapsed_us)?,obs.prompt_tokens,
                     obs.completion_tokens,op,obs.offer_sha,obs.parameters_sha,obs.model,obs.completion_tokens])?==1,"unbound inference result");
-    Ok(())
+    crate::admission::settle(
+        tx,
+        op,
+        t,
+        crate::admission::Evidence {
+            tool: false,
+            settlement: Some("consumed"),
+            usage: Some((obs.prompt_tokens, obs.completion_tokens)),
+            elapsed: Some(obs.elapsed_us.try_into()?),
+            available: true,
+            source: &obs.response_sha,
+        },
+    )
 }
 
 pub fn supervisor_lock(store: &Store) -> Result<File> {
@@ -193,7 +191,7 @@ fn checked_reply(
         .inference
         .as_ref()
         .context("no inference")?;
-    validate_chat(
+    let reply = validate_chat(
         pin,
         r.definition.plan.config["limit"]["value"]
             .as_u64()
@@ -202,7 +200,14 @@ fn checked_reply(
         offer,
         parameters,
         data,
-    )
+    )?;
+    let obs = &reply.observation;
+    crate::admission::tariff(&r.definition)?.parts(
+        false,
+        Some((obs.prompt_tokens, obs.completion_tokens)),
+        None,
+    )?;
+    Ok(reply)
 }
 fn validate_chat(
     pin: &Inference,
@@ -453,6 +458,11 @@ fn dispatch(
     let Ok((mut session, challenge, cursor)) = acceptance else {
         return fail(Failure::Unavailable);
     };
+    if let Some(s) = &r.definition.selection
+        && s.current(install, &r.definition).is_err()
+    {
+        return fail(Failure::Unavailable);
+    }
     let tx = store.db.transaction_with_behavior(Immediate)?;
     let h = &store.history;
     let ctx = json!({"phase":"activate","offer_sha":sha,"challenge":challenge,"operation":op,"assignment":assignment,"parameters_sha":parameters});
@@ -462,10 +472,12 @@ fn dispatch(
         drop(tx);
         return fail(Failure::Revoked);
     };
+    let review_expiry = crate::admission::activate(&tx, op)?;
     let expires = execute
         .expires()
         .into_iter()
         .chain(call.expires())
+        .chain(review_expiry)
         .fold(scope.expires, i64::min);
     if governance::now()? >= expires {
         drop(tx);
@@ -476,8 +488,8 @@ fn dispatch(
     }
     activate(&tx, assignment, op, &r.run, scope)?;
     {
-        ensure!(tx.execute("UPDATE inference_calls SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
-        WHERE operation=? AND allocation='reserved' AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
+        ensure!(tx.execute("UPDATE inference_details SET offer_sha=?,parameters_sha=?,expires=?,max_tokens=?
+        WHERE operation=? AND outcome IS NULL AND offer_sha IS NULL AND adapter_sha=? AND destination=? AND model=?",
         params![sha,parameters,expires,max_tokens.as_i64(),op,pin.adapter_sha,pin.destination,pin.model])?==1,"no reservation");
     }
     cursor.commit(&tx, op)?;
@@ -570,7 +582,10 @@ pub fn recover(store: &mut Store, r: &mut Record, install: &Installation) -> Res
         if response != json!({"schema":"chat.unknown/1","offer_sha":sha})
             && response["schema"] != "chat.effect/1"
         {
-            let event = result(r, op, &sha, &parameters, response, None)?;
+            let event =
+                result(r, op, &sha, &parameters, response, None).unwrap_or(Event::Failure {
+                    reason: Failure::Unconfirmed,
+                });
             return store.advance(r, event);
         }
     }

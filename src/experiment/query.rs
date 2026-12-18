@@ -14,6 +14,9 @@ fn rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
     while let Some(row) = rows.next()? {
         let mut v = serde_json::Map::new();
         for (i, f) in fields.iter().enumerate() {
+            if f == "ordinal" {
+                continue;
+            }
             v.insert(
                 f.clone(),
                 match row.get_ref(i)? {
@@ -87,15 +90,43 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         FROM experiments e JOIN plans p ON p.experiment=e.id WHERE e.id=?",key)?.pop().context("experiment_missing")?;
     v["checkpoint"] = store.history.status();
     let schema = crate::storage::version(db)?;
-    if schema >= 902 && let Some(budget)=rows(db,
+    let ordinal = if schema >= 1000 { "ordinal" } else { "rowid" };
+    if schema >= 1000 {
+        for (name, sql) in [
+            (
+                "balances",
+                "SELECT scope,unit,experiment,level,parent,actor_limit,destination,allocated AS original,allocated-returned AS allocated,committed,consumed,returned,settled,frozen,allocated-consumed-committed-returned AS available FROM balances WHERE experiment=? ORDER BY rowid",
+            ),
+            (
+                "charges",
+                "SELECT c.*,o.activity,o.assignment,o.run,o.actor,a.funding FROM charges c JOIN operations o ON c.operation=o.id JOIN activities a ON a.id=o.activity WHERE a.experiment=? ORDER BY c.rowid",
+            ),
+            (
+                "reservations",
+                "SELECT r.*,o.activity,o.assignment,o.actor FROM reservations r JOIN operations o ON r.operation=o.id JOIN activities a ON a.id=o.activity WHERE a.experiment=? ORDER BY r.rowid",
+            ),
+            (
+                "admissions",
+                "SELECT d.* FROM admissions d JOIN operations o ON d.operation=o.id JOIN activities a ON a.id=o.activity WHERE a.experiment=? ORDER BY d.rowid",
+            ),
+        ] {
+            v[name] = json!(rows(db, sql, key)?);
+        }
+    }
+    if schema >= 902 && let Some(budget)=rows(db,if schema>=1000 {
+        "SELECT allocated,unit,consumed,committed,allocated-consumed-committed AS available,
+        (SELECT sum(prompt_tokens) FROM inference_details WHERE experiment=?1) AS reported_prompt_tokens,
+        (SELECT sum(completion_tokens) FROM inference_details WHERE experiment=?1) AS reported_completion_tokens
+        FROM balances WHERE scope=?1 AND unit='requests'"
+    }else{
         "SELECT b.requests AS allocated,'requests' AS unit,COUNT(c.operation) FILTER(WHERE c.allocation='consumed') AS consumed,
           COUNT(c.operation) FILTER(WHERE c.allocation IN ('reserved','unresolved')) AS committed,
           b.requests-COUNT(c.operation) FILTER(WHERE c.allocation<>'returned') AS available,
           SUM(c.prompt_tokens) AS reported_prompt_tokens,SUM(c.completion_tokens) AS reported_completion_tokens
          FROM inference_budgets b LEFT JOIN inference_calls c ON b.experiment=c.experiment
-         WHERE b.experiment=? GROUP BY b.experiment",key)?.pop() {
+         WHERE b.experiment=? GROUP BY b.experiment"},key)?.pop() {
         v["inference_budget"]=budget;
-        v["inference_calls"]=json!(rows(db,"SELECT * FROM inference_calls WHERE experiment=? ORDER BY rowid",key)?);
+        v["inference_calls"]=json!(rows(db,&format!("SELECT * FROM inference_calls WHERE experiment=? ORDER BY {ordinal}"),key)?);
         if schema >= 903 {
             let table=if schema>=907 {"effect_evidence"}else{"inference_evidence"};
             v["inference_evidence"]=json!(rows(db,&format!("SELECT e.* FROM {table} e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid"),key)?);
@@ -104,12 +135,13 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     if schema >= 904
         && let Some(budget) = rows(
             db,
-            "SELECT b.calls AS allocated,b.destination, 'calls' AS unit,
+            if schema>=1000 {"SELECT allocated,destination,unit,consumed,committed,allocated-consumed-committed AS available
+            FROM balances WHERE scope=? AND unit='calls'"}else{"SELECT b.calls AS allocated,b.destination, 'calls' AS unit,
           COUNT(*) FILTER(WHERE c.tool_allocation='consumed') AS consumed,
           COUNT(*) FILTER(WHERE c.tool_allocation IN ('reserved','unresolved')) AS committed,
           b.calls-COUNT(*) FILTER(WHERE c.tool_allocation<>'returned') AS available
          FROM tool_budgets b LEFT JOIN agent_calls c ON b.experiment=c.experiment
-         WHERE b.experiment=? GROUP BY b.experiment",
+         WHERE b.experiment=? GROUP BY b.experiment"},
             key,
         )?
         .pop()
@@ -117,7 +149,7 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         v["tool_budget"] = budget;
         v["agent_calls"] = json!(rows(
             db,
-            "SELECT c.*,o.actor,o.action,o.assignment,o.run FROM agent_calls c JOIN operations o ON c.operation=o.id WHERE c.experiment=? ORDER BY c.rowid",
+            &format!("SELECT c.*,o.actor,o.action,o.assignment,o.run FROM agent_calls c JOIN operations o ON c.operation=o.id WHERE c.experiment=? ORDER BY c.{ordinal}"),
             key
         )?);
         if schema >= 905 {
@@ -163,6 +195,14 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         key
     )?);
     v["accounting"] = if v.get("supervisor_allocation").is_some()
+        || v["balances"].as_array().is_some_and(|rows| {
+            rows.iter().any(|b| {
+                b["level"] == "experiment" && (b["committed"] != 0 || !b["frozen"].is_null())
+            })
+        })
+        || v["charges"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|c| c["final"].is_null()))
         || v["obligations"].as_array().is_some_and(|o| !o.is_empty())
         || v.get("tool_budget").is_some_and(|b| b["committed"] != 0)
         || v.get("inference_budget")

@@ -1,0 +1,281 @@
+//! Admission shares the controller's transaction with assignment issue.
+//! No dispatch, separate writer or second service budget lives here.
+mod funds;
+mod policy;
+use crate::{installation::Pins, record::Definition};
+use anyhow::{Context, Result, ensure};
+pub use funds::{activity_end, initialize, shares};
+pub use policy::{Amounts, Policy, Tariff, totals};
+use rusqlite::{Connection, OptionalExtension, params};
+
+struct Admission<'a> {
+    experiment: &'a str,
+    activity: &'a str,
+    actor: &'a str,
+    assignment: &'a str,
+    evaluation: bool,
+    pins: &'a Pins,
+    tariff: Option<Tariff>,
+}
+
+pub fn tariff(d: &Definition) -> Result<Tariff> {
+    Ok(Tariff::new(
+        &d.pins,
+        d.plan.config["limit"]["value"]
+            .as_u64()
+            .context("missing generation limit")?
+            .try_into()?,
+    ))
+}
+
+struct Resource<'a> {
+    kind: &'static str,
+    name: &'a str,
+    capacity: u32,
+    sharing: Option<String>,
+}
+impl Resource<'_> {
+    fn position(&self, db: &Connection) -> Result<u32> {
+        let mut held=db.prepare("SELECT position,capacity,sharing FROM reservations
+            WHERE kind=? AND (resource IS NULL OR resource=?) AND released_by IS NULL ORDER BY position")?;
+        let mut rows = held.query(params![self.kind, self.name])?;
+        let mut next = 1;
+        while let Some(row) = rows.next()? {
+            ensure!(
+                self.sharing.is_some()
+                    && row.get::<_, Option<String>>(2)? == self.sharing
+                    && row.get::<_, u32>(1)? == self.capacity,
+                "{}_capacity_unavailable",
+                self.kind
+            );
+            if row.get::<_, u32>(0)? == next {
+                next += 1;
+            }
+        }
+        ensure!(next <= self.capacity, "{}_capacity_unavailable", self.kind);
+        Ok(next)
+    }
+}
+
+impl Admission<'_> {
+    fn resources(&self, db: &Connection, d: &Definition, op: Option<&str>) -> Result<()> {
+        let mut resources = vec![Resource {
+            kind: "method",
+            name: "local",
+            capacity: 1,
+            sharing: None,
+        }];
+        if !self.evaluation {
+            if self.pins.workload_sha.is_some() {
+                resources.push(Resource {
+                    kind: "guest",
+                    name: "active-vm",
+                    capacity: 1,
+                    sharing: None,
+                });
+            }
+            let policy = self.pins.admission.as_ref();
+            let target =
+                crate::provision::Description::for_installation(self.pins, &d.controller)?.target;
+            for (kind, name, pool) in [
+                (
+                    "inference",
+                    self.pins.inference.as_ref().map(|i| &i.destination),
+                    policy.and_then(|p| p.inference.as_ref()),
+                ),
+                (
+                    "tool",
+                    self.pins.tool.as_ref().map(|t| &t.destination),
+                    policy.and_then(|p| p.tool.as_ref()),
+                ),
+            ] {
+                if let Some(name) = name {
+                    resources.push(Resource {
+                        kind,
+                        name,
+                        capacity: pool.map_or(1, |p| p.positions),
+                        sharing: pool.map(|p| format!("{}:{}", p.sharing, target)),
+                    });
+                }
+            }
+        }
+        for resource in resources {
+            let position = resource.position(db)?;
+            if let Some(op) = op {
+                db.execute(
+                    "INSERT INTO reservations VALUES(?,?,?,?,?,?,NULL)",
+                    params![
+                        op,
+                        resource.kind,
+                        resource.name,
+                        position,
+                        resource.capacity,
+                        resource.sharing
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn precheck(
+    db: &Connection,
+    d: &Definition,
+    experiment: &str,
+    activity: &str,
+    actor: &str,
+    evaluation: bool,
+) -> Result<()> {
+    let admission = Admission {
+        experiment,
+        activity,
+        actor,
+        assignment: "",
+        evaluation,
+        pins: &d.pins,
+        tariff: (!evaluation && d.pins.inference.is_some())
+            .then(|| tariff(d))
+            .transpose()?,
+    };
+    admission.shares(db, false)?;
+    admission.resources(db, d, None)
+}
+
+pub fn issue(db: &Connection, d: &Definition, op: &str) -> Result<()> {
+    let (e,a,actor,id,eval,revision,plan):(String,String,String,String,bool,i64,i64)=db.query_row(
+        "SELECT a.experiment,a.id,o.actor,o.assignment,a.kind='evaluation',a.revision,p.revision
+         FROM operations o JOIN activities a ON o.activity=a.id JOIN executions x ON x.id=o.run
+         JOIN planned_runs p ON p.id=x.planned WHERE o.id=? AND p.experiment=a.experiment AND p.revision=1",
+        [op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+    let admission = Admission {
+        experiment: &e,
+        activity: &a,
+        actor: &actor,
+        assignment: &id,
+        evaluation: eval,
+        pins: &d.pins,
+        tariff: (!eval && d.pins.inference.is_some())
+            .then(|| tariff(d))
+            .transpose()?,
+    };
+    let (configuration, contract, expires) = if let Some(s) = &d.selection {
+        s.contract(d)?
+    } else {
+        (
+            wire::digest(d)?,
+            wire::digest(&("enforcement/1", &d.controller, &d.pins))?,
+            None,
+        )
+    };
+    let now = crate::governance::now()?;
+    ensure!(
+        expires.is_none_or(|end| now < end),
+        "capability_unverified expired qualification"
+    );
+    db.execute(
+        "INSERT INTO admissions VALUES(?,?,?,?,?,?,'pending')",
+        params![op, configuration, contract, expires, revision, plan],
+    )?;
+    admission.resources(db, d, Some(op))?;
+    admission.shares(db, true)?;
+    // This unit counts issued role assignments, including failed attempts.
+    let items = policy::Parts::from([(("admissions".into(), "issue".into()), 1)]);
+    funds::charge(db, op, &id, items.clone())?;
+    funds::report(db, op, &items, false, false, &contract)?;
+    if let Some(t) = admission.tariff
+        && d.pins.tool.is_none()
+    {
+        funds::charge(db, op, &id, t.bounds(false)?)?;
+    }
+    Ok(())
+}
+
+pub fn activate(db: &Connection, op: &str) -> Result<Option<i64>> {
+    let expires=db.query_row("UPDATE admissions SET delivery='active' WHERE operation=?1 AND delivery='pending'
+        AND (expires IS NULL OR expires>?2) AND EXISTS(SELECT 1 FROM operations o JOIN activities a ON a.id=o.activity
+        WHERE o.id=?1 AND a.revision=admissions.activity_revision)
+        AND NOT EXISTS(SELECT 1 FROM reservations WHERE operation=?1 AND released_by IS NOT NULL)
+        RETURNING expires",params![op,crate::governance::now()?],|r|r.get(0)).context("inactive or expired reservation")?;
+    Ok(expires)
+}
+
+pub fn child(
+    db: &Connection,
+    parent: &str,
+    op: &str,
+    id: &str,
+    tool: bool,
+    t: &Tariff,
+    released_by: Option<&str>,
+) -> Result<()> {
+    funds::delegate(db, parent, op, id, t.bounds(tool)?)?;
+    let kind = if tool { "tool" } else { "inference" };
+    // A serial trajectory lends its position to each child. A lost
+    // effect inherits that position atomically when the journal is fenced.
+    if released_by.is_none() {
+        release(db, parent, kind, op)?;
+    }
+    ensure!(
+        db.execute(
+            "INSERT INTO reservations SELECT ?,kind,resource,position,capacity,sharing,?
+        FROM reservations WHERE operation=? AND kind=? AND (released_by IS NULL OR released_by=?1)",
+            params![op, released_by, parent, kind]
+        )? == 1,
+        "missing parent position"
+    );
+    Ok(())
+}
+pub fn release(db: &Connection, op: &str, kind: &str, evidence: &str) -> Result<()> {
+    ensure!(db.execute("UPDATE reservations SET released_by=? WHERE operation=? AND kind=? AND released_by IS NULL",
+        params![evidence,op,kind])?==1,"availability_conflict");
+    Ok(())
+}
+
+pub fn finish(db: &Connection, op: &str, ceased: bool, delegated: bool) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE admissions SET delivery='finished' WHERE operation=? AND delivery<>'finished'",
+            [op]
+        )? == 1,
+        "duplicate close"
+    );
+    db.execute(
+        "UPDATE reservations SET released_by=?1 WHERE operation=?1 AND released_by IS NULL
+        AND (kind='method' OR (kind='guest' AND ?2) OR (kind IN ('inference','tool') AND ?3))",
+        params![op, ceased, delegated],
+    )?;
+    funds::finish(db, op)
+}
+
+pub struct Evidence<'a> {
+    pub tool: bool,
+    pub settlement: Option<&'a str>,
+    pub usage: Option<(u32, u32)>,
+    pub elapsed: Option<i64>,
+    pub available: bool,
+    pub source: &'a str,
+}
+pub fn settle(db: &Connection, op: &str, t: &Tariff, fact: Evidence<'_>) -> Result<()> {
+    let mut items = t.parts(fact.tool, fact.usage, fact.elapsed)?;
+    let provisional = fact.settlement.is_none() && fact.usage.is_some();
+    if fact.settlement.is_none() {
+        items.retain(|(unit, part), _| {
+            unit == "service_ms"
+                || (provisional && matches!(part.as_str(), "input" | "output" | "completion"))
+        });
+    }
+    funds::report(
+        db,
+        op,
+        &items,
+        fact.settlement == Some("returned"),
+        provisional,
+        fact.source,
+    )?;
+    if fact.available {
+        db.execute("UPDATE reservations SET released_by=? WHERE operation=? AND kind=? AND released_by IS NULL",
+            params![fact.source,op,if fact.tool{"tool"}else{"inference"}])?;
+    }
+    funds::finish(db, op)
+}

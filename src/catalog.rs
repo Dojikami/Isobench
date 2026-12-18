@@ -23,6 +23,23 @@ pub struct Capability {
     pub name: String,
     pub scope: String,
     pub conditions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Control>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub target: String,
+    pub location: String,
+    pub unit: String,
+    pub maximum: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delay_ms: Option<u32>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +173,11 @@ impl Requirements {
                 id(&cap.operation)
                     && id(&cap.name)
                     && id(&cap.scope)
+                    && cap.control.as_ref().is_none_or(|c| c.maximum > 0
+                        && id(&c.target)
+                        && id(&c.unit)
+                        && id(&c.location)
+                        && (c.enforced_by.is_some() || c.observed_by.is_some()))
                     && cap.conditions.iter().all(|(k, v)| id(k) && id(v)),
                 "invalid capability requirement"
             );

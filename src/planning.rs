@@ -175,6 +175,7 @@ impl Resolution {
                         "generation limit exceeds binding"
                     );
                 }
+                desc.contract(&row.configuration, &self.reviews)?;
                 for needed in [&w.requires, requires, &profile.requires] {
                     desc.require(needed, &row.configuration, &self.reviews)?;
                 }
@@ -220,6 +221,19 @@ impl Selection {
         );
         Ok(())
     }
+    pub fn contract(&self, d: &Definition) -> Result<(String, String, Option<i64>)> {
+        let desc = Description::for_installation(&d.pins, &d.controller)?;
+        let scope = &self.selected()?.configuration;
+        let reviews: Vec<_> = self
+            .resolution
+            .reviews
+            .iter()
+            .filter(|r| r.configuration == *scope)
+            .collect();
+        let expires = reviews.iter().filter_map(|r| r.expires).min();
+        let sha = digest(&("enforcement/1", desc, scope, reviews))?;
+        Ok((scope.clone(), sha, expires))
+    }
     fn selected(&self) -> Result<&Row> {
         self.resolution
             .combinations
@@ -235,6 +249,11 @@ impl Selection {
             .filter(|r| self.resolution.includes(r))
             .collect();
         ensure!(now == self.resolution.reviews, "qualification changed");
+        let at = crate::governance::now()?;
+        ensure!(
+            self.contract(d)?.2.is_none_or(|end| at < end),
+            "capability_unverified expired qualification"
+        );
         Ok(())
     }
     pub fn summary(&self) -> Value {
@@ -352,6 +371,14 @@ pub fn prepare_input(
         combinations: vec![],
         reviews: install.reviews(&desc)?,
     };
+    let at = crate::governance::now()?;
+    ensure!(
+        resolution
+            .reviews
+            .iter()
+            .all(|r| r.expires.is_none_or(|end| at < end)),
+        "capability_unverified expired qualification"
+    );
     let (rows, w) = resolution.expand(&desc, &key)?;
     install.preflight()?;
     let op = catalog::method(&resolution.definitions, &w.method)?.0;

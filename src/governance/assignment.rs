@@ -66,15 +66,22 @@ pub fn issue(
     .require()?;
     if let Some((_, _, assignment)) = linked {
         index(db, h, &assignment, &d)?;
-        let destination: Option<String> = db
-            .query_row(
-                "SELECT destination FROM inference_calls WHERE operation=?",
-                [operation],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(destination) = destination {
-            let call = decide(db,h,h.actor(),"inference",&destination,
+        let mut services=db.prepare("SELECT kind,resource FROM reservations WHERE operation=? AND kind IN ('inference','tool')")?;
+        let mut rows = services.query([operation])?;
+        while let Some(row) = rows.next()? {
+            let action: String = row.get(0)?;
+            let destination: String = row.get(1)?;
+            if action == "tool" {
+                ensure!(
+                    db.query_row(
+                        "SELECT kind='agent' FROM actors WHERE id=?",
+                        [h.actor()],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "agent_actor_required"
+                );
+            }
+            let call = decide(db,h,h.actor(),&action,&destination,
                 json!({"phase":"reserve","run":run,"operation":operation,"assignment":assignment,"request_sha":request}))?.require()?;
             index(db, h, &assignment, &call)?;
         }
@@ -108,7 +115,20 @@ impl Store {
         ensure!(link.is_some() || target == b.run, "inactive_assignment");
         let (activity, assignment) = link.unzip();
         let at = now()?;
-        let expires = d.expires().unwrap_or(at + 30).min(at + 30);
+        let expiry: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT expires FROM admissions WHERE operation=?",
+                [&b.operation],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let expires = d
+            .expires()
+            .into_iter()
+            .chain(expiry)
+            .fold(at + 30, i64::min);
         ensure!(at < expires, "expired_grant");
         Ok(Exchange {
             schema: "local.exchange/1".into(),
@@ -223,6 +243,10 @@ fn project_children(store: &Store, d: &Value, out: &mut Vec<Value>) -> Result<()
     let Some((seq,head,revision))=db.query_row(
         "SELECT seq,head,revision FROM supervisor_checkpoints WHERE operation=? AND revision IS NOT NULL",
         [parent],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,i64>(2)?))).optional()? else {return Ok(())};
+    // The original issue check did not authorize any delegated calls.
+    if d["revision"].as_i64().is_some_and(|r| r < revision) {
+        return Ok(());
+    }
     let action = d["action"].as_str().context("decision action")?;
     let target = d["target"].as_str().context("decision target")?;
     let mut row = d.clone();

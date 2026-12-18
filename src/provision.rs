@@ -26,12 +26,39 @@ pub struct Description {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<crate::installation::Tool>,
 }
+// Select enforcement and observation independently. The complete deployment
+// digest also binds adapter dependencies, module hashes and policy settings.
+fn covers(have: &Capability, need: &Capability) -> bool {
+    if have.operation != need.operation
+        || have.scope != need.scope
+        || have.name != need.name
+        || have.conditions != need.conditions
+    {
+        return false;
+    }
+    match (&have.control, &need.control) {
+        (None, None) => true,
+        (Some(h), Some(n)) => {
+            h.target == n.target
+                && h.location == n.location
+                && h.unit == n.unit
+                && h.maximum == n.maximum
+                && (n.enforced_by.is_some() || n.observed_by.is_some())
+                && (n.enforced_by.is_none() || h.enforced_by == n.enforced_by)
+                && (n.observed_by.is_none() || h.observed_by == n.observed_by)
+                && n.max_delay_ms
+                    .is_none_or(|ms| h.max_delay_ms.is_some_and(|delay| delay <= ms))
+        }
+        _ => false,
+    }
+}
 impl Description {
     pub fn for_installation(pins: &Pins, controller: &str) -> Result<Self> {
         // New runners must explicitly declare their own supported guarantees.
-        let capabilities = match pins.mechanism {
+        let mut capabilities = match pins.mechanism {
             Mechanism::RestrictedWasm => vec![Capability {
                 operation: pins.method.clone(),
+                control: None,
                 name: "bounded-reply".into(),
                 scope: "invocation".into(),
                 conditions: [
@@ -41,6 +68,9 @@ impl Description {
                 .into(),
             }],
         };
+        if let Some(policy) = &pins.admission {
+            capabilities.extend(policy.controls(pins));
+        }
         let mut operations = vec![Operation {
             name: pins.method.clone(),
             contract: pins.contract.clone(),
@@ -97,15 +127,59 @@ impl Description {
             self.supports(op)?;
         }
         for cap in &requirements.capabilities {
-            ensure!(
-                self.capabilities.contains(cap)
-                    && reviews.iter().any(|q| q.target == self.target
-                        && q.configuration == scope
-                        && q.capability == *cap),
-                "capability_unverified for {cap:?}, target {}, configuration {scope}",
-                self.target
-            );
+            self.match_capability(cap, scope, reviews)?;
         }
+        Ok(())
+    }
+    pub fn contract(&self, scope: &str, reviews: &[Qualification]) -> Result<()> {
+        for cap in self.capabilities.iter().filter(|c| c.control.is_some()) {
+            self.match_capability(cap, scope, reviews)?;
+        }
+        Ok(())
+    }
+    fn match_capability(
+        &self,
+        cap: &Capability,
+        scope: &str,
+        reviews: &[Qualification],
+    ) -> Result<()> {
+        let qualified = |need: &Capability| {
+            self.capabilities.iter().any(|c| covers(c, need))
+                && reviews.iter().any(|q| {
+                    q.target == self.target
+                        && q.configuration == scope
+                        && covers(&q.capability, need)
+                })
+        };
+        let mut enforcement = cap.clone();
+        let mut observation = cap.clone();
+        if let Some(c) = &mut enforcement.control {
+            c.observed_by = None;
+        }
+        if let Some(c) = &mut observation.control {
+            c.enforced_by = None;
+            c.max_delay_ms = None;
+        }
+        let matched = match &cap.control {
+            None => qualified(cap),
+            Some(c) => {
+                (c.enforced_by.is_some() || c.observed_by.is_some())
+                    && (c.enforced_by.is_none() || qualified(&enforcement))
+                    && (c.observed_by.is_none() || qualified(&observation))
+                    && (c.max_delay_ms.is_none() || c.enforced_by.is_some())
+            }
+        };
+        let code = if cap.name == "isolation" {
+            "isolation_unverified"
+        } else {
+            "capability_unverified"
+        };
+        ensure!(
+            matched,
+            "{code} for {cap:?}, target {}, configuration {scope}, available {:?}",
+            self.target,
+            self.capabilities
+        );
         Ok(())
     }
 }
@@ -127,16 +201,26 @@ pub struct Qualification {
     issuer: String,
     evidence_sha: String,
     limitations: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
 }
 impl Qualification {
     pub fn check(&self, desc: &Description) -> Result<()> {
         ensure!(
-            self.schema == "qualification/1"
+            self.schema
+                == if self.capability.control.is_some() {
+                    "qualification/2"
+                } else {
+                    "qualification/1"
+                }
                 && self.target == desc.target
                 && sha(&self.configuration)
                 && sha(&self.evidence_sha)
                 && id(&self.issuer)
-                && desc.capabilities.contains(&self.capability)
+                && desc
+                    .capabilities
+                    .iter()
+                    .any(|c| covers(c, &self.capability))
                 && !self.limitations.trim().is_empty()
                 && self.limitations.len() <= 1024,
             "invalid or out-of-scope qualification"

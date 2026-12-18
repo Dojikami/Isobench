@@ -294,8 +294,7 @@ fn accept(
         )?),
         Action::Resume { experiment, .. } => {
             decision::active(&store.db, experiment)?;
-            execution::permit_next(store, experiment)?;
-            execution::validate(store, experiment, &load()?)?;
+            execution::permit_next(store, experiment, load)?;
             None
         }
         Action::Reconcile {
@@ -416,6 +415,9 @@ fn deliver(
                     "command_rejected",
                 )?;
                 let tx = store.db.transaction_with_behavior(Immediate)?;
+                if let Some(conflict) = err.downcast_ref::<crate::inference::Conflict>() {
+                    conflict.freeze(&tx)?;
+                }
                 store
                     .history
                     .commit(tx, &format!("denied {} {sha}", cmd.command_id.as_str()))?;
@@ -429,10 +431,13 @@ fn deliver(
             execution::drive(store, &experiment, &i, steps)
         };
         if let Err(err) = run() {
-            if matches!(
-                err.to_string().as_str(),
-                "inference_budget_exhausted" | "inference_capacity_unavailable"
-            ) {
+            let code = err.to_string();
+            if code.ends_with("_capacity_unavailable")
+                || code.ends_with("_budget_exhausted")
+                || code.starts_with("budget_exhausted ")
+                || code == "budget_frozen"
+                || code.starts_with("capability_unverified ")
+            {
                 bail!("resume_accepted: {err}");
             }
             if matches!(
@@ -477,6 +482,10 @@ pub fn framed(
             "outcome_unknown"
         } else if code.starts_with("capability_unverified ") {
             "capability_unverified"
+        } else if code.starts_with("isolation_unverified ") {
+            "isolation_unverified"
+        } else if code.starts_with("budget_exhausted ") {
+            "budget_exhausted"
         } else if matches!(
             code.as_str(),
             "command_conflict"
@@ -494,6 +503,11 @@ pub fn framed(
                 | "live_revocation_unavailable"
                 | "inference_budget_exhausted"
                 | "inference_capacity_unavailable"
+                | "tool_capacity_unavailable"
+                | "guest_capacity_unavailable"
+                | "method_capacity_unavailable"
+                | "tool_budget_exhausted"
+                | "budget_frozen"
                 | "inference_in_progress"
                 | "inference_evidence_unavailable"
                 | "inference_evidence_conflict"
@@ -531,6 +545,7 @@ mod tests {
         };
         let d = Definition {
             pins: Pins {
+                admission: None,
                 inference: None,
                 tool: None,
                 workload_sha: None,

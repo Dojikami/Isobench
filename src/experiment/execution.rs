@@ -169,6 +169,7 @@ pub fn transition(
             "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
             params![op, r.run],
         )?;
+        crate::admission::issue(tx, &r.definition, op)?;
         if role == Role::Executor
             && r.definition.pins.tool.is_none()
             && let Some(pin) = &r.definition.pins.inference
@@ -202,7 +203,14 @@ pub fn transition(
         let resolved = if live && r.definition.pins.tool.is_some() {
             executor_ceased
         } else {
-            !live || crate::inference::settle(tx, op, event, reason)?
+            !live
+                || crate::inference::settle(
+                    tx,
+                    op,
+                    event,
+                    reason,
+                    &crate::admission::tariff(&r.definition)?,
+                )?
         };
         let (operation, reconciliation, assignment) = if resolved {
             (status, "resolved", "closed")
@@ -306,6 +314,7 @@ pub fn transition(
             }
             _ => bail!("unsupported operation transition"),
         }
+        crate::admission::finish(tx, op, resolved, live && r.definition.pins.tool.is_some())?;
     }
     decision::bump(tx, &w.experiment)
 }
@@ -364,6 +373,7 @@ fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
     } else {
         advance(&tx, &w.work, "failed", Some("publication_failed"), None)?;
     }
+    crate::admission::activity_end(&tx, w.work.as_str())?;
     decision::bump(&tx, &w.experiment)?;
     store.history.commit(tx, "workload.publication")
 }
@@ -376,6 +386,7 @@ fn gap(store: &mut Store, w: &Work, run: &str, reason: &str) -> Result<()> {
         params![reason, run],
     )?;
     decision::bump(&tx, &w.experiment)?;
+    crate::admission::activity_end(&tx, w.evaluation.as_str())?;
     store.history.commit(tx, "evaluation.evidence_gap")
 }
 
@@ -390,23 +401,38 @@ fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
 
 // Refuse an already prohibited first step before issuing a resume receipt.
 // Every later step and actual invocation still passes its own current check.
-pub fn permit_next(store: &Store, e: &ExperimentId) -> Result<()> {
-    if let Some((run, _, _, _)) = next_run(store, e)? {
-        let work = work(&store.db, &run)?.context("unknown_run")?;
-        let phase = state(&store.db, &work.work)?;
-        let action = match phase.as_str() {
-            "pending" | "running" | "finalizing" => "execute",
-            _ => "evaluate",
-        };
-        store.permit(action, e.as_str())?;
-        if phase=="pending" {
-            crate::inference::precheck(store,e.as_str())?;
-        } else if phase=="running" && store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inference_calls WHERE experiment=?1 AND allocation='reserved'
-              UNION ALL SELECT 1 FROM tool_budgets WHERE experiment=?1)",
-            [e.as_str()], |r|r.get::<_,bool>(0))? {
+pub fn permit_next(
+    store: &Store,
+    e: &ExperimentId,
+    load: impl FnOnce() -> Result<Installation>,
+) -> Result<()> {
+    let Some((run, c, n, _)) = next_run(store, e)? else {
+        return validate(store, e, &load()?);
+    };
+    let work = work(&store.db, &run)?.context("unknown_run")?;
+    let phase = state(&store.db, &work.work)?;
+    let action = match phase.as_str() {
+        "pending" | "running" | "finalizing" => "execute",
+        _ => "evaluate",
+    };
+    store.permit(action, e.as_str())?;
+    validate(store, e, &load()?)?;
+    match phase.as_str() {
+        "pending" => {
+            let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
+            crate::inference::precheck(store, &d, e.as_str(), work.work.as_str())?;
+        }
+        "running"
+            if store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM reservations r JOIN operations o ON o.id=r.operation
+             WHERE o.run=? AND o.state='running' AND r.kind='inference')",
+                [run],
+                |r| r.get::<_, bool>(0),
+            )? =>
+        {
             drop(crate::inference::supervisor_lock(store)?);
         }
+        _ => {}
     }
     Ok(())
 }
@@ -417,7 +443,8 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation) -> Result<b
     let w = work(&store.db, &run)?.context("unknown_run")?;
     if state(&store.db, &w.work)? == "pending" {
         store.permit("execute", e.as_str())?;
-        crate::inference::precheck(store, e.as_str())?;
+        let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
+        crate::inference::precheck(store, &d, e.as_str(), w.work.as_str())?;
     }
     if !store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)",

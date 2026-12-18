@@ -338,6 +338,8 @@ flag.write_text("escaped")
         self.cli(*self.resume, "--steps", "3")
         self.assertEqual(self.cli("show", self.run_id)["assessment"], [["latest", "pass"]])
         self.assertEqual(len(self.show()["agent_calls"]), 6)
+        self.cli(*self.run_agent, error="guest_capacity_unavailable")
+        self.assertEqual(self.show()["runs"][1]["state"], "pending")
         self.binding["workload"]["args"][-1] = "0"*64
         self.profile.write_text(json.dumps(self.binding))
         self.cli(*self.run_agent, error="installation_changed")

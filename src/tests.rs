@@ -8,6 +8,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     let mut db = Store::open(tmp.path(), true).unwrap();
     let method = String::from("synthetic.1");
     let pins = Pins {
+        admission: None,
         inference: None,
         tool: None,
         workload_sha: None,
