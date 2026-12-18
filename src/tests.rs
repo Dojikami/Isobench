@@ -8,6 +8,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     let mut db = Store::open(tmp.path(), true).unwrap();
     let method = String::from("synthetic.1");
     let pins = Pins {
+        preservation: None,
         admission: None,
         inference: None,
         tool: None,
@@ -66,6 +67,7 @@ fn sealed(r: &Record, op: &str) -> Event {
         events: vec![],
     };
     Event::Seal {
+        capture: None,
         seal: r.seal(op, &s).unwrap(),
         submission: s,
     }

@@ -61,6 +61,11 @@ pub enum Event {
     Seal {
         submission: Submission,
         seal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<Box<crate::preservation::Capture>>,
+    },
+    Withheld {
+        observation: Value,
     },
     Assessed {
         assessment: Assessment,
@@ -90,6 +95,7 @@ pub enum Failure {
     Deadline,
     Interrupted,
     Rejected,
+    Restricted,
     InvalidReply,
     Unavailable,
 }
@@ -129,7 +135,10 @@ pub fn valid_id(s: &str) -> bool {
 impl Record {
     pub fn submission(&self) -> Option<(&Submission, &str)> {
         self.log.iter().find_map(|event| {
-            if let Event::Seal { submission, seal } = event {
+            if let Event::Seal {
+                submission, seal, ..
+            } = event
+            {
                 Some((submission, seal.as_str()))
             } else {
                 None
@@ -234,7 +243,9 @@ impl Record {
                         _ => bail!("invalid stage"),
                     }
                 }
-                Event::Seal { submission, seal } if stage == Executing => {
+                Event::Seal {
+                    submission, seal, ..
+                } if stage == Executing => {
                     submission.validate(&self.definition.plan)?;
                     ensure!(
                         self.seal(op, submission)? == *seal,
@@ -254,6 +265,13 @@ impl Record {
                         Disputed
                     }
                 }
+                Event::Withheld { .. }
+                    if stage == Executing
+                        && self.definition.pins.inference.is_some()
+                        && self.definition.pins.tool.is_none() =>
+                {
+                    Failed
+                }
                 Event::Failure { .. } if stage.running() => Failed,
                 Event::Cancelled if stage.next().is_some() => Cancelled,
                 _ => bail!("invalid transition"),
@@ -262,10 +280,11 @@ impl Record {
         Ok(stage)
     }
     pub fn summary(&self, stage: Stage) -> Result<Value> {
-        let failure = self
-            .log
-            .last()
-            .filter(|e| matches!(e, Event::Failure { .. }));
+        let failure = self.log.last().and_then(|e| match e {
+            Event::Failure { .. } => Some(json!(e)),
+            Event::Withheld { .. } => Some(json!({"event":"failure","reason":"restricted"})),
+            _ => None,
+        });
         let last_role = self.log.iter().rev().find_map(|e| {
             if let Event::Start { role, .. } = e {
                 Some(role)

@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -216,6 +217,96 @@ def repair(record, sub, journal):
     return expected, [dict(task=task["id"], verdict=verdict, detail=detail)]
 
 
+def verify_manifest(folder, r, sealed):
+    """Derive the complete handoff from the externally pinned record."""
+    c = sealed.get("capture")
+    if c is None:  # historical and standalone method records
+        return
+
+    def safe(path, directory=False):
+        meta = path.lstat()
+        need(not getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        if directory:
+            need(stat.S_ISDIR(meta.st_mode))
+        else:
+            need(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and not meta.st_mode & 0o222)
+
+    for parent in (folder.absolute(), *folder.absolute().parents):
+        safe(parent, True)
+    safe(folder / "record.json")
+    need({p.name for p in folder.iterdir()} == {"record.json", "objects", "manifests"})
+    for part in ("objects", "manifests"):
+        safe(folder / part, True)
+    publication = c["publication"]
+    need(re.fullmatch("[a-f0-9]{32}", publication))
+    mid = digest(["manifest/1", publication])
+    manifest = folder / "manifests" / (mid + ".json")
+    need(list(manifest.parent.iterdir()) == [manifest])
+    safe(manifest)
+    with manifest.open("rb") as f:
+        raw = f.read(4 * 1024 * 1024 + 1)
+    need(len(raw) <= 4 * 1024 * 1024 and hashlib.sha256(raw).hexdigest() == c["manifest_sha"],
+         "manifest seal mismatch")
+    work = r["log"][0]
+    sub = sealed["submission"]
+    pins = r["definition"]["pins"]
+    policy = pins.get("preservation", dict(boundary="submission", selection="final",
+                                           milestones=[], max_artifact_bytes=None))
+    op = work["operation"]
+    attempts, entries, observations, gaps = [], [], [], []
+
+    def add(task, n, source, name, data, media):
+        aid = digest(["artifact/1", publication, len(entries)])
+        path = folder / "objects" / aid
+        safe(path)
+        with path.open("rb") as f:
+            need(f.read(len(data)+1) == data, "artifact mismatch")
+        entries.append(dict(artifact=aid, task=task, attempt=n, source=source, name=name,
+                            sha256=hashlib.sha256(data).hexdigest(), length=len(data), media_type=media))
+
+    n = previous = 0
+    for i, event in enumerate(sub["events"]):
+        seq, data, task = event["seq"], event["data"], event["task"]
+        live = "inference" in pins
+        need(seq > previous and (not live or seq == previous+1))
+        ref = dict(source=op, sequence=seq, task=task, index=i, sha256=digest(event),
+                   scope="supervisor" if live else "method_report", missing_before=seq-previous-1)
+        previous = seq
+        if "tool" in pins:
+            child = data["operation"]
+            need(data["actor"] == c["actor"])
+            ref.update(journal_sequence=3+3*seq, operation=child)
+            if policy["boundary"] == "tool_then_submission" and data["action"] == "tool":
+                n += 1
+                selected = policy["selection"] == "all" or n in policy["milestones"]
+                attempts.append(dict(task=task, number=n, source=child, boundary="tool",
+                                     intent_sequence=2+3*seq, observation=i, selected=selected))
+                if selected:
+                    add(task, n, child, "result", data["tool_result"].encode(), "text/plain;charset=utf-8")
+        observations.append(ref)
+    for number in policy["milestones"]:
+        if number > n:
+            gaps.append(dict(task=sub["items"][0]["task"], boundary="tool",
+                             number=number, reason="missing_milestone"))
+    for index, item in enumerate(sub["items"]):
+        if item["state"] == "produced":
+            task = item["task"]
+            attempts.append(dict(task=task, number=n+1, source=op, boundary="submission",
+                                 item=index, selected=True))
+            for a in item["artifacts"]:
+                add(task, n+1, op, a["name"], bytes(a["bytes"]), "application/octet-stream")
+    need({p.name for p in (folder / "objects").iterdir()} == {a["artifact"] for a in entries})
+    expected = dict(schema="manifest/1", manifest=mid, publication=publication, experiment=c["experiment"],
+                    activity=c["activity"], assignment=c["assignment"], actor=c["actor"], run=r["run"],
+                    execution=op, instance_sha=work.get("instance_sha"), request_sha=work["request_sha"],
+                    fingerprint=r["fingerprint"], seal=sealed["seal"], submission_sha=digest(sub),
+                    collector="controller/1", controller=r["definition"]["controller"], rule="preservation/1",
+                    policy=policy, access="restricted", retention="operator_managed", store="private_local_volume",
+                    entries=entries, attempts=attempts, observations=observations, gaps=gaps,
+                    terminal_sequence=len(observations) if "inference" in pins else None)
+    need(raw == encode(ordered(expected)).encode(), "incomplete or substituted manifest")
+
+
 def audit(folder, seal, journal=None):
     file = folder / "record.json"
     need(not folder.is_symlink() and not file.is_symlink() and file.is_file())
@@ -234,6 +325,7 @@ def audit(folder, seal, journal=None):
     sub = sealed["submission"]
     target = digest(["submission/2", r["run"], work["operation"], r["fingerprint"], sub])
     need(target == sealed["seal"])
+    verify_manifest(folder, r, sealed)
     t = dict(plan=p, submission=sub, seal=target, key=d["key"])
     a = assessed["assessment"]
     for start, body in [(work, p), (judge, t), (check, [t, a])]:

@@ -162,6 +162,23 @@ impl Admission<'_> {
             }
             amounts.insert(unit, n);
         }
+        // An explicit milestone needs room for those tool turns and the
+        // generation required by the existing supervised submission protocol.
+        if let (Some(tariff), Some(policy)) = (&self.tariff, &self.pins.preservation)
+            && policy.required_tools() > 0
+        {
+            let mut minimum = tariff.maximum(false)?;
+            for (unit, cost) in tariff.maximum(true)? {
+                let n = minimum.entry(unit).or_default();
+                *n = n.saturating_add(cost.saturating_mul(policy.required_tools()));
+            }
+            ensure!(
+                minimum
+                    .iter()
+                    .all(|(u, n)| amounts.get(u).copied().unwrap_or_default() >= *n),
+                "attempt coverage unavailable"
+            );
+        }
         Ok(amounts)
     }
 }

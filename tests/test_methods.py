@@ -151,6 +151,25 @@ class Methods(unittest.TestCase):
             self.assertEqual(self.cli("report", r["run"])["view"]["data"]["counts"], [1, 1])
             self.export(r)
 
+    def test_governed_large_multifile_publication(self):
+        jobs = [task(f"row{i}", {f"bin{j}": [i, j, 255, 0]*2 for j in range(16)}) for i in range(32)]
+        key = keys(**{item["id"]: list(item["input"].values()) for item in jobs})
+        args = [save(self.root / "plan", fixture(jobs)), "--key", save(self.root / "key", key)]
+        refs = self.cli("experiment", "start", *args)["references"]
+        self.cli("experiment", "resume", refs["experiment"])
+        state = self.cli("show", refs["runs"][0])
+        self.assertEqual(state["stage"], "agreed")
+        self.assertTrue(all(v == "pass" for _, v in state["assessment"]))
+        out, _ = self.export(state)
+        path, = (out / "manifests").iterdir()
+        m = json.loads(path.read_bytes())
+        self.assertEqual(len(m["attempts"]), 32)
+        self.assertEqual(len(m["entries"]), 512)
+        self.assertEqual(len(set(a["artifact"] for a in m["entries"])), 512)
+        for entry in m["entries"]:
+            data = (out / "objects" / entry["artifact"]).read_bytes()
+            self.assertEqual(data, bytes(jobs[int(entry["task"][3:])]["input"][entry["name"]]))
+
     def test_mixed_types_coverage_and_skip(self):
         js = list(b'{"x":1}')
         jobs = [task("a", {"json": js}), task("b", {"text": [65], "binary": [255, 0]}), task("c", None)]

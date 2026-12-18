@@ -151,12 +151,16 @@ impl Work<'_> {
             let result = agent::verify(&plan, &op, &call, &sha, response)?;
             self.check()?;
             budget.observe(tool, &result)?;
+            let permitted = crate::preservation::permitted(result.text.as_bytes());
             let event = json!({"schema":"agent.observation/1","operation":op,"actor":plan.actor,"action":call.action,
                 "assignment":child.assignment,"destination":call.destination,"parameters_sha":call.parameters,
                 "offer_sha":sha,"result_sha":hash(result.text.as_bytes()),"service_us":result.elapsed,
-                "inference":result.chat,"tool_result":tool.then_some(&result.text),"revision":self.authority.revision,
+                "inference":result.chat,"tool_result":(tool && permitted).then_some(&result.text),"revision":self.authority.revision,
                 "admission_hold_us":self.journal.hold_us,"supervisor_us":[begin,invoked,reserved,received,self.elapsed()]});
             self.journal.append("call_observed", event)?;
+            if !permitted {
+                return Ok(json!({"failure":Failure::Restricted}));
+            }
             if reuse {
                 *(if tool {
                     &mut channels.tool

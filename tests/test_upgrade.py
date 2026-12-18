@@ -40,7 +40,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1101,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1200,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
@@ -134,4 +134,26 @@ class VT3InferenceUpgrade(FromVT3, InferenceUpgrade):
 
 
 class VT3ToolUpgrade(FromVT3, ToolUpgrade):
+    pass
+
+
+class FromVT31:
+    source = "ISOBENCH_VT31"
+    version = "isobench 0.11.2"
+
+
+class VT31InferenceUpgrade(FromVT31, InferenceUpgrade):
+    def test_original_publication_remains_readable(self):
+        self.start()
+        self.cli(*self.resume)
+        before = self.cli("export", self.run_id, self.root / "before", "--include-protected")
+        view = self.upgrade()
+        self.assertEqual(view["publications"], [])
+        after = self.cli("export", self.run_id, self.root / "after", "--include-protected")
+        self.assertEqual(before["record_sha"], after["record_sha"])
+        self.assertEqual((self.root / "before/record.json").read_bytes(),
+                         (self.root / "after/record.json").read_bytes())
+
+
+class VT31ToolUpgrade(FromVT31, ToolUpgrade):
     pass

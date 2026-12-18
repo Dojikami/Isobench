@@ -89,22 +89,35 @@ pub fn settle(
     reason: &str,
     t: &crate::admission::Tariff,
 ) -> Result<bool> {
-    if let Event::Seal { submission, .. } = event {
-        let [e] = submission.events.as_slice() else {
-            anyhow::bail!("missing observation")
-        };
-        let obs: Observation = serde_json::from_value(e.data.clone())?;
-        let item = &submission.items[0];
+    let receipt = match event {
+        Event::Withheld { observation } => {
+            Some(serde_json::from_value::<Observation>(observation.clone())?)
+        }
+        Event::Seal { submission, .. } => {
+            let [e] = submission.events.as_slice() else {
+                anyhow::bail!("missing observation")
+            };
+            let obs: Observation = serde_json::from_value(e.data.clone())?;
+            let item = &submission.items[0];
+            ensure!(
+                item.state == wire::State::Produced
+                    && obs.text_sha == hash(&item.artifacts[0].bytes)
+                    && e.task.as_ref() == Some(&item.task)
+                    && e.seq == 1,
+                "invalid inference observation"
+            );
+            Some(obs)
+        }
+        _ => None,
+    };
+    if let Some(obs) = receipt {
         ensure!(
             obs.operation == op
                 && obs.schema == "chat.observation/1"
                 && crate::catalog::sha(&obs.response_sha)
+                && crate::catalog::sha(&obs.text_sha)
                 && wire::id(&obs.provider_id)
-                && matches!(obs.finish.as_str(), "length" | "stop")
-                && item.state == wire::State::Produced
-                && obs.text_sha == hash(&item.artifacts[0].bytes)
-                && e.task.as_ref() == Some(&item.task)
-                && e.seq == 1,
+                && matches!(obs.finish.as_str(), "length" | "stop"),
             "invalid inference observation"
         );
         if let Some(cursor) = &obs.supervisor {
@@ -344,6 +357,11 @@ fn result(
             data: serde_json::to_value(obs)?,
         }],
     };
+    if !crate::preservation::allowed(&submission, crate::preservation::limit(&r.definition.pins)) {
+        return Ok(Event::Withheld {
+            observation: serde_json::to_value(obs)?,
+        });
+    }
     crate::finish(r, op, wire::Output::Submission(submission))
 }
 

@@ -65,6 +65,8 @@ pub fn exportable(store: &Store, run: &str) -> Result<()> {
             .join("submission.json");
         let _: wire::Submission =
             evidence::checked(&path, &expected).context("published submission unavailable")?;
+        crate::preservation::verify(store, &store.load(run)?)
+            .context("published submission unavailable")?;
     }
     Ok(())
 }
@@ -197,6 +199,10 @@ pub fn transition(
             Event::Failure {
                 reason: Failure::Unconfirmed,
             } => ("failed", "unconfirmed"),
+            Event::Withheld { .. }
+            | Event::Failure {
+                reason: Failure::Restricted,
+            } => ("failed", "restricted"),
             Event::Failure { .. } => ("failed", "role_failed"),
             _ => ("completed", "reply_recorded"),
         };
@@ -279,13 +285,6 @@ pub fn transition(
                         )? == 1,
                         "unknown_task"
                     );
-                    // The current handoff proves one attempt only for a produced item.
-                    if item.state == wire::State::Produced {
-                        tx.execute(
-                            "INSERT INTO attempts VALUES(?,?,1,?,0)",
-                            params![r.run, item.task, op],
-                        )?;
-                    }
                 }
             }
             Event::Assessed { assessment } => {
@@ -317,7 +316,7 @@ pub fn transition(
                     params![outcome, r.run],
                 )?;
             }
-            Event::Failure { .. } => {
+            Event::Withheld { .. } | Event::Failure { .. } => {
                 advance(tx, a, status, Some(reason), None)?;
                 if role == Role::Executor {
                     tx.execute(
@@ -339,6 +338,9 @@ pub fn transition(
                 }
             }
             _ => bail!("unsupported operation transition"),
+        }
+        if role == Role::Executor {
+            crate::preservation::journal(tx, r, reason)?;
         }
         crate::admission::finish(tx, op, execution_available, delegated)?;
     }
@@ -430,25 +432,25 @@ pub fn outstanding(store: &Store, e: &ExperimentId) -> Result<Vec<Record>> {
 
 fn publish(store: &mut Store, w: &Work, r: &Record) -> Result<()> {
     let (sub, seal) = r.submission().context("no sealed submission")?;
-    let path = store
-        .root
-        .join("published")
-        .join(&r.run)
-        .join("submission.json");
     let expected = digest(sub)?;
-    // A create-only file can survive a crash immediately before its pointer commit.
-    let result = (|| -> Result<()> {
-        if !path.try_exists()? {
-            evidence::save(&path, sub)?;
-        }
-        let copy: wire::Submission = evidence::checked(&path, &expected)?;
-        ensure!(&copy == sub, "publication_mismatch");
-        Ok(())
-    })();
+    let result = crate::preservation::publish(store, r);
+    if let Err(err) = &result
+        && err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists
+                    | std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+            )
+        })
+    {
+        anyhow::bail!("publication interrupted, retain source and resume")
+    }
     let tx = store.db.transaction_with_behavior(Immediate)?;
+    crate::preservation::attach(&tx, r, result.is_ok())?;
     if result.is_ok() {
         advance(&tx, &w.work, "completed", None, Some(&expected))?;
-        tx.execute("UPDATE attempts SET selected=1 WHERE run=?", [&r.run])?;
         tx.execute(
             "UPDATE evaluations SET target=? WHERE source_run=?",
             params![seal, r.run],
@@ -579,19 +581,14 @@ fn step(store: &mut Store, e: &ExperimentId, install: &Installation, first: bool
         }
         "completed" => {
             store.permit("evaluate", e.as_str())?;
-            let (sub, _) = r.submission().context("missing submission")?;
-            let path = store
-                .root
-                .join("published")
-                .join(&run)
-                .join("submission.json");
-            let expected: String = store.db.query_row(
-                "SELECT evidence FROM activities WHERE id=?",
-                [w.work.as_str()],
-                |r| r.get(0),
-            )?;
-            if !evidence::checked::<wire::Submission>(&path, &expected).is_ok_and(|v| &v == sub) {
+            if crate::preservation::verify(store, &r).is_err() {
                 gap(store, &w, &run, "evidence_unavailable")?;
+            } else if store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM capture_gaps WHERE run=?)",
+                [&run],
+                |row| row.get::<_, bool>(0),
+            )? {
+                gap(store, &w, &run, "missing_attempt")?;
             } else if r.verify()?.next().is_some() {
                 return Ok(Step::Invoke(Box::new(r)));
             }
@@ -667,6 +664,126 @@ pub async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_child() -> Result<()> {
+        if let Some(path) = std::env::var_os("ISOBENCH_CAPTURE_TEST") {
+            let mut s = Store::open(std::path::Path::new(&path), true)?;
+            let r = s.load(&std::env::var("ISOBENCH_CAPTURE_RUN")?)?;
+            let w = work(&s.db, &r.run)?.unwrap();
+            publish(&mut s, &w, &r)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_publication_uses_one_intent_and_only_frozen_bytes() -> Result<()> {
+        for point in ["artifact", "before_manifest", "after_manifest", "conflict"] {
+            let task = wire::Task {
+                id: "first".into(),
+                input: json!({}),
+                needs: vec![],
+                outputs: vec!["a".into(), "b".into()],
+            };
+            let (dir, mut s, _, mut r) = super::super::tests::with_tasks(vec![task]);
+            let role = Role::Executor;
+            let operation = id();
+            let request_sha = digest(&r.request(role, &operation)?)?;
+            s.advance(
+                &mut r,
+                Event::Start {
+                    instance_sha: None,
+                    role,
+                    operation: operation.clone(),
+                    request_sha,
+                },
+            )?;
+            let sub = wire::Submission {
+                items: vec![wire::Item {
+                    task: "first".into(),
+                    state: wire::State::Produced,
+                    inputs: vec![],
+                    artifacts: vec![
+                        wire::Artifact {
+                            name: "a".into(),
+                            bytes: vec![0, 255],
+                        },
+                        wire::Artifact {
+                            name: "b".into(),
+                            bytes: vec![3; 16384],
+                        },
+                    ],
+                }],
+                events: vec![],
+            };
+            let seal = crate::finish(&r, &operation, wire::Output::Submission(sub))?;
+            s.advance(&mut r, seal)?;
+            let sha = digest(&r)?;
+            drop(s);
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "experiment::execution::tests::publish_child"])
+                .env("ISOBENCH_CAPTURE_TEST", dir.path())
+                .env("ISOBENCH_CAPTURE_RUN", &r.run)
+                .env(
+                    "ISOBENCH_TEST_STOP",
+                    if point == "conflict" {
+                        "artifact"
+                    } else {
+                        point
+                    },
+                )
+                .output()?;
+            assert_eq!(result.status.code(), Some(73), "{result:?}");
+            let mut s = Store::open(dir.path(), true)?;
+            let r = s.load(&r.run)?;
+            assert_eq!(digest(&r)?, sha);
+            let w = work(&s.db, &r.run)?.unwrap();
+            let path = s.root.join("published").join(&r.run);
+            let count = |p: &str| std::fs::read_dir(path.join(p)).unwrap().count();
+            assert_eq!(count("manifests"), usize::from(point == "after_manifest"));
+            assert_eq!(
+                count("objects"),
+                if matches!(point, "artifact" | "conflict") {
+                    1
+                } else {
+                    2
+                }
+            );
+            assert!(exportable(&s, &r.run).is_err());
+            let prior: String = s.db.query_row(
+                "SELECT operation FROM publications WHERE state='pending' AND receipt IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            if point == "conflict" {
+                let first = std::fs::read_dir(path.join("objects"))?
+                    .next()
+                    .unwrap()?
+                    .path();
+                // Replace the object with a later, otherwise valid artifact.
+                let other = &r.submission().unwrap().0.items[0].artifacts[1].bytes;
+                std::fs::rename(&first, dir.path().join("original"))?;
+                evidence::protected(&first, other)?;
+                publish(&mut s, &w, &r)?;
+                assert_eq!(evidence::bytes(&first)?, *other);
+                assert_eq!(count("manifests"), 0);
+                assert!(exportable(&s, &r.run).is_err());
+                continue;
+            }
+            publish(&mut s, &w, &r)?;
+            exportable(&s, &r.run)?;
+            assert!(publish(&mut s, &w, &r).is_err());
+            assert_eq!((count("manifests"), count("objects")), (1, 2));
+            assert_eq!(s.db.query_row("SELECT count(*) FROM publications WHERE operation=? AND state='verified' AND receipt IS NOT NULL",
+                [prior],|row|row.get::<_,u32>(0))?,1);
+            assert_eq!(
+                s.db.query_row("SELECT count(*) FROM operations", [], |row| row
+                    .get::<_, u32>(0))?,
+                1
+            );
+        }
+        Ok(())
+    }
 
     fn activity(
         db: &Connection,

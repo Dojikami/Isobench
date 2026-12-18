@@ -86,7 +86,7 @@ class Lifecycle(unittest.TestCase):
         self.resume()
         db = sqlite3.connect(self.home / "controller.sqlite")
         try:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1101,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1200,))
             for mutation in ["assignments SET state='unknown'", "planned_tasks SET disposition='bad'",
                              "operations SET reconciliation='pending'", "operations SET state='bad'",
                              "evaluations SET outcome='unchecked'"]:
@@ -316,7 +316,10 @@ class Lifecycle(unittest.TestCase):
     def test_lost_published_evidence_withholds_assessment_and_export(self):
         self.start()
         self.resume("--steps", "2")
-        (self.home / "published" / self.run_id / "submission.json").write_bytes(b"changed")
+        mirror = self.home / "published" / self.run_id / "submission.json"
+        mirror.chmod(0o600)
+        mirror.write_bytes(b"changed")
+        mirror.chmod(0o400)
         self.resume()
         v = self.show()
         self.assertEqual(v["runs"][0]["outcome"], "inconclusive")

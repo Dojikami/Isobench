@@ -547,6 +547,11 @@ mod tests {
     };
     use wire::{Plan, ROLES, Role, digest};
     pub(super) fn pending() -> (tempfile::TempDir, Store, ExperimentId, Record) {
+        with_tasks(Vec::new())
+    }
+    pub(super) fn with_tasks(
+        tasks: Vec<wire::Task>,
+    ) -> (tempfile::TempDir, Store, ExperimentId, Record) {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path(), true).unwrap();
         let cmd: CommandId = fresh();
@@ -556,10 +561,11 @@ mod tests {
             method: "synthetic.1".into(),
             objective: "handoff".into(),
             config: json!({}),
-            tasks: vec![],
+            tasks,
         };
         let d = Definition {
             pins: Pins {
+                preservation: None,
                 admission: None,
                 inference: None,
                 tool: None,

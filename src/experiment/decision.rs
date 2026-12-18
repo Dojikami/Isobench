@@ -161,6 +161,7 @@ pub fn apply(
             tx.execute("UPDATE executions SET state='cancelled' WHERE experiment=? AND state IN ('pending','running')",[e.as_str()])?;
             tx.execute("UPDATE activities SET revision=revision+1,state='cancelled',reason='owner_cancelled' WHERE experiment=? AND state IN ('pending','running','finalizing')",[e.as_str()])?;
             tx.execute("UPDATE planned_tasks SET disposition='cancelled' WHERE disposition='pending' AND run IN (SELECT id FROM executions WHERE experiment=?)",[e.as_str()])?;
+            tx.execute("UPDATE publications SET state='cancelled' WHERE state='pending' AND run IN (SELECT id FROM executions WHERE experiment=?)",[e.as_str()])?;
             tx.execute("UPDATE evaluations SET gap='owner_cancelled' WHERE experiment=? AND activity IN (SELECT id FROM activities WHERE state='cancelled')",[e.as_str()])?;
             let mut stmt=tx.prepare("SELECT DISTINCT b.scope FROM balances b WHERE experiment=? AND level='activity' AND settled=0")?;
             for activity in stmt.query_map([e.as_str()], |r| r.get::<_, String>(0))? {

@@ -270,6 +270,7 @@ pub struct Prepared {
 
 fn validate(install: &Installation, p: &Plan) -> Result<()> {
     p.validate()?;
+    crate::preservation::admit(&install.pins, p)?;
     let request = Request::new(Role::Validator, &p.method, "preview", "validate", p)?;
     ensure!(
         install.invoke(&request)? == Output::Valid,
@@ -345,7 +346,7 @@ pub fn prepare_input(
         install.preflight()?;
         validate(install, &d.plan)?;
         let fingerprint = digest(&d)?;
-        let preview = json!({"schema":"preview/1","method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":fingerprint,
+        let preview = json!({"schema":"preview/1","preservation":d.pins.preservation.clone().unwrap_or_default(),"method":d.plan.method,"tasks":d.plan.tasks.len(),"fingerprint":fingerprint,
             "deployment":"unqualified","qualification":"unverified","description":desc});
         return Ok(Prepared {
             definition: d,
@@ -422,7 +423,7 @@ pub fn prepare_input(
         .iter()
         .map(|(k, e)| Ok((k, digest(e)?)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-    let preview = json!({"schema":"preview/1","fingerprint":fingerprint,"deployment":"unqualified",
+    let preview = json!({"schema":"preview/1","preservation":pins.preservation.clone().unwrap_or_default(),"fingerprint":fingerprint,"deployment":"unqualified",
         "description":desc,"method":plan.method,"tasks":plan.tasks.len(),"revisions":revisions,
         "request":resolution.request,"combinations":resolution.combinations,"reviews":resolution.reviews,
         "qualification":if resolution.reviews.is_empty(){"unverified"}else{"scoped_evidence_only"}});

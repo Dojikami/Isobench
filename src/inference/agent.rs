@@ -399,6 +399,7 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         }
         // A torn intent cannot prove prevention. Preserve the original
         // reservation and offer for status, never dispatch it again.
+        let confirmed_intent = activated;
         let activated = activated || (segment.interrupted && index == items.len());
         let obs = items
             .get(index)
@@ -479,6 +480,9 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
             "INSERT INTO operation_tasks SELECT ?,run,task FROM operation_tasks WHERE operation=?",
             params![op, parent],
         )?;
+        if tool && activated {
+            crate::preservation::tool_boundary(tx, r, op, confirmed_intent, obs.is_some())?;
+        }
         let elapsed = obs.and_then(|v| v["service_us"].as_i64());
         tx.execute(
             "INSERT INTO agent_details(operation,parent,seq,experiment,parameters_sha,

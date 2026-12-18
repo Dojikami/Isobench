@@ -153,6 +153,11 @@ impl Cli {
                 ..
             }
             | Command::Export { dir: file, .. } => qualify(file)?,
+            Command::AuthorizeRetirement(request) => {
+                if let Some(path) = &mut request.export {
+                    qualify(path)?
+                }
+            }
             _ => (),
         }
         Ok(())

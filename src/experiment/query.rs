@@ -91,6 +91,26 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     v["checkpoint"] = store.history.status();
     let schema = crate::storage::version(db)?;
     let ordinal = if schema >= 1000 { "ordinal" } else { "rowid" };
+    if schema >= 1200 {
+        v["publications"]=json!(rows(db,"SELECT p.run,p.state,p.access,p.retention,
+            CASE WHEN d.instance_sha IS NULL THEN NULL ELSE coalesce(t.decision,'retain_source') END AS retirement
+            FROM publications p JOIN executions x ON x.id=p.run JOIN operations o ON o.run=x.id AND o.action='execute'
+            JOIN admissions d ON d.operation=o.id LEFT JOIN retirement_authorizations t ON t.run=p.run
+            WHERE x.experiment=? ORDER BY p.rowid",key)?);
+        v["capture_gaps"] = json!(rows(
+            db,
+            "SELECT g.* FROM capture_gaps g JOIN executions x ON x.id=g.run WHERE x.experiment=? ORDER BY g.rowid",
+            key
+        )?);
+        v["disposable_sources"] = json!(rows(
+            db,
+            "SELECT o.run,coalesce(t.decision,'retain_source') AS disposition
+            FROM operations o JOIN admissions d ON d.operation=o.id JOIN executions x ON x.id=o.run
+            LEFT JOIN retirement_authorizations t ON t.run=o.run
+            WHERE x.experiment=? AND d.instance_sha IS NOT NULL ORDER BY o.rowid",
+            key
+        )?);
+    }
     if schema >= 1100 {
         let mut heads=rows(db,"SELECT s.operation,s.seq,s.head,s.processed,s.recoverable FROM supervisor_checkpoints s
             JOIN operations o ON o.id=s.operation JOIN activities a ON o.activity=a.id WHERE a.experiment=? ORDER BY s.rowid",key)?;

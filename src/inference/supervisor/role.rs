@@ -182,6 +182,9 @@ pub(super) fn run(frame: &Value, input: &mpsc::Receiver<Value>) -> Result<()> {
     scope.verify(&code, &req, governance::now()?)?;
     journal.append("dispatch_intent",json!({"authority":body["authority"],"control":lease.progress(),"request":scope.request_sha}))?;
     let result = match supervision::launch_checked(&code, &req, &scope, || lease.check()) {
+        Ok(Output::Submission(ref sub)) if !crate::preservation::allowed(sub, None) => {
+            json!({"failure":Failure::Restricted})
+        }
         Ok(output) => json!({"sha":evidence::save(&dir.join("output.json"),&output)?}),
         Err(err) if err.is::<supervision::Unconfirmed>() => return Err(err),
         Err(err) if err.is::<supervision::Deadline>() => json!({"failure":Failure::Deadline}),

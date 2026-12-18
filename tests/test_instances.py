@@ -76,7 +76,31 @@ class Instances(Resident, AgentFixture):
             rec = self.cli("show",run)
             self.assertEqual(rec["stage"],"agreed")
             out = self.root / instance
+            retire = ["authorize-retirement", run, "--instance-sha", instance, "--export", out]
+            self.assertEqual(current["disposable_sources"][n-1]["disposition"], "retain_source")
+            self.cli(*retire, error="unverified export")
+            self.cli(*retire[:4], "--reject", "execution_failed", error="rejected handoff")
             self.cli("export", run, out, "--include-protected")
+            self.cli("authorize-retirement", run, "--instance-sha", "b"*64, "--export", out,
+                     error="environment_instance_mismatch")
+            self.cli("--on-behalf-of", "coder", *retire, error="denied")
+            if n > 1:
+                self.cli(*retire[:-1], self.root / ("1"*64), error="unverified export")
+            obj, = (out / "objects").iterdir()
+            original_bytes = obj.read_bytes()
+            obj.chmod(0o600)
+            obj.write_bytes(b"x")
+            obj.chmod(0o400)
+            self.cli(*retire, error="unverified export")
+            obj.chmod(0o600)
+            obj.write_bytes(original_bytes)
+            obj.chmod(0o400)
+            permit = self.cli(*retire)
+            self.assertEqual(permit["decision"], "verified_export")
+            self.assertEqual(permit["operation"], op["id"])
+            self.assertEqual(self.cli(*retire), permit)
+            self.assertEqual(self.show()["reservations"], current["reservations"])
+            self.assertEqual(self.show()["disposable_sources"][n-1]["disposition"], "verified_export")
             self.assertEqual(json.loads((out/"record.json").read_bytes())["log"][0]["instance_sha"], instance)
             args = ["experiment","reconcile",self.e,op["id"]]
             fact = dict(schema="execution.ceased/1", operation=op["id"], assignment=op["assignment"],
@@ -102,6 +126,12 @@ class Instances(Resident, AgentFixture):
         self.cli(*self.run_agent)
         self.assertFalse(self.server.requests)
         self.assertFalse(self.routes.exists())
+        reject = ["authorize-retirement", self.run_id, "--instance-sha", "1"*64, "--reject"]
+        self.cli(*reject, "restricted", error="incorrect rejection")
+        decision = self.cli(*reject, "execution_failed")
+        self.assertEqual(decision["decision"], "rejected_disposal")
+        self.assertIsNone(decision["receipt"])
+        self.assertEqual(self.cli(*reject, "execution_failed"), decision)
         self.assertEqual(self.show()["runs"][0]["state"], "failed")
         self.assertEqual(self.show()["inference_budget"]["committed"], 0)
         self.assertEqual({r["kind"] for r in self.show()["reservations"] if not r["released_by"]},

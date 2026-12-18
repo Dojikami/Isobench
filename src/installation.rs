@@ -29,6 +29,7 @@ struct Profile {
     workload: Option<Workload>,
     observer: Option<Observer>,
     instance: Option<Instance>,
+    preservation: Option<crate::preservation::Policy>,
 }
 
 /// A trusted operator-installed command. Only a digest of the private
@@ -196,6 +197,8 @@ pub enum Mechanism {
 #[serde(deny_unknown_fields)]
 pub struct Pins {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preservation: Option<crate::preservation::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<crate::admission::Policy>,
     pub contract: String,
     pub mechanism: Mechanism,
@@ -344,6 +347,7 @@ impl Installation {
             roles.insert(role, entry.sha256);
         }
         let pins = Pins {
+            preservation: profile.preservation,
             admission: profile.admission,
             inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,
             observer_sha: profile.observer.as_ref().map(Observer::pin).transpose()?,

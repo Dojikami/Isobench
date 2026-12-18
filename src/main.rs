@@ -8,6 +8,7 @@ mod inference;
 mod installation;
 mod integrity;
 mod planning;
+mod preservation;
 mod provision;
 mod record;
 mod runtime;
@@ -89,7 +90,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9, 901–908, 1000 or 1100 installation in place.
+        /// Explicitly upgrade a verified schema 9, 901–908, 1000, 1100 or 1101 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -155,6 +156,8 @@ enum Command {
     Report {
         run: String,
     },
+    /// Authorize attended retirement after rechecking preservation or recording rejection.
+    AuthorizeRetirement(preservation::Retirement),
     /// Create a private data-only record, including all protected inputs.
     Export {
         run: String,
@@ -189,7 +192,13 @@ fn finish(r: &Record, op: &str, output: Output) -> Result<Event> {
     Ok(match output {
         Output::Submission(submission) => {
             submission.validate(&r.definition.plan)?;
+            if !preservation::allowed(&submission, preservation::limit(&r.definition.pins)) {
+                return Ok(Event::Failure {
+                    reason: Failure::Restricted,
+                });
+            }
             Event::Seal {
+                capture: None,
                 seal: r.seal(op, &submission)?,
                 submission,
             }
@@ -365,6 +374,7 @@ fn check(dir: &Path, expect: &str, profile: Option<&Path>) -> Result<Value> {
     ensure!(digest(&record)? == expect, "noncanonical record");
     let stage = record.verify()?;
     ensure!(!stage.running(), "unsettled operation");
+    preservation::check(dir, &record)?;
     let mut result = record.summary(stage)?;
     result["integrity"] = json!("verified");
     result["semantic_recheck"] = json!("unverified");
@@ -557,8 +567,10 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             session.local.take();
             let definition = prepared.definition;
             ensure!(
-                definition.pins.inference.is_none() && definition.pins.admission.is_none(),
-                "use experiment start for inference or admission policy"
+                definition.pins.inference.is_none()
+                    && definition.pins.admission.is_none()
+                    && definition.pins.preservation.is_none(),
+                "use experiment start for inference or admission policy or attempt preservation"
             );
             let fingerprint = digest(&definition)?;
             let db = session.open(actor, || Store::for_write(home, actor.is_none()))?;
@@ -634,6 +646,12 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             };
             Ok(result)
         }
+        Command::AuthorizeRetirement(request) => {
+            let db = session.open(actor, || {
+                Store::for_write(cli.home.as_deref().context("supply --home")?, false)
+            })?;
+            request.authorize(db)
+        }
         Command::Export {
             run,
             dir,
@@ -654,8 +672,16 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                 use std::os::unix::fs::DirBuilderExt;
                 b.mode(0o700);
             }
+            preservation::parents(&dir)?;
             b.create(&dir)?;
-            let sha = evidence::save(&dir.join("record.json"), &r)?;
+            #[cfg(unix)]
+            fs::File::open(
+                std::path::absolute(&dir)?
+                    .parent()
+                    .context("missing parent")?,
+            )?
+            .sync_all()?;
+            let sha = preservation::export(&dir, &r)?;
             let mut result = check(&dir, &sha, None)?;
             experiment::query::project(db, &run, &mut result)?;
             Ok(result)
