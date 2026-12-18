@@ -315,7 +315,12 @@ pub fn transition(
                 )?;
             }
             Event::Withheld { .. } | Event::Failure { .. } => {
-                advance(tx, a, status, Some(reason), None)?;
+                let evidence = if role == Role::Checker && status == "cancelled" {
+                    r.assessment().map(digest).transpose()?
+                } else {
+                    None
+                };
+                advance(tx, a, status, Some(reason), evidence.as_deref())?;
                 if role == Role::Executor {
                     tx.execute(
                         "UPDATE planned_tasks SET disposition=? WHERE run=?",
@@ -715,10 +720,127 @@ pub async fn drive(
 mod tests {
     use super::*;
 
+    fn issue_checker(store: &mut Store, r: &mut Record) -> Result<String> {
+        let w = work(&store.db, &r.run)?.unwrap();
+        for role in [Role::Executor, Role::Assessor, Role::Checker] {
+            let op = id();
+            let request_sha = digest(&r.request(role, &op)?)?;
+            store.advance(
+                r,
+                Event::Start {
+                    role,
+                    instance_sha: None,
+                    operation: op.clone(),
+                    request_sha,
+                },
+            )?;
+            if role == Role::Checker {
+                return Ok(op);
+            }
+            let output = match role {
+                Role::Executor => wire::Output::Submission(wire::Submission {
+                    items: vec![],
+                    events: vec![],
+                }),
+                Role::Assessor => wire::Output::Assessment(wire::Assessment {
+                    target: r.submission().unwrap().1.into(),
+                    findings: vec![wire::Finding {
+                        task: None,
+                        verdict: wire::Verdict::Pass,
+                        detail: json!({"count":0}),
+                    }],
+                }),
+                _ => unreachable!(),
+            };
+            let event = crate::finish(r, &op, output)?;
+            store.advance(r, event)?;
+            if role == Role::Executor {
+                publish(store, &w, r)?;
+            }
+        }
+        unreachable!()
+    }
+
+    fn cancel_evaluation(store: &mut Store) -> Result<bool> {
+        let (experiment, evaluation): (String, String) =
+            store
+                .db
+                .query_row("SELECT experiment,id FROM evaluations", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        let (command, sha) = commands::decode(&serde_json::to_vec(&json!({
+            "command_id":"e".repeat(32), "request":{"schema":"evaluation.cancel/1",
+              "experiment":experiment,"evaluation":evaluation}
+        }))?)?;
+        let (receipt, fresh) = super::super::accept(store, None, &command, &sha)?;
+        assert_eq!(receipt["references"]["state"], "cancelled");
+        Ok(fresh)
+    }
+
+    #[test]
+    fn cancel_checker_retains_assessment_and_uncertain_capacity() -> Result<()> {
+        for active in [false, true] {
+            let (_dir, mut store, _, mut r) = super::super::tests::pending();
+            let op = issue_checker(&mut store, &mut r)?;
+            let evidence = digest(r.assessment().unwrap())?;
+            if active {
+                // Model loss after committed activation and before verified cessation.
+                let tx = store.db.transaction_with_behavior(Immediate)?;
+                crate::admission::activate(&tx, &op)?;
+                tx.execute(
+                    "UPDATE assignments SET state='active',revision=2
+                    WHERE id=(SELECT assignment FROM operations WHERE id=?)",
+                    [&op],
+                )?;
+                tx.execute(
+                    "INSERT INTO supervisor_checkpoints(operation,seq,head) VALUES(?,2,?)",
+                    params![op, "a".repeat(64)],
+                )?;
+                store.history.commit(tx, "fixture.activate")?;
+            }
+            assert!(cancel_evaluation(&mut store)?);
+            assert!(!cancel_evaluation(&mut store)?);
+            assert!(store.db.query_row(
+                "SELECT a.state='cancelled' AND a.evidence=?2 AND x.state='completed'
+                 AND (o.reconciliation='unresolved')=?3 AND (s.state='closing')=?3
+                 AND (r.released_by IS NULL)=?3 FROM operations o
+                 JOIN activities a ON a.id=o.activity JOIN assignments s ON s.id=o.assignment
+                 JOIN executions x ON x.id=o.run JOIN reservations r ON r.operation=o.id
+                 WHERE o.id=?1 AND r.kind='method'",
+                params![op, evidence, active],
+                |r| r.get::<_, bool>(0)
+            )?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_keeps_staged_checker_reply_without_publishing() -> Result<()> {
+        let (_dir, mut store, e, mut r) = super::super::tests::pending();
+        let op = issue_checker(&mut store, &mut r)?;
+        let event = crate::finish(&r, &op, wire::Output::Checked(true))?;
+        // A result file survived an interrupted transition. Its record
+        // pointer and the evaluation outcome have yet to commit.
+        let path = store.root.join("records").join(&r.run).join("6.json");
+        crate::evidence::save(&path, &event)?;
+        r.log.push(event);
+        assert!(cancel_evaluation(&mut store)?);
+        assert_eq!(digest(&store.load(&r.run)?)?, digest(&r)?);
+        let view = query::inspect(&store, &e, false)?;
+        assert_eq!(view["evaluations"][0]["gap"], "owner_cancelled");
+        assert_eq!(view["operations"][2]["state"], "completed");
+        assert_eq!(view["result_revisions"], json!([]));
+        Ok(())
+    }
+
     #[test]
     fn report_child() -> Result<()> {
         if let Some(path) = std::env::var_os("ISOBENCH_REPORT_TEST") {
             let mut s = Store::open(std::path::Path::new(&path), true)?;
+            if std::env::var_os("ISOBENCH_CANCEL_TEST").is_some() {
+                cancel_evaluation(&mut s)?;
+                return Ok(());
+            }
             let r = s.load(&std::env::var("ISOBENCH_REPORT_RUN")?)?;
             let w = work(&s.db, &r.run)?.unwrap();
             assessment::finalize(&mut s, &w.experiment, w.evaluation.as_str(), &r)?;
@@ -730,39 +852,9 @@ mod tests {
         for point in ["before_report", "after_report"] {
             let (dir, mut store, e, mut r) = super::super::tests::pending();
             let w = work(&store.db, &r.run)?.unwrap();
-            for role in [Role::Executor, Role::Assessor, Role::Checker] {
-                let op = id();
-                let request_sha = digest(&r.request(role, &op)?)?;
-                store.advance(
-                    &mut r,
-                    Event::Start {
-                        role,
-                        instance_sha: None,
-                        operation: op.clone(),
-                        request_sha,
-                    },
-                )?;
-                let output = match role {
-                    Role::Executor => wire::Output::Submission(wire::Submission {
-                        items: vec![],
-                        events: vec![],
-                    }),
-                    Role::Assessor => wire::Output::Assessment(wire::Assessment {
-                        target: r.submission().unwrap().1.into(),
-                        findings: vec![wire::Finding {
-                            task: None,
-                            verdict: wire::Verdict::Pass,
-                            detail: json!({"count":0}),
-                        }],
-                    }),
-                    _ => wire::Output::Checked(true),
-                };
-                let event = crate::finish(&r, &op, output)?;
-                store.advance(&mut r, event)?;
-                if role == Role::Executor {
-                    publish(&mut store, &w, &r)?;
-                }
-            }
+            let op = issue_checker(&mut store, &mut r)?;
+            let event = crate::finish(&r, &op, wire::Output::Checked(true))?;
+            store.advance(&mut r, event)?;
             let pin = digest(&r)?;
             let eval: String = store
                 .db
@@ -813,6 +905,53 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn interrupted_cancellation_keeps_unpublished_report_out_of_results() -> Result<()> {
+        let (dir, mut store, e, mut r) = super::super::tests::pending();
+        let w = work(&store.db, &r.run)?.unwrap();
+        let op = issue_checker(&mut store, &mut r)?;
+        let event = crate::finish(&r, &op, wire::Output::Checked(true))?;
+        store.advance(&mut r, event)?;
+        let pin = digest(&r)?;
+        let eval: String = store
+            .db
+            .query_row("SELECT id FROM evaluations", [], |row| row.get(0))?;
+        let report = dir.path().join("reports").join(format!("{eval}.json"));
+        drop(store);
+        for stop in ["after_report", "after_commit"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            if stop == "after_commit" {
+                child.env("ISOBENCH_CANCEL_TEST", "1");
+            }
+            let exit = child
+                .args(["--exact", "experiment::execution::tests::report_child"])
+                .env("ISOBENCH_REPORT_TEST", dir.path())
+                .env("ISOBENCH_REPORT_RUN", &r.run)
+                .env("ISOBENCH_TEST_STOP", stop)
+                .output()?;
+            assert_eq!(exit.status.code(), Some(73), "{exit:?}");
+            assert!(report.exists());
+        }
+        let bytes = std::fs::read(&report)?;
+        Store::finish_publication(dir.path())?;
+        let mut store = Store::open(dir.path(), true)?;
+        assert!(!cancel_evaluation(&mut store)?);
+        assert_eq!(state(&store.db, &w.evaluation)?, "cancelled");
+        assert!(!assessment::finalize(
+            &mut store,
+            &e,
+            w.evaluation.as_str(),
+            &r
+        )?);
+        assert!(assessment::read(&store, &e, &eval).is_err());
+        let v = query::inspect(&store, &e, false)?;
+        assert_eq!(v["result_revisions"], json!([]));
+        assert_eq!(v["assessments"], json!([]));
+        assert_eq!(std::fs::read(&report)?, bytes);
+        assert_eq!(digest(&store.load(&r.run)?)?, pin);
+        Ok(())
+    }
+
     #[test]
     fn publish_child() -> Result<()> {
         if let Some(path) = std::env::var_os("ISOBENCH_CAPTURE_TEST") {

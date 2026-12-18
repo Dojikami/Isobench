@@ -143,6 +143,104 @@ class Evaluations(unittest.TestCase):
         self.assertTrue(all(a["state"] == "closed" for a in after["assignments"]))
         self.cli("integrity")
 
+    def expired_review(self, steps):
+        self.prepare()
+        initial = self.start()
+        first, = initial["evaluations"]
+        source = self.cli("show", self.run)["record_sha"]
+        report = self.action("evaluation-report", first["id"])
+        self.action("charge", initial["operations"][0]["id"], "--unit", "ticks", "--amount", "11",
+                    "--report-id", "unrelated")
+        self.action("conclude", "--findings", "retained conclusion")
+        until = int(time.time()) + 5
+        self.approve(expires=until, corrects=first["method_sha"])
+        ev = self.commission(first, "correction")
+        if steps:
+            self.action("evaluate", ev, "--steps", "1")
+        before = self.show()
+        activity = before["activities"][-1]
+        self.assertEqual(activity["state"], "finalizing" if steps else "pending")
+        evidence = self.home / "records" / ev
+        events = {p: p.read_bytes() for p in evidence.glob("*.json")}
+        if steps:
+            self.assertTrue(activity["evidence"])
+            self.assertEqual(len(events), 2)
+        time.sleep(max(0, until - time.time() + 0.05))
+        self.action("evaluate", ev, ok=False)
+        self.approve()
+        self.commission(before["evaluations"][-1], "repeat", False)
+        self.profile.unlink()
+        command = ["cancel-evaluation", ev, "--command-id", "c"*32]
+        receipt = self.action(*command)
+        self.assertEqual(receipt["references"]["state"], "cancelled")
+        self.assertEqual(self.action(*command), receipt)
+        self.action("cancel-evaluation", ev, ok=False)
+        after = self.show()
+        self.assertEqual(after["state"], "concluded")
+        self.assertEqual(after["findings"], "retained conclusion")
+        self.assertEqual(after["accounting"], "outstanding")
+        self.assertEqual(after["obligations"][0]["amount"], "11")
+        self.assertEqual(after["activities"][-1]["evidence"], activity["evidence"])
+        self.assertEqual(after["evaluations"][-1]["gap"], "owner_cancelled")
+        self.assertIsNone(after["evaluations"][-1]["report_sha"])
+        self.assertEqual(events, {p: p.read_bytes() for p in evidence.glob("*.json")})
+        for k in ("operations", "assignments", "charges", "reservations", "obligations", "attempts", "runs"):
+            self.assertEqual(after[k], before[k], k)
+        for k in ("assessments", "result_revisions", "credited_tasks"):
+            self.assertEqual(after[k], initial[k], k)
+        for view, held in [(before, steps), (after, 0)]:
+            balance, = [b for b in view["balances"] if b["level"] == "experiment" and b["unit"] == "admissions"]
+            self.assertEqual((balance["consumed"], balance["committed"]), (3+steps, held))
+        self.assertEqual(self.action("evaluation-report", first["id"]), report)
+        self.action("evaluation-report", ev, ok=False)
+        self.assertEqual(self.cli("show", self.run)["record_sha"], source)
+        self.approve()
+        self.action("evaluate", ev, ok=False)
+        successor = self.commission(after["evaluations"][-1], "repeat")
+        self.assertEqual(self.action(*command), receipt)
+        self.action("evaluate", successor)
+        final = self.show()
+        self.assertEqual(final["evaluations"][-1]["predecessor"], ev)
+        self.assertEqual([r["predecessor"] for r in final["result_revisions"][2:]],
+                         [r["id"] for r in initial["result_revisions"]])
+        self.assertEqual(final["obligations"], after["obligations"])
+        self.cli("integrity")
+
+    def test_expiry_before_assessment_after_conclusion(self):
+        self.expired_review(0)
+
+    def test_expiry_between_roles_after_conclusion(self):
+        self.expired_review(1)
+
+    def test_failed_correction_changes_method_but_cannot_select_a_result(self):
+        self.prepare()
+        initial = self.start()
+        first, = initial["evaluations"]
+        self.approve(corrects=first["method_sha"])
+        ev = self.commission(first, "correction")
+        (self.home / "reports" / (ev + ".json")).write_bytes(b"conflict")
+        self.action("evaluate", ev)
+        failed = self.show()
+        latest = failed["evaluations"][-1]
+        self.assertNotEqual(latest["method_sha"], first["method_sha"])
+        self.assertIsNone(latest["report_sha"])
+        self.assertEqual(latest["gap"], "report_publication_failed")
+        self.action("cancel-evaluation", ev, ok=False)
+        self.approve(revision="direct.3", corrects=first["method_sha"])
+        self.commission(latest, "correction", False)
+        self.approve()
+        successor = self.commission(latest, "repeat")
+        self.action("evaluate", successor, "--steps", "1")
+        for view in (failed, self.show()):
+            for k in ("assessments", "result_revisions", "credited_tasks"):
+                self.assertEqual(view[k], initial[k])
+        self.action("evaluate", successor)
+        final = self.show()
+        self.assertEqual(final["evaluations"][-1]["method_sha"], latest["method_sha"])
+        self.assertEqual([r["predecessor"] for r in final["result_revisions"][2:]],
+                         [r["id"] for r in initial["result_revisions"]])
+        self.cli("integrity")
+
     def test_swapped_attempts_under_valid_manifest_rejected(self):
         self.prepare(fault="swap")
         self.approve(scope="attempts")

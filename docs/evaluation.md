@@ -110,12 +110,53 @@ experiments cannot commission evaluations.
 | `correction` | Same criterion and scope. Set `corrects` to the previous method digest and supply a changed, reviewed revision that restores the specified method. |
 | `exploratory` | New criterion, changed scope or exploratory comparison. Leave `corrects` null. The method of record and credited tasks remain unchanged. |
 
+## Stop an open evaluation
+
+If approval expires before dispatch or between roles, no further role can
+start under that approval. Use the experiment's `cancel` authority to close
+just the open evaluation, including a reassessment after conclusion.
+
+```sh
+"$app" experiment cancel-evaluation EXP EVALUATION --command-id COMMAND_ID
+```
+
+The framed request is `evaluation.cancel/1` with `experiment` and
+`evaluation`. Use a fresh command ID and retain it for receipt recovery.
+The target must belong to this experiment and have a verified workload
+handoff. Cancellation needs no profile or live method approval. It leaves
+the experiment, findings, sealed work and earlier reports intact. An
+already staged reply is preserved. A staged failure retains its reason.
+A file without a committed report receipt cannot select a result.
+
+The controller returns unused allocations. Consumed funds and unresolved
+commitments remain attributable. An activated role without confirmed
+cessation retains its method reservation pending reconciliation. Check
+`experiment obligations EXP` separately. Replaying the same command ID
+with read authority retrieves the receipt. A new cancellation of a
+closed evaluation fails.
+
+## Choose the next method and interpret results
+
+Use the last commissioned evaluation as `--previous`, including a
+cancelled, failed or exploratory evaluation. The most recent original or
+approved correction supplies the method of record for that run. A correction
+changes this method at commissioning even if it never publishes. To retry
+it, obtain fresh approval for the same method, omit `corrects` and request
+`repeat`. To change it again, name that method digest in `corrects`.
+
+The result history advances only upon verified report publication. A new
+nonexploratory revision links to the preceding published nonexploratory
+result for its target and criterion, skipping failed, cancelled and
+unfinished evaluations. Exploratory results remain separate.
+
 The supported rule, `latest_checked`, selects one published assessment
 per target and criterion. An inconclusive result can supersede an earlier
 pass. The original revision stays addressable. The `credited_tasks` projection
 groups passing, current, nonexploratory task judgments by planned run and
 task. Retries share this counting unit. A run-level finding never adds
-task credit. No rate or statistical comparison is implied.
+task credit. This diagnostic count can include unqualified methods.
+Metric eligibility requires separate evidence of qualification and
+independence. No rate or statistical comparison is implied.
 
 ## Input and response contracts
 

@@ -162,6 +162,39 @@ pub fn apply(
             ensure!((1..=256).contains(steps), "invalid_steps");
             Ok(json!({"experiment":e,"accepted_steps":steps}))
         }
+        Action::CancelEvaluation {
+            experiment: e,
+            evaluation,
+        } => {
+            // A staged role failure may already have closed this activity.
+            // Never convert a stored response into a published result here.
+            let (activity, state): (String, String) = tx.query_row(
+                "SELECT a.id,a.state FROM evaluations v JOIN activities a ON a.id=v.activity
+                 WHERE v.id=? AND v.experiment=? AND v.report_sha IS NULL",
+                params![evaluation.as_str(), e.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let state = match state.as_str() {
+                "pending" | "finalizing" => {
+                    tx.execute(
+                        "UPDATE activities SET state='cancelled',reason='owner_cancelled',
+                         revision=revision+1 WHERE id=?",
+                        [&activity],
+                    )?;
+                    tx.execute(
+                        "UPDATE evaluations SET outcome='unverified',gap='owner_cancelled',
+                         pending=NULL WHERE id=?",
+                        [evaluation.as_str()],
+                    )?;
+                    crate::admission::activity_end(tx, &activity)?;
+                    bump(tx, e)?;
+                    "cancelled"
+                }
+                closed @ ("cancelled" | "failed" | "timed_out") => closed,
+                _ => bail!("unsettled evaluation operation"),
+            };
+            Ok(json!({"experiment":e,"evaluation":evaluation,"activity":activity,"state":state}))
+        }
         Action::Cancel { experiment: e } => {
             active(tx, e)?;
             tx.execute(

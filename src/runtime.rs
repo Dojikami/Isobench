@@ -306,6 +306,7 @@ impl Store {
                     Command::Experiment {
                         action: experiment::Cli::Resume { .. }
                             | experiment::Cli::Evaluate { .. }
+                            | experiment::Cli::CancelEvaluation { .. }
                             | experiment::Cli::Cancel { .. }
                             | experiment::Cli::Show { .. }
                             | experiment::Cli::Obligations { .. }
@@ -370,6 +371,7 @@ impl Store {
                         Ok((
                             wire::commands::Command {
                                 request: wire::commands::Action::Cancel { .. }
+                                    | wire::commands::Action::CancelEvaluation { .. }
                                     | wire::commands::Action::Resume { .. }
                                     | wire::commands::Action::Evaluate { .. },
                                 ..

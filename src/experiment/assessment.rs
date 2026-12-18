@@ -78,7 +78,7 @@ pub(super) fn commission(
         FROM evaluations v JOIN executions x ON x.id=v.source_run
         JOIN activities a ON a.id=v.activity JOIN experiments e ON e.id=x.experiment
         JOIN publications p ON p.run=x.id WHERE x.experiment=? AND x.id=? AND v.id=? AND v.target=?
-        AND x.state='completed' AND p.state='verified' AND a.state IN ('completed','failed','timed_out')
+        AND x.state='completed' AND p.state='verified' AND a.state IN ('completed','failed','timed_out','cancelled')
         AND e.state IN ('active','concluded') AND NOT EXISTS(SELECT 1 FROM evaluations WHERE predecessor=v.id)",
         params![e.as_str(),run.as_str(),previous.as_str(),target],|row|Ok((row.get(0)?,row.get(1)?)))
         .optional()?.context("stale or unsealed evaluation")?;
@@ -103,8 +103,8 @@ pub(super) fn commission(
         r.policy_record()?
     };
     let method = old.method()?;
-    // Exploration never changes the method of record, even when it is
-    // the most recent entry in the chronological review history.
+    // Commissioning a correction approves the method for future comparisons.
+    // Only verified publication selects a result. Exploration changes neither.
     let same = p.criterion == old.criterion && p.scope == old.scope;
     ensure!(
         match kind.as_str() {
@@ -140,6 +140,42 @@ pub(super) fn commission(
         json!({"experiment":e,"evaluation":review.id,"activity":activity,"previous":previous,
         "target":target,"input_sha":inputs.input_sha,"method_sha":p.method()?,"criterion":p.criterion,"kind":kind}),
     )
+}
+
+// Check the exact activity before staging anything. A pending evaluation
+// cannot cancel or strand a workload that has yet to publish its handoff.
+pub(super) fn cancellable(
+    store: &Store,
+    e: &ExperimentId,
+    id: &EvaluationId,
+) -> Result<Option<Record>> {
+    let (run, review, running): (String, bool, bool) = store.db.query_row(
+        "SELECT v.source_run,v.predecessor IS NOT NULL,
+            EXISTS(SELECT 1 FROM operations WHERE activity=v.activity AND state='running')
+         FROM evaluations v JOIN activities a ON a.id=v.activity JOIN experiments e ON e.id=v.experiment
+         JOIN publications p ON p.run=v.source_run
+         WHERE v.id=? AND e.id=? AND e.state IN ('active','concluded')
+         AND v.target IS NOT NULL AND p.state='verified' AND v.report_sha IS NULL
+         AND a.kind='evaluation' AND a.state IN ('pending','running','finalizing')",
+        params![id.as_str(), e.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?.context("evaluation not open for cancellation")?;
+    if !running {
+        return Ok(None);
+    }
+    let r = if review {
+        store.load_review(id.as_str())?
+    } else {
+        store.load(&run)?
+    };
+    ensure!(
+        matches!(
+            r.verify()?,
+            crate::record::Stage::Assessing | crate::record::Stage::Checking
+        ),
+        "evaluation operation mismatch"
+    );
+    Ok(Some(r))
 }
 
 pub(super) fn permit(

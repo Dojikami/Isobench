@@ -97,6 +97,43 @@ class Governance(unittest.TestCase):
         self.revoke(grant)
         self.cli(*command, actor="reviewer", error="grant_denied")
 
+    def test_evaluation_cancellation_requires_current_scoped_authority(self):
+        e = self.start()["references"]["experiment"]
+        other = self.start()["references"]["experiment"]
+        ev = self.cli("experiment", "show", e)["evaluations"][0]["id"]
+        command = ["experiment", "cancel-evaluation", e, ev]
+        self.cli(*command, error="evaluation not open")
+        self.cli("experiment", "resume", e, "--steps", "3")
+        state = self.cli("experiment", "show", e)
+        self.assertEqual(state["activities"][-1]["state"], "finalizing")
+        self.cli("experiment", "cancel-evaluation", other, ev, error="evaluation not open")
+        self.actor("operator")
+        self.grant("operator", "read", e)
+        self.grant("operator", "cancel", other)
+        self.cli(*command, actor="operator", error="grant_denied")
+        grant = self.grant("operator", "cancel", e)
+        self.revoke(grant)
+        self.cli(*command, actor="operator", error="grant_denied")
+        self.assertEqual(self.cli("experiment", "show", e)["activities"], state["activities"])
+        grant = self.grant("operator", "cancel", e)
+        body = dict(command_id="d"*32, on_behalf_of="operator",
+                    request=dict(schema="evaluation.cancel/1", experiment=e, evaluation=ev))
+        receipt = self.submit(body)
+        self.assertEqual(receipt["references"]["state"], "cancelled")
+        self.revoke(grant)
+        self.assertEqual(receipt, self.cli(*command, "--command-id", "d"*32, actor="operator"))
+        self.cli(*command, actor="operator", error="grant_denied")
+        self.policy("read", "deny", actor="operator", target=e)
+        self.assertEqual(self.submit(body)["code"], "policy_denied")
+        self.cli("experiment", "resume", e)
+        after = self.cli("experiment", "show", e)
+        self.assertEqual(after["state"], "active")
+        self.assertEqual(after["operations"], state["operations"])
+        self.assertEqual(after["runs"][0]["state"], "completed")
+        self.assertEqual(after["result_revisions"], [])
+        self.assertEqual(self.cli("experiment", "show", other)["operations"], [])
+        self.cli("experiment", "conclude", e, "--findings", "evaluation cancelled")
+
     def test_role_representation_and_command_replay(self):
         self.actor("alice", represent=False)
         self.grant("alice", "start")

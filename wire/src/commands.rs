@@ -98,6 +98,11 @@ pub enum Action {
         evaluation: EvaluationId,
         steps: u16,
     },
+    #[serde(rename = "evaluation.cancel/1")]
+    CancelEvaluation {
+        experiment: ExperimentId,
+        evaluation: EvaluationId,
+    },
     #[serde(rename = "experiment.cancel/1")]
     Cancel { experiment: ExperimentId },
     #[serde(rename = "inference.reconcile/1")]

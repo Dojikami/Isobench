@@ -67,6 +67,11 @@ pub enum Cli {
         #[arg(long, default_value_t = 2)]
         steps: u16,
     },
+    /// Stop one open evaluation of a published handoff, even after conclusion.
+    CancelEvaluation {
+        experiment: ExperimentId,
+        evaluation: EvaluationId,
+    },
     /// Read a verified private report with evaluator authority.
     EvaluationReport {
         experiment: ExperimentId,
@@ -214,6 +219,13 @@ impl Cli {
                 experiment,
                 findings,
             },
+            Self::CancelEvaluation {
+                experiment,
+                evaluation,
+            } => Action::CancelEvaluation {
+                experiment,
+                evaluation,
+            },
             Self::Cancel { experiment } => Action::Cancel { experiment },
             Self::Reconcile {
                 experiment,
@@ -337,7 +349,9 @@ fn accept(
         Action::Reassess { experiment, .. } => ("administer", experiment.as_str()),
         Action::Evaluate { experiment, .. } => ("evaluate", experiment.as_str()),
         Action::Resume { experiment, .. } => ("resume", experiment.as_str()),
-        Action::Cancel { experiment } => ("cancel", experiment.as_str()),
+        Action::CancelEvaluation { experiment, .. } | Action::Cancel { experiment } => {
+            ("cancel", experiment.as_str())
+        }
         Action::Retry { experiment, .. } => ("retry", experiment.as_str()),
         Action::Conclude { experiment, .. } => ("conclude", experiment.as_str()),
         Action::Charge { experiment, .. }
@@ -395,6 +409,23 @@ fn accept(
                 operation.as_str(),
                 profile.context("installation_required")?,
             )?);
+            None
+        }
+        Action::CancelEvaluation {
+            experiment,
+            evaluation,
+        } => {
+            // Cancellation needs no method installation or live approval. Recover
+            // any already staged reply in the same transaction as the receipt.
+            if let Some(mut record) = assessment::cancellable(store, experiment, evaluation)? {
+                let event = store
+                    .staged_result(&record)?
+                    .unwrap_or(crate::Event::Failure {
+                        reason: crate::Failure::Cancelled,
+                    });
+                let prepared = store.prepare_event(&mut record, event)?;
+                cancellation.push((record, prepared));
+            }
             None
         }
         Action::Cancel { experiment } => {
