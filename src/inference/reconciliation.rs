@@ -423,17 +423,13 @@ impl Evidence {
                     [&r.assignment],
                     |row| row.get::<_, bool>(0),
                 )? {
-                    ensure!(tx.execute("UPDATE operations SET state=?,reconciliation='resolved'
-                    WHERE id=? AND assignment=? AND reconciliation='unresolved' AND action IN ('execute','assess','check')",
-                    params![r.terminal,op,r.assignment])?==1,"stale execution");
-                    ensure!(
-                        tx.execute(
-                            "UPDATE assignments SET state='closed',revision=revision+1
-                    WHERE id=? AND revision=? AND state='closing' AND ownership=1",
-                            params![r.assignment, self.revision]
-                        )? == 1,
-                        "stale assignment"
-                    );
+                    crate::experiment::execution::close_execution(
+                        tx,
+                        op,
+                        &r.assignment,
+                        self.revision,
+                        &r.terminal,
+                    )?;
                 }
                 crate::admission::release_execution(tx, op, &self.digest)?;
                 return Ok((

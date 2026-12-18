@@ -306,11 +306,7 @@ async fn drive(
             if !writer.borrow().load(&r.run)?.verify()?.running() {
                 let store = &mut **writer.borrow_mut();
                 if !uncertain {
-                    let tx = store
-                        .db
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    admission::release(&tx, &operation, "method", &operation)?;
-                    store.history.commit(tx, "preparation.ceased")?;
+                    experiment::execution::preparation_ceased(store, &operation)?;
                 }
                 return experiment::query::summary(store, &r.run);
             }

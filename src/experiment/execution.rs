@@ -345,6 +345,56 @@ pub fn transition(
     decision::bump(tx, &w.experiment)
 }
 
+// The caller joined the local worker after cancellation. No request was
+// offered, so the unused service allocation was already returned.
+pub fn preparation_ceased(store: &mut Store, op: &str) -> Result<()> {
+    let tx = store.db.transaction_with_behavior(Immediate)?;
+    let (experiment, assignment, revision, closed): (String, String, i64, bool) = tx.query_row(
+        "SELECT i.experiment,o.assignment,a.revision,a.state='closed' AND o.reconciliation='resolved'
+         FROM inference_details i JOIN operations o ON o.id=i.operation
+         JOIN assignments a ON a.id=o.assignment
+         WHERE o.id=? AND o.action='execute' AND a.supervisor='local-restricted'
+         AND i.outcome='owner_cancelled' AND i.parameters_sha IS NULL AND i.offer_sha IS NULL",
+        [op],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if closed {
+        // Preserve the original release attribution and revision on replay.
+        return Ok(());
+    }
+    close_execution(&tx, op, &assignment, revision, "cancelled")?;
+    crate::admission::release(&tx, op, "method", op)?;
+    decision::bump(&tx, &experiment.parse().map_err(anyhow::Error::msg)?)?;
+    store.history.commit(tx, "preparation.ceased")
+}
+
+pub fn close_execution(
+    tx: &Connection,
+    op: &str,
+    assignment: &str,
+    revision: i64,
+    terminal: &str,
+) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE operations SET state=?,reconciliation='resolved'
+             WHERE id=? AND assignment=? AND reconciliation='unresolved'
+             AND action IN ('execute','assess','check')",
+            params![terminal, op, assignment]
+        )? == 1,
+        "stale execution"
+    );
+    ensure!(
+        tx.execute(
+            "UPDATE assignments SET state='closed',revision=revision+1
+             WHERE id=? AND revision=? AND state='closing' AND ownership=1",
+            params![assignment, revision]
+        )? == 1,
+        "stale assignment"
+    );
+    Ok(())
+}
+
 fn frozen(db: &Connection, e: &ExperimentId) -> Result<Definition> {
     let data: Vec<u8> = db.query_row(
         "SELECT frozen FROM plans WHERE experiment=? AND revision=1",
@@ -675,9 +725,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn lost_preparation_retains_only_the_local_method() -> Result<()> {
-        let (_dir, mut store, e, mut record) = super::super::tests::pending();
+    fn stopped_preparation(reason: Failure) -> Result<(tempfile::TempDir, Store, String)> {
+        let (dir, mut store, e, mut record) = super::super::tests::pending();
         let tx = store.db.transaction_with_behavior(Immediate)?;
         let op = id();
         record.definition.pins.inference = Some(crate::installation::Inference {
@@ -702,9 +751,7 @@ mod tests {
         });
         let caller = store.history.actor();
         transition(&tx, &record, caller, false)?;
-        record.log.push(Event::Failure {
-            reason: Failure::Interrupted,
-        });
+        record.log.push(Event::Failure { reason });
         transition(&tx, &record, caller, false)?;
         let held: String = tx.query_row(
             "SELECT group_concat(kind) FROM reservations WHERE operation=? AND released_by IS NULL",
@@ -712,17 +759,53 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(held, "method");
-        assert_eq!(
-            tx.query_row(
-                "SELECT reconciliation FROM operations WHERE id=?",
-                [&op],
-                |r| r.get::<_, String>(0)
-            )?,
-            "unresolved"
-        );
+        assert!(tx.query_row(
+            "SELECT o.state='unconfirmed' AND o.reconciliation='unresolved' AND a.state='closing'
+             AND i.offer_sha IS NULL AND i.parameters_sha IS NULL AND i.allocation='returned'
+             FROM operations o JOIN assignments a ON a.id=o.assignment
+             JOIN inference_calls i ON i.operation=o.id WHERE o.id=?",
+            [&op],
+            |row| row.get::<_, bool>(0),
+        )?);
         assert!(tx.query_row(
             "SELECT committed=0 AND consumed=0 FROM balances WHERE unit='requests' AND scope=?",
             [e.as_str()],
+            |row| row.get::<_, bool>(0),
+        )?);
+        store.history.commit(tx, "fixture.preparation")?;
+        // Still eligible for status lookup, though this fixture has no observer.
+        let err = crate::inference::reconcile(&store, e.as_str(), &op, dir.path())
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "execution_evidence_unavailable");
+        Ok((dir, store, op))
+    }
+
+    #[test]
+    fn lost_preparation_retains_only_the_local_method() -> Result<()> {
+        stopped_preparation(Failure::Interrupted)?;
+        stopped_preparation(Failure::Unconfirmed)?;
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_stop_after_preparation_cancellation_closes_once() -> Result<()> {
+        let (dir, mut store, op) = stopped_preparation(Failure::Cancelled)?;
+        preparation_ceased(&mut store, &op)?;
+        drop(store);
+        let mut store = Store::open(dir.path(), true)?;
+        let status = store.history.status();
+        preparation_ceased(&mut store, &op)?;
+        assert_eq!(store.history.status(), status);
+        assert!(store.db.query_row(
+            "SELECT o.state='cancelled' AND o.reconciliation='resolved' AND x.state='cancelled'
+             AND a.state='closed' AND a.revision=3 AND a.reason='owner_cancelled'
+             AND r.released_by=o.id AND i.parameters_sha IS NULL AND i.offer_sha IS NULL
+             AND i.allocation='returned' AND i.slot='released'
+             FROM operations o JOIN assignments a ON a.id=o.assignment
+             JOIN executions x ON x.id=o.run JOIN inference_calls i ON i.operation=o.id
+             JOIN reservations r ON r.operation=o.id WHERE o.id=? AND r.kind='method'",
+            [&op],
             |row| row.get::<_, bool>(0),
         )?);
         Ok(())
