@@ -30,6 +30,8 @@ A missing input stays missing.
 | milestone-11.1 | Schema 1100 retains unconfirmed execution positions and accepts independently verified late success. Prior release evidence remains intact. |
 | vertical-test-3 | Same runtime, schema and interpretation as milestone-11.1. Adds a contention regression and a [qualification procedure](qualification.md). |
 | vertical-test-3.1 | Version 0.11.2, schema 1101. Disposable instance digests and independent cessation for unconfirmed local roles. |
+| vertical-test-3.1-final | Same schema and version. Verified cessation after preparation cancellation resolves the execution without dispatch. |
+| milestone-12 | Version 0.12.0, schema 1200. Governed seals include a publication intent and authenticated manifest digest. |
 
 ## Identify the historical executable
 
@@ -47,7 +49,16 @@ positions still held by the named operation.
 
 ## Admission and accounting
 
-Version 0.11.2 reads verified schema 9, 901 through 908, 1000 and 1100 installations.
+Version 0.12.0 reads verified schema 9, 901 through 908, 1000, 1100 and 1101 installations.
+The [schema 1200 migration](../src/preservation.sql) adds pending publications,
+receipts, attempt gaps and retirement authorizations. It leaves historical
+publications and attempts as recorded. No earlier submission acquires new
+provenance. Keep pre-1200 single-file records with their original reader.
+Current offline checks also support historical `record/3` exports. Earlier
+readers cannot interpret the new capture field. For new backups retain
+the entire `published` tree with the event log and all original protections.
+An SQLite snapshot alone cannot restore a handoff.
+
 The upgrade from 1100 adds a nullable instance digest to admissions and a
 unique index for non-null values. Existing records have no inferred instance.
 Original release and availability facts stay intact. A historical direct

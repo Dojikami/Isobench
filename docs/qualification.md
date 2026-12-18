@@ -57,6 +57,7 @@ parallel execution of a particular pair of requests.
 - For a completed guest run, inspect held positions before and after a
   restart and try another admission. Verify refusal without credible
   cessation evidence. Export and independently check records and journals
+  and record the [operator authorization](preservation.md#authorize-attended-retirement)
   before retiring the owned guest. Verify retirement and credential cleanup.
   Reconcile and compare the release references with the observer report.
   A retired binding cannot authorize work on a replacement guest.

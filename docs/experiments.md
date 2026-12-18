@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 1101. The example uses a POSIX shell. On Windows
+private directory for schema 1200. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -60,7 +60,8 @@ Use `experiment show` for current outcomes and outstanding work.
 Inspect a particular `run` from the summary using `show RUN` or
 `--profile "$roles" report RUN` once the method record exists.
 [Export and verify](../README.md#run-an-example) a published handoff as
-before. A single-run export omits the surrounding investigation, its
+before. Keep the complete [object and manifest set](preservation.md).
+A single-run export omits the surrounding investigation, its
 findings, obligations and recovery history.
 
 ## Interpret the records
@@ -69,7 +70,7 @@ findings, obligations and recovery history.
 | --- | --- |
 | Planned run | One experiment, plan revision, combination and repetition. Excluded rows have no runs. |
 | Run | One actual execution. A retry has a new ID, the same planned run and a predecessor. Execution completion is independent of task verdicts. |
-| Task attempt | A produced item establishes one attempt under this bounded handoff. A skip, blocked item or missing evidence cannot establish another attempt. Selection follows successful publication. |
+| Task attempt | The frozen [policy](preservation.md) identifies submission boundaries and optional supervised tool intents. A skip or blocked item cannot establish another attempt. Selection follows verified publication. |
 | Activity | A required deliverable, funding reference and lifecycle. A workload must publish its submission. Its dependent evaluation must record a checked assessment or a documented evidence gap. |
 | Assignment | The local supervisor's scope for one activity and ownership sequence. Each concurrent assignment has one local supervisor. Ownership transfers are unavailable. |
 | Operation | One role invocation with an initiator, request digest, assignment, execution and reconciliation state, and zero or more task references. A batch call still has one ID. |

@@ -12,6 +12,11 @@ pass `--home DIR --connect` to stateful commands or set `ISOBENCH_HOME` and
 the command ID to check acceptance. Stop an idle controller with
 `isobench --home DIR shutdown`.
 
+**[Attempt capture and protected publication](docs/preservation.md)** Governed
+runs preserve a sealed submission and publish immutable objects followed by
+a manifest. Inspect missing attempts before evaluation. Verify the full
+protected export before authorizing attended retirement of a disposable guest.
+
 **[Admission and accounting](docs/admission.md)** Set experiment, activity,
 assignment and actor limits in the operator profile. Inspect capacity holds,
 charges and unused allocations separately. Additional service units and
@@ -108,7 +113,8 @@ python -I -B tools/audit_method.py "$private/export" --expect SEAL
 The [label definition](examples/labels/plan.json) uses nearest-example
 prediction. To replay the [table example](examples/tables/plan.json), bind
 `table.1` to `method_table.wasm` and use both files under `examples/tables`.
-Give each export a fresh destination beside the controller home.
+Give each export a fresh destination beside the controller home. For governed
+experiments keep the entire export directory and its read-only permissions.
 
 **Protect the profile, home and export.** Bind only independently reviewed
 modules. The generated profile grants all roles to the same module in separate

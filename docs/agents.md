@@ -154,7 +154,8 @@ Inspect `experiment show EXP`. Join `admissions.operation` to
 `operations.id` for the run and assignment, and compare `instance_sha`
 with the exported start event and the supervisor allocation. Preserve
 the instance, private receipt and evidence until collection and export
-are verified and retirement is authorized. Independently verify teardown
+are verified. Obtain [retirement authorization](preservation.md#authorize-attended-retirement)
+before disposal. Independently verify teardown
 and credential retirement. The pinned observer must echo the same
 `instance_sha` in its cessation report. The controller does not provision
 or erase guests, certify provider identities, or decide when it is safe to
