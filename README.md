@@ -20,6 +20,8 @@ For [concurrent work](docs/implementation.md#concurrent-execution), send
 separate resume commands to the same resident controller. Each admitted
 run has its own supervisor while it executes. A trajectory still makes
 one service call at a time.
+Use the [integrated qualification procedure](docs/qualification.md) to check
+the deployment and investigate positions that remain held after completion.
 
 **[Governed agent execution](docs/agents.md)** A registered
 workload can alternate model and tool calls under one represented agent.

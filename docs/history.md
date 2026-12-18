@@ -28,6 +28,7 @@ A missing input stays missing.
 | milestone-10 | Schema 1000 uses common position, allocation and charge records. |
 | milestone-11 | Schema 1100 scopes live operations to each run and records physical resource identities and explicit journal acknowledgements. |
 | milestone-11.1 | Schema 1100 retains unconfirmed execution positions and accepts independently verified late success. Prior release evidence remains intact. |
+| vertical-test-3 | Same runtime, schema and interpretation as milestone-11.1. Adds a contention regression and a [qualification procedure](qualification.md). |
 
 ## Identify the historical executable
 

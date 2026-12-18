@@ -102,6 +102,51 @@ class Shared(Contention, ServiceFixture):
         self.assertEqual(len(self.server.requests), 3)
         self.cli("integrity")
 
+    def test_capacity_then_budget_refusal_during_shared_execution(self):
+        self.binding["inference"]["requests"] = 3
+        self.pool(tokens=limit(256, 64, 64), service_ms=limit(20000, 5000, 5000),
+                  usd_micros=limit(980, 245, 245))
+        self.start(4)
+        first = self.launch(1)
+        second = self.launch(2)
+
+        def refuse(reason):
+            before = self.show()
+            self.cli(*self.resume, "--steps", "1", error=reason)
+            after = self.show()
+            for key in ("runs", "admissions", "assignments", "operations", "reservations",
+                        "charges", "balances", "inference_calls"):
+                self.assertEqual(after[key], before[key], key)
+
+        refuse("inference_capacity_unavailable")
+        self.assertEqual(len(self.server.requests), 2)
+        self.server.gates[1].set()
+        self.done(first)
+        self.cli(*self.resume, "--steps", "3")
+        self.cli(*self.resume, "--steps", "1")
+        self.cli(*self.resume, "--steps", "3")
+        view = self.show()
+        positions = [r for r in view["reservations"] if r["kind"] == "inference"]
+        self.assertEqual([r["position"] for r in positions], [1, 2, 1])
+        self.assertEqual([r["released_by"] is None for r in positions], [False, True, False])
+        self.assertEqual(balance(view, "requests")["consumed"], 2)
+        self.assertEqual(balance(view, "requests")["committed"], 1)
+        self.assertIsNone(second.poll())
+        refuse("inference_budget_exhausted")
+        self.server.gates[2].set()
+        self.done(second)
+        self.cli(*self.resume, "--steps", "3")
+        self.stop()
+        self.serve()
+        refuse("inference_budget_exhausted")
+        final = self.show()
+        self.check_balances(final)
+        self.assertEqual(balance(final, "requests")["consumed"], 3)
+        self.assertTrue(all(r["released_by"] for r in final["reservations"]))
+        self.assertEqual(final["runs"][3]["state"], "pending")
+        self.assertEqual(len(self.server.requests), 3)
+        self.cli("integrity")
+
     def test_one_supervisor_lost_while_peer_finishes(self):
         self.pool(
             tokens=limit(192, 64, 64), service_ms=limit(15000, 5000, 5000), usd_micros=limit(735, 245, 245)
