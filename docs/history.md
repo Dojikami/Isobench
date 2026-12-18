@@ -23,6 +23,36 @@ A missing input stays missing.
 | vertical-test-1.1 | Schema 903 separates inference effect, slot release and accounting evidence. |
 | vertical-test-2 | Schema 904 adds a represented agent, serial service calls and a tool budget. |
 | vertical-test-2.1 | Schema 905 tracks tool slot release and tool evidence separately from settlement. |
+| runtime-consolidation-1 | Schema 907 collects supervisor checkpoints and late effects. |
+| runtime-consolidation-2, runtime-consolidation-2.1 | Schema 908 retains the delegated journal, witness and activation revision. |
+| milestone-10 | Schema 1000 uses common position, allocation and charge records. |
+
+## Admission and accounting
+
+Version 0.10 reads verified schema 9 and 901 through 908 installations.
+Use the original controller to reconcile busy work and finish publication.
+Keep the original program, adapters, full installation, protected decisions,
+independent checkpoints, allocation witnesses, journals and a verified
+snapshot offline. Rehearse the upgrade with disposable copies under the
+same installation identity and original path bindings. Stop the resident
+controller and ensure one owner before cutover.
+
+1. With the new controller inspect `integrity` and `experiment obligations EXP`.
+   Preserve the operation IDs, slot state and commitments for comparison.
+2. Run `integrity --upgrade` once under the owner. An unverified or busy
+   installation cannot upgrade. The audited transaction replaces service
+   counters with [common balances](admission.md), keeps protocol details,
+   and projects historical request and tool states through read-only views.
+   A pre-existing hold remains a hold. A previously released position stays
+   free even with unpaid usage. A `legacy` marker references the old decision
+   history. No new token, time or money claims attach to earlier work.
+3. Run `integrity` and inspect the same obligations and receipts. Compare
+   sealed records with the pinned reader. Keep old evidence and all original
+   checkpoints. Never run an old writer against the upgraded installation.
+
+The upgrade does not authorize a changed controller to resume old plans.
+Late evidence still requires original operation bindings and status sources.
+For interrupted publication use the [recovery procedure](experiments.md#finish-an-interrupted-publication).
 
 ## Controller consolidation
 
@@ -38,7 +68,7 @@ does not acquire the right to resume old pinned plans. The upgrade checks
 the original history and appends the new logical state. Keep prior entries,
 intents and checkpoints. Never reopen an upgraded store with an older writer.
 
-New tool and inference slots are exclusive per operator-defined destination
+In schema 908 tool and inference slots are exclusive per operator-defined destination
 and service kind. Aliases that share capacity must use the same destination.
 An older held slot with no resource identifier blocks that kind across all
 destinations until reconciled. An unresolved cost alone does not occupy a

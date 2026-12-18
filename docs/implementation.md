@@ -122,7 +122,7 @@ Stop the service before upgrading, repairing or resolving an intent.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 908 and uses SQLite
+writes schema 1000 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -131,6 +131,24 @@ options. The preview and execution fingerprints also cover resolved data
 and the installed implementation. The [command handler](../src/experiment.rs)
 checks for a receipt before planning and again inside the decision.
 Generated IDs are random 128-bit values.
+
+### Admission and accounting
+
+The [admission decision](../src/admission.rs) runs inside the existing
+method-start transaction. The frozen installation and selected configuration
+bind the contract, price schedule and exact review digests. The controller
+reserves capacity and [funds](../src/admission/funds.rs) before dispatch.
+The same [cost function](../src/admission/policy.rs) computes the worst case
+for the supervisor and verifies the import. Each reservation in the witnessed
+journal includes the complete bound. Import atomically transfers uncertain
+positions to the responsible child. There is no background scheduler.
+
+The [schema](../src/admission.sql) retains adapter-specific response details.
+Read-only projections preserve request and tool vocabulary. All spending
+decisions use the same balances and operation charges. Actor ceilings
+constrain a path without contributing a second charge. The controller can
+return unused funds while an execution, release or publication obligation
+remains open. See [operator settings and interpretation](admission.md).
 
 ### Actor management and governance
 
@@ -354,8 +372,10 @@ usage checks as live execution. A pinned adapter can instead return
 observation. A completed, failed or cancelled operation requires a provider
 ID. Only proof of prevention before dispatch permits `prevented`, without
 a provider ID or usage. A positive `slot_available` asserts cleanup and
-availability. Optional final `usage` carries prompt and completion counts and
-the response digest. An absent fact provides no new authority. The example
+availability. Optional `usage` carries cumulative prompt and completion counts
+and the response digest. It is final unless explicitly marked provisional.
+See [per-unit settlement](admission.md#trace-a-decision) for partial reports
+and separate `elapsed_us` evidence. An absent fact provides no new authority. The example
 adapter can establish completion from a synchronous reply. Separate status
 reports for prevention or subsequent usage require a source with those
 capabilities and have only been exercised with controlled fixtures.
@@ -363,16 +383,15 @@ capabilities and have only been exercised with controlled fixtures.
 The shared [ledger](../src/supervision.sql) associates late reports with the
 original operation, receipt and assignment revision. Each report can add a
 fact once. Conflicting outcomes, identities and charges fail the transaction.
-The assignment stays closing until execution, slot release and request
-settlement are all confirmed. A unique partial index enforces one held
-slot per service destination independently of committed requests. The only reserved resource here
-is the local one-call slot. Manual charge reports remain independent.
+The assignment stays closing until execution, slot release and settlement
+of every applicable unit are confirmed. A partial index excludes duplicate holds on
+the same position. Manual charge reports remain independent.
 No late report changes method events or turns a cancelled run into a success.
 
 A [tool lookup](agents.md#reconcile-a-tool-operation) uses the same supervisor
 lock, pinned status channel, receipt transaction and revision checks.
 [Tool evidence](../src/supervision.sql) records the original operation and each new
-source. Only a positive availability report frees the exclusive tool slot.
+source. Only a positive availability report frees the reserved tool position.
 Late evidence cannot create another invocation or furnish input to the agent.
 
 An operator-pinned status adapter with independent evidence of reclaimed
@@ -427,7 +446,8 @@ decision. Use a new run for a fresh execution.
 | Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or guaranteed in-flight stop |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
-| [Inference](inference.md) | One admitted request, independent service and execution permissions, activation, interruption, recovery, settlement and denial | One trusted command, one slot per destination, reported tokens and no provider stop proof |
+| [Admission](admission.md) | Shared and exclusive positions, failed issue rollback, actor ceilings, delegated token, time and price checks, late per-unit settlement, historical upgrades | Controlled fixtures. No concurrent live service dispatch, physical resource enforcement or cross-experiment spending pool |
+| [Inference](inference.md) | One admitted request, independent service and execution permissions, activation, interruption, recovery, settlement and denial | One trusted command, exclusive by default, reported tokens and no provider stop proof |
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
 | Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, sequential scheduling by explicit resume. Preview reserves nothing |
 | Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One engine and one optional tool. VM lifecycle remains external |
@@ -457,6 +477,6 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 908 upgrade](history.md#controller-consolidation) accepts 9 and 901 through 907.
+The [schema 1000 upgrade](history.md#admission-and-accounting) accepts 9 and 901 through 908.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

@@ -136,7 +136,7 @@ The sample tool protocol uses `tool.assign/1`, `tool.accept/1` and
 limit. The single `tool.result/1` returns operation, offer and parameter
 digests, elapsed microseconds, text and its SHA-256. Use
 `experiment show` to join `agent_calls` to operations, assignments,
-inference usage and the two budgets. A logical tool count covers a single invocation irrespective
+inference usage and [funding balances](admission.md). A logical tool count covers a single invocation irrespective
 of its application-level result.
 
 ## Evidence, limits and recovery
@@ -145,8 +145,10 @@ of its application-level result.
   The loop checks a 64-call ceiling and a five-minute elapsed limit before
   starting another turn. This is a turn admission cutoff. A final turn or
   storage wait can extend past it. Individual adapter leases are at most
-  30 seconds. Token usage is provider-reported. There is no hard total
-  token or monetary cap.
+  30 seconds. The basic profile has provider-reported token usage.
+  To require additional ceilings use [reviewed controls](admission.md#review-additional-controls).
+  The controller reserves both service positions at issue. A denied or
+  unavailable tool leaves the run pending before the first turn.
 - The resident controller serves controls on the same writer during waits.
   A separate operation lock excludes competing recovery. Cancellation or
   revocation can interrupt a wait. Wasm and publication still serialize
@@ -200,7 +202,7 @@ unknown. Corrupt or conflicting evidence fails the command.
 | Inspect | Meaning |
 | --- | --- |
 | `operations.state` | Confirmed execution outcome, or `unconfirmed` if the effect is unknown |
-| `agent_calls.tool_slot` | A held slot blocks this tool destination across budgets |
+| `agent_calls.tool_slot` | A hold excludes that tool position across budgets |
 | `agent_calls.tool_allocation` | A reserved or unresolved call remains committed to the experiment |
 | `tool_evidence` | Late reports linked to the child, receipt command, source and assignment revision |
 
@@ -209,7 +211,9 @@ with `operation`, `offer_sha`, `parameters_sha`, `destination`, `source_sha`,
 `terminal` and `slot_available`. Only positive availability releases the slot.
 For `completed`, `failed` or `cancelled`, a separate optional `settlement`
 of `consumed` confirms a charge. Only verified prevention uses `prevented`
-and `returned`. A result digest requires completion. Elapsed time is optional.
+and `returned`. A result digest requires completion. With a service time
+budget, missing `elapsed_us` leaves the time commitment open even after a
+consumed invocation and positive release.
 Use a distinct source digest for new evidence. These partial reports are
 covered by fixtures. The supplied adapter only resolves complete results.
 The controller preserves established facts, deduplicates reports and closes

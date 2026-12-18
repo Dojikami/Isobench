@@ -103,10 +103,9 @@ the answer as code. The assessment can fail even when the checker agrees.
 2. At resume, recheck execution permission for the experiment and inference
    permission for the destination, including representation and delegation.
    Issue and reserve in one immediate transaction. A partial unique index
-   holds one slot per destination across budgets. The one-call activity
-   and assignment share a single allocation row keyed by operation. Count
-   each non-returned row once against the experiment's fixed request limit,
-   including retries. A refusal leaves pending work without a dispatchable
+   prevents duplicate claims on a position. The default is exclusive.
+   The [shared ledger](admission.md) commits the activity allocation and
+   assignment share against the original experiment, including retries. A refusal leaves pending work without a dispatchable
    assignment. An accepted batch can stop at a later refusal.
 3. The import-free executor can return `generate` with only `prompt` and
    `max_tokens`. This prepares arguments. It gives the guest no transport,
@@ -127,8 +126,10 @@ the answer as code. The assessment can fail even when the checker agrees.
    elapsed microseconds through receipt of the body, provider request ID,
    response digest, finish reason and reported token counts. Counts include
    provider-defined subsets. Do not add cached or reasoning tokens twice.
-   There is no hard token or monetary budget, independent billing, time to
-   first token measurement or automatic qualification.
+   The basic binding enforces request count only. Additional token, time
+   and cost ceilings need [scoped evidence](admission.md#review-additional-controls).
+   Independent billing, time to first token measurement and automatic
+   qualification remain unavailable.
 
 `experiment show` and `experiment obligations` expose the ledger and
 `allocated − consumed − committed` balance. Manual charge reports have
@@ -193,7 +194,7 @@ Client death, a stop request, an expired lease, an idle gateway or a journal
 ending at dispatch intent supplies neither termination nor settlement proof.
 
 The assignment remains `closing` until all three checks succeed. A held slot
-blocks that destination even if accounting is complete. A released slot permits
+excludes that position even if accounting is complete. A released slot permits
 other funded work while an unpaid commitment still counts against the original
 experiment. The original run cannot be retried while reconciliation remains
 open. Cancelled and concluded experiments stay terminal.

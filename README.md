@@ -12,6 +12,12 @@ pass `--home DIR --connect` to stateful commands or set `ISOBENCH_HOME` and
 the command ID to check acceptance. Stop an idle controller with
 `isobench --home DIR shutdown`.
 
+**[Admission and accounting](docs/admission.md)** Set experiment, activity,
+assignment and actor limits in the operator profile. Inspect capacity holds,
+charges and unused allocations separately. Additional service units and
+shared positions require reviewed evidence for the exact configuration.
+Execution remains serial.
+
 **[Governed agent execution](docs/agents.md)** A registered
 workload can alternate model and tool calls under one represented agent.
 The controller activates a bounded assignment before the first turn.
@@ -35,7 +41,7 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#controller-consolidation).
+For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#admission-and-accounting).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 
@@ -153,6 +159,9 @@ Governance tests cover delegation, replay, access restrictions, revocation
 and the distinction between call review and dispatch. The method suite
 opens a test listener on loopback
 to detect unexpected access. The inference tests use a counting loopback
-fixture. No provider or VM is needed.
+fixture. No provider or VM is needed. Set `ISOBENCH_RC21` to the pinned
+`runtime-consolidation-2.1` executable to include the synthetic upgrade
+rehearsals. Build `isobench-supervision` for the same Wasm target and
+install Node to include the portable harness checks.
 
 Licensed under [Apache 2.0](LICENSE).

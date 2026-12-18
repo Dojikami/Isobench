@@ -141,6 +141,7 @@ Inspect a new preview before accepting a change.
 | `describe/1` | The installation's declared operations, input schemas, runner and specific capability claims. The target digest binds controller bytes, role hashes, contract, mechanism, method and checker grant. |
 | `probe/1` | Whether local module preflight succeeded. The observation names the inventory revision and expires after 30 seconds. Capacity remains unknown. `probe --check FILE` checks identity and freshness only. It cannot authenticate a reading or grant authority. |
 | `qualification/1` | An operator-reviewed evidence link for one target, resolved configuration and exact capability, including operation, scope and conditions. A matching link establishes only the stated coverage. |
+| `qualification/2` | A reviewed [control](admission.md#review-additional-controls) for one configuration. Enforcement and observation are matched separately. |
 
 A workload, benchmark or profile may carry `requires.operations` and
 `requires.capabilities` arrays. Copy the corresponding shapes from
