@@ -89,7 +89,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9, 901–908 or 1000 installation in place.
+        /// Explicitly upgrade a verified schema 9, 901–908, 1000 or 1100 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -229,9 +229,15 @@ async fn drive(
         };
         let operation = id();
         let req = r.request(role, &operation)?;
+        let instance_sha = if role == Role::Executor {
+            installation.instance(&writer.borrow().db, &r.run)?
+        } else {
+            None
+        };
         writer.borrow_mut().advance(
             &mut r,
             Event::Start {
+                instance_sha,
                 role,
                 operation: operation.clone(),
                 request_sha: digest(&req)?,

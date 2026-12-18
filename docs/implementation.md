@@ -162,7 +162,7 @@ command latency. Verify the receipt after any loss of contact.
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 1100 and uses SQLite
+writes schema 1101 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -592,6 +592,10 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 1100 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908 and 1000.
+The [schema 1101 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000 and 1100.
+A journal can have a committed prefix of two events and a later stop
+suffix after cancellation or loss of contact. Reconciliation alone does
+not promote that suffix. Current acknowledgement withholds processing
+and recovery coverage for such a prefix. Retain both journal and witness.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

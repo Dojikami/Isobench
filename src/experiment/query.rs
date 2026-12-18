@@ -141,7 +141,8 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         v["inference_calls"]=json!(rows(db,&format!("SELECT * FROM inference_calls WHERE experiment=? ORDER BY {ordinal}"),key)?);
         if schema >= 903 {
             let table=if schema>=907 {"effect_evidence"}else{"inference_evidence"};
-            v["inference_evidence"]=json!(rows(db,&format!("SELECT e.* FROM {table} e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=? ORDER BY e.rowid"),key)?);
+            let service = if schema >= 1101 { " AND c.offer_sha IS NOT NULL" } else { "" };
+            v["inference_evidence"]=json!(rows(db,&format!("SELECT e.* FROM {table} e JOIN inference_calls c ON c.operation=e.operation WHERE c.experiment=?{service} ORDER BY e.rowid"),key)?);
         }
     }
     if schema >= 904
@@ -188,11 +189,15 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     }
     if schema >= 908 && v.get("tool_budget").is_some() {
         crate::inference::agent::show_allocation(store, key, &mut v)?;
+    }
+    if schema >= 1101 || (schema >= 908 && v.get("tool_budget").is_some()) {
         v["execution_evidence"] = json!(rows(
             db,
             "SELECT e.* FROM effect_evidence e
             JOIN operations o ON o.id=e.operation JOIN activities t ON o.activity=t.id
-            WHERE o.action='execute' AND t.experiment=? ORDER BY e.rowid",
+            WHERE o.action IN ('execute','assess','check') AND t.experiment=?
+            AND NOT EXISTS(SELECT 1 FROM inference_calls c WHERE c.operation=o.id AND c.offer_sha IS NOT NULL)
+            ORDER BY e.rowid",
             key
         )?);
     }

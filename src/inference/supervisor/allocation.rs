@@ -199,16 +199,25 @@ pub(super) fn run(
         "changed service pins"
     );
     let harness = if let Some(pin) = &plan.workload_sha {
-        let binding: crate::installation::Workload =
+        let mut binding: crate::installation::Workload =
             serde_json::from_value(frame["workload"].clone())?;
         ensure!(&binding.pin()? == pin, "workload changed");
+        ensure!(
+            binding.environment_sha.is_some() == plan.instance_sha.is_some(),
+            "environment_instance_mismatch"
+        );
+        plan.bind_instance(&mut binding.args)?;
         let channel = Session::start(&binding.program, &binding.args)?;
         let ready = channel.receive(Instant::now() + Duration::from_secs(8), || contact(input))?;
-        ensure!(
-            ready
-                == json!({"schema":"workload.ready/1","harness":binding.runtime()?,"executor":scope.module_sha}),
-            "wrong workload"
-        );
+        let mut expected = json!({"schema":"workload.ready/1","harness":binding.runtime()?,"executor":scope.module_sha});
+        if let Some(id) = &plan.instance_sha {
+            expected["schema"] = json!("workload.ready/2");
+            expected["environment_sha"] = json!(binding.environment_sha);
+            expected["instance_sha"] = json!(id);
+            expected["run"] = json!(plan.run);
+            expected["operation"] = json!(plan.parent);
+        }
+        ensure!(ready == expected, "wrong workload");
         channel
     } else {
         ensure!(frame["workload"].is_null(), "unbound workload");

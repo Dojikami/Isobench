@@ -83,6 +83,7 @@ fn interrupted_decision() {
                     .advance(
                         &mut record,
                         crate::record::Event::Start {
+                            instance_sha: None,
                             role,
                             operation,
                             request_sha,
@@ -365,6 +366,7 @@ fn failed_issue_rolls_back_delivery_reservation_budget_and_assignment() {
         .advance(
             &mut r,
             crate::record::Event::Start {
+                instance_sha: None,
                 role,
                 operation,
                 request_sha,

@@ -29,6 +29,7 @@ A missing input stays missing.
 | milestone-11 | Schema 1100 scopes live operations to each run and records physical resource identities and explicit journal acknowledgements. |
 | milestone-11.1 | Schema 1100 retains unconfirmed execution positions and accepts independently verified late success. Prior release evidence remains intact. |
 | vertical-test-3 | Same runtime, schema and interpretation as milestone-11.1. Adds a contention regression and a [qualification procedure](qualification.md). |
+| vertical-test-3.1 | Version 0.11.2, schema 1101. Disposable instance digests and independent cessation for unconfirmed local roles. |
 
 ## Identify the historical executable
 
@@ -46,7 +47,13 @@ positions still held by the named operation.
 
 ## Admission and accounting
 
-Version 0.11 reads verified schema 9, 901 through 908 and 1000 installations.
+Version 0.11.2 reads verified schema 9, 901 through 908, 1000 and 1100 installations.
+The upgrade from 1100 adds a nullable instance digest to admissions and a
+unique index for non-null values. Existing records have no inferred instance.
+Original release and availability facts stay intact. A historical direct
+preparation can have a closed assignment and a held method position.
+A report from its originally pinned observer can release that position
+without changing the prior disposition. No observer can be added retroactively.
 Upgrading from 1000 keeps balances and charges intact. The [migration](../src/concurrent.sql)
 uses the recorded service destination for physical identity, keeps unknown
 identities unknown and leaves both acknowledgement fields empty. Historical

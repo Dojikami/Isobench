@@ -17,7 +17,9 @@ use wire::commands::canonical;
 pub struct Allocation {
     pub(super) parent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workload_sha: Option<String>,
+    pub(super) workload_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) instance_sha: Option<String>,
     installation: String,
     generation: String,
     pub(super) run: String,
@@ -34,6 +36,20 @@ pub struct Allocation {
 }
 
 impl Allocation {
+    // Only opaque controller identities cross this boundary. All executable
+    // paths, templates and credential selection stay with the pinned adapter.
+    fn bind_instance(&self, args: &mut Vec<String>) -> Result<()> {
+        if let Some(id) = &self.instance_sha {
+            ensure!(
+                crate::catalog::sha(id)
+                    && crate::valid_id(&self.run)
+                    && crate::valid_id(&self.parent),
+                "invalid environment instance"
+            );
+            args.extend([self.run.clone(), self.parent.clone(), id.clone()]);
+        }
+        Ok(())
+    }
     pub(super) fn count(&self, unit: &str) -> i64 {
         self.share.get(unit).copied().unwrap_or(0)
     }
@@ -85,6 +101,11 @@ impl Allocation {
         Ok(Self {
             parent: parent.into(),
             workload_sha: r.definition.pins.workload_sha.clone(),
+            instance_sha: db.query_row(
+                "SELECT instance_sha FROM admissions WHERE operation=?",
+                [parent],
+                |row| row.get(0),
+            )?,
             installation: scope.installation.clone(),
             generation: scope.generation.clone(),
             run: r.run.clone(),
@@ -214,7 +235,7 @@ impl Channels {
         deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<(Session, bool, String)> {
-        let (program, args, persistent, sha) = if tool {
+        let (program, mut args, persistent, mut sha) = if tool {
             let a: ToolAdapter = serde_json::from_value(config)?;
             let pin = a.pin()?;
             ensure!(Some(&pin) == allocation.tool.as_ref(), "tool changed");
@@ -225,6 +246,10 @@ impl Channels {
             ensure!(pin == allocation.chat, "model changed");
             (a.program, a.args, a.persistent, pin.adapter_sha)
         };
+        if let Some(instance) = &allocation.instance_sha {
+            allocation.bind_instance(&mut args)?;
+            sha = digest(&(&sha, instance, &allocation.parent))?;
+        }
         let cached = if tool {
             self.tool.take()
         } else {
@@ -422,6 +447,9 @@ pub fn run() -> Result<()> {
         };
         if start["schema"] == "agent.assign/1" {
             allocation::run(&start, &mut budget, &mut channels, &input, &owner)?;
+            if budget.plan.instance_sha.is_some() {
+                channels = Channels::default();
+            }
             continue;
         }
         let offer = &start["offer"];
@@ -537,6 +565,7 @@ mod tests {
         let plan = Allocation {
             parent: crate::id(),
             workload_sha: None,
+            instance_sha: None,
             installation: crate::id(),
             generation: "1".into(),
             run: crate::id(),

@@ -28,6 +28,7 @@ struct Profile {
     tool: Option<ToolAdapter>,
     workload: Option<Workload>,
     observer: Option<Observer>,
+    instance: Option<Instance>,
 }
 
 /// A trusted operator-installed command. Only a digest of the private
@@ -97,12 +98,23 @@ fn dependencies(program: &Path, args: &[String], files: &[PathBuf]) -> Result<Ve
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_sha: Option<String>,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub harness: PathBuf,
     pub bridge: PathBuf,
     dependencies: Vec<PathBuf>,
 }
+/// A private, one-use selection. The trusted adapter resolves this
+/// identity and verifies the actual deployment before reporting ready.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Instance {
+    run: String,
+    instance_sha: String,
+}
+
 /// A separately pinned, status-only channel survives retirement of the
 /// workload launcher. It cannot be selected after a dispatch is lost.
 #[derive(Serialize, Deserialize)]
@@ -198,6 +210,8 @@ pub struct Pins {
     pub workload_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_sha: Option<String>,
 }
 impl Pins {
     pub fn validate(&self) -> Result<()> {
@@ -205,9 +219,14 @@ impl Pins {
             policy.validate(self)?;
         }
         if let Some(hash) = &self.observer_sha {
+            ensure!(crate::catalog::sha(hash), "invalid observer pin");
+        }
+        if let Some(hash) = &self.environment_sha {
             ensure!(
-                self.inference.is_some() && crate::catalog::sha(hash),
-                "invalid observer pin"
+                crate::catalog::sha(hash)
+                    && self.workload_sha.is_some()
+                    && self.observer_sha.is_some(),
+                "invalid environment definition"
             );
         }
         if let Some(hash) = &self.workload_sha {
@@ -256,11 +275,35 @@ pub struct Installation {
     pub adapter: Option<Adapter>,
     pub tool: Option<ToolAdapter>,
     pub workload: Option<Workload>,
+    instance: Option<Instance>,
     modules: BTreeMap<Role, PathBuf>,
     reviews: Vec<Link>,
     root: PathBuf,
 }
 impl Installation {
+    pub fn instance(&self, db: &rusqlite::Connection, run: &str) -> Result<Option<String>> {
+        if self.pins.environment_sha.is_none() {
+            return Ok(None);
+        }
+        let instance = self
+            .instance
+            .as_ref()
+            .context("environment_instance_required")?;
+        ensure!(
+            instance.run == run && crate::catalog::sha(&instance.instance_sha),
+            "environment_instance_mismatch"
+        );
+        ensure!(
+            !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM admissions WHERE instance_sha=?)",
+                [&instance.instance_sha],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "environment_instance_used"
+        );
+        Ok(Some(instance.instance_sha.clone()))
+    }
+
     pub fn status_channel(
         path: &Path,
         original: &Pins,
@@ -304,6 +347,10 @@ impl Installation {
             admission: profile.admission,
             inference: profile.inference.as_ref().map(Adapter::pin).transpose()?,
             observer_sha: profile.observer.as_ref().map(Observer::pin).transpose()?,
+            environment_sha: profile
+                .workload
+                .as_ref()
+                .and_then(|w| w.environment_sha.clone()),
             workload_sha: profile.workload.as_ref().map(Workload::pin).transpose()?,
             tool: profile.tool.as_ref().map(ToolAdapter::pin).transpose()?,
             contract: profile.contract,
@@ -313,12 +360,17 @@ impl Installation {
             checker_key: profile.checker_key,
         };
         pins.validate()?;
+        ensure!(
+            profile.instance.is_none() || pins.environment_sha.is_some(),
+            "environment_instance_mismatch"
+        );
         ensure!(profile.reviews.len() <= 32, "too many qualification links");
         Ok(Self {
             pins,
             adapter: profile.inference,
             tool: profile.tool,
             workload: profile.workload,
+            instance: profile.instance,
             modules,
             reviews: profile.reviews,
             root: root.to_owned(),

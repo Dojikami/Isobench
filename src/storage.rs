@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 1100;
+const SCHEMA: i64 = 1101;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -89,7 +89,13 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 1000 {
         db.execute_batch(include_str!("admission.sql"))?;
     }
-    db.execute_batch(include_str!("concurrent.sql"))?;
+    if from < 1100 {
+        db.execute_batch(include_str!("concurrent.sql"))?;
+    }
+    db.execute_batch(
+        "ALTER TABLE admissions ADD COLUMN instance_sha TEXT;
+         CREATE UNIQUE INDEX admitted_instance ON admissions(instance_sha) WHERE instance_sha IS NOT NULL;"
+    )?;
     db.pragma_update(None, "user_version", SCHEMA)?;
     Ok(())
 }
@@ -100,7 +106,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(v, 0 | 9 | 901..=908 | 1000 | SCHEMA),
+        matches!(v, 0 | 9 | 901..=908 | 1000 | 1100 | SCHEMA),
         "incompatible controller schema"
     );
     let mut present =
@@ -114,6 +120,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("held_inference_resource", (906..=908).contains(&v)),
         ("balances", v >= 1000),
         ("running_role", v >= 1100),
+        ("admitted_instance", v >= 1101),
         ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
         ("effect_evidence", v >= 907),
@@ -383,12 +390,12 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901..=908 | 1000)),
-            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908 or 1000 requires integrity --upgrade before writes"
+                || (maintenance && matches!(version, 9 | 901..=908 | 1000 | 1100)),
+            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000 or 1100 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901..=908 | 1000),
-            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908 or 1000"
+            mode != Write::Upgrade || matches!(version, 9 | 901..=908 | 1000 | 1100),
+            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000 or 1100"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {
@@ -737,6 +744,7 @@ impl Store {
             role,
             operation,
             request_sha,
+            ..
         }) = record.log.last()
         {
             crate::governance::issue(tx, history, &record.run, *role, operation, request_sha)?;

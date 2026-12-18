@@ -12,6 +12,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
         inference: None,
         tool: None,
         workload_sha: None,
+        environment_sha: None,
         observer_sha: None,
         contract: "method/1".into(),
         mechanism: installation::Mechanism::RestrictedWasm,
@@ -50,6 +51,7 @@ fn start(db: &mut Store, r: &mut Record) -> String {
     db.advance(
         r,
         Event::Start {
+            instance_sha: None,
             role,
             operation: op.clone(),
             request_sha: digest(&req).unwrap(),
@@ -215,6 +217,7 @@ fn unconfirmed_commit_is_not_dispatched_or_returned() {
         .advance(
             &mut current,
             Event::Start {
+                instance_sha: None,
                 role: Role::Executor,
                 operation: op,
                 request_sha: digest(&req).unwrap(),

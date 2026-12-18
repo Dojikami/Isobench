@@ -52,6 +52,8 @@ pub struct Record {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_sha: Option<String>,
         role: Role,
         operation: String,
         request_sha: String,
@@ -207,7 +209,17 @@ impl Record {
                     role,
                     operation,
                     request_sha,
+                    instance_sha,
                 } if stage.next() == Some(*role) => {
+                    ensure!(
+                        instance_sha.is_some()
+                            == (*role == Role::Executor
+                                && self.definition.pins.environment_sha.is_some())
+                            && instance_sha
+                                .as_ref()
+                                .is_none_or(|id| crate::catalog::sha(id)),
+                        "invalid environment instance"
+                    );
                     ensure!(
                         valid_id(operation) && seen.insert(operation),
                         "invalid operation"

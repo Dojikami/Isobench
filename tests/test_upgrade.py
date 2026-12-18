@@ -40,7 +40,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1100,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1101,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
@@ -49,7 +49,8 @@ class Upgrade:
         for key in ("inference_calls", "agent_calls"):
             self.assertEqual(before.get(key), after.get(key))
         if self.source == "ISOBENCH_M10":
-            for field in ("balances", "charges", "admissions"):
+            self.assertEqual(before["admissions"], [{k:v for k,v in r.items() if k!="instance_sha"} for r in after["admissions"]])
+            for field in ("balances", "charges"):
                 self.assertEqual(before[field], after[field])
             historical = [{k: v for k, v in row.items() if k != "physical"} for row in after["reservations"]]
             self.assertEqual(before["reservations"], historical)
@@ -120,4 +121,17 @@ class M10InferenceUpgrade(FromAdmission, InferenceUpgrade):
 
 
 class M10ToolUpgrade(FromAdmission, ToolUpgrade):
+    pass
+
+
+class FromVT3:
+    source = "ISOBENCH_VT3"
+    version = "isobench 0.11.1"
+
+
+class VT3InferenceUpgrade(FromVT3, InferenceUpgrade):
+    pass
+
+
+class VT3ToolUpgrade(FromVT3, ToolUpgrade):
     pass

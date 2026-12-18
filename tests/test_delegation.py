@@ -146,6 +146,9 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
                     request_sha=parent["request_sha"], ownership=1, run=self.run_id,
                     source_sha="7"*64, terminal=terminal)
         self.report.write_text(json.dumps(fact))
+        self.report.write_text(json.dumps(dict(schema="execution.unknown/1")))
+        self.cli(*args, error="execution_evidence_unavailable")
+        self.report.write_text(json.dumps(fact))
         changed = json.loads(self.profile.read_bytes())
         changed["observer"]["args"].append("different")
         self.profile.write_text(json.dumps(changed))
@@ -170,6 +173,7 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         evidence, = after["execution_evidence"]
         self.assertEqual((evidence["operation"], evidence["terminal"]), (parent["id"], terminal))
         self.assertEqual(evidence["source_sha"], fact["source_sha"])
+        self.assertEqual(evidence["slot_available"], 1)
         self.assertEqual(after["operations"][0]["state"], terminal)
         self.assertEqual(after["operations"][0]["reconciliation"], "resolved")
         self.assertEqual(after["operations"][1:], before["operations"][1:])

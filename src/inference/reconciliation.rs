@@ -60,6 +60,7 @@ struct Availability {
 #[serde(deny_unknown_fields)]
 struct Cessation {
     schema: String,
+    instance_sha: Option<String>,
     operation: String,
     assignment: String,
     ownership: u32,
@@ -90,11 +91,19 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
     let parent = store
         .db
         .query_row(
-            "SELECT o.run,o.assignment,o.request_sha,a.revision,o.state FROM operations o
+            "SELECT o.run,o.assignment,o.request_sha,a.revision,o.state,d.instance_sha FROM operations o
+        LEFT JOIN admissions d ON d.operation=o.id
         JOIN assignments a ON a.id=o.assignment JOIN activities t ON t.id=a.activity
-        JOIN supervisor_checkpoints s ON s.operation=o.id
-        WHERE t.experiment=? AND o.id=? AND o.action='execute' AND o.reconciliation='unresolved'
-        AND a.state='closing' AND a.ownership=1 AND s.revision IS NOT NULL",
+        LEFT JOIN supervisor_checkpoints s ON s.operation=o.id
+        WHERE t.experiment=? AND o.id=? AND o.action IN ('execute','assess','check')
+        AND NOT EXISTS(SELECT 1 FROM inference_details i WHERE i.operation=o.id AND i.offer_sha IS NOT NULL)
+        AND a.ownership=1 AND a.supervisor='local-restricted'
+        AND ((o.reconciliation='unresolved' AND a.state='closing')
+            OR (o.reconciliation='resolved' AND a.state='closed' AND EXISTS(
+                SELECT 1 FROM inference_details i WHERE i.operation=o.id
+                AND i.parameters_sha IS NULL AND i.offer_sha IS NULL)))
+        AND (s.revision IS NOT NULL OR EXISTS(SELECT 1 FROM reservations r
+            WHERE r.operation=o.id AND r.kind IN ('method','guest') AND r.released_by IS NULL))",
             params![e, op],
             |r| {
                 Ok((
@@ -103,27 +112,34 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((run, assignment, request, revision, state)) = parent {
+    if let Some((run, assignment, request, revision, state, instance)) = parent {
         let record = store.load(&run)?;
         let pins = &record.definition.pins;
         ensure!(
-            pins.tool.is_some() && pins.observer_sha.is_some(),
+            pins.observer_sha.is_some(),
             "execution_evidence_unavailable"
         );
         let mut observer = Installation::status_channel(profile, pins, false)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        observer.send(
-            &json!({"schema":"execution.status/1","operation":op,"assignment":assignment,
-            "request_sha":request,"run":run,"ownership":1}),
-            deadline,
-        )?;
+        let mut query = json!({"schema":"execution.status/1","operation":op,"assignment":assignment,
+            "request_sha":request,"run":run,"ownership":1});
+        if let Some(id) = &instance {
+            query["instance_sha"] = json!(id);
+        }
+        observer.send(&query, deadline)?;
         let value = observer.receive(deadline, || Ok(()))?;
+        ensure!(
+            value["schema"] != "execution.unknown/1",
+            "execution_evidence_unavailable"
+        );
         let digest = digest(&value)?;
-        let fact: Cessation = serde_json::from_value(value)?;
+        let fact: Cessation =
+            serde_json::from_value(value).context("invalid execution evidence")?;
         ensure!(
             fact.schema == "execution.ceased/1"
                 && fact.run == run
@@ -131,10 +147,11 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                 && fact.assignment == assignment
                 && fact.request_sha == request
                 && fact.ownership == 1
+                && fact.instance_sha == instance
                 && crate::catalog::sha(&fact.source_sha)
                 && match state.as_str() {
                     "completed" => fact.terminal == "completed",
-                    "unconfirmed" =>
+                    "unconfirmed" | "failed" | "cancelled" =>
                         matches!(fact.terminal.as_str(), "completed" | "failed" | "cancelled"),
                     _ => false,
                 },
@@ -394,21 +411,30 @@ impl Evidence {
         let (terminal, source, available, settlement) = match &self.report {
             Effect::Execution(r) => {
                 ensure!(!same && r.operation==op && tx.execute(
-                    "INSERT INTO effect_evidence SELECT ?,?,?,?, ?,?,0,NULL,unixepoch()
+                    "INSERT INTO effect_evidence SELECT ?,?,?,?, ?,?,1,NULL,unixepoch()
                      WHERE NOT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?5 OR operation=?1)",
                     params![op,self.revision+1,command,r.terminal,r.source_sha,self.digest])?==1,
                     "execution_evidence_conflict");
-                ensure!(tx.execute("UPDATE operations SET state=?,reconciliation='resolved'
-                    WHERE id=? AND assignment=? AND reconciliation='unresolved' AND action='execute'",
+                // Schema 1100 could close a pre-offer assignment with a method
+                // still held. Preserve that prior disposition and only append
+                // the new availability evidence in this case.
+                if tx.query_row(
+                    "SELECT state='closing' FROM assignments WHERE id=?",
+                    [&r.assignment],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    ensure!(tx.execute("UPDATE operations SET state=?,reconciliation='resolved'
+                    WHERE id=? AND assignment=? AND reconciliation='unresolved' AND action IN ('execute','assess','check')",
                     params![r.terminal,op,r.assignment])?==1,"stale execution");
-                ensure!(
-                    tx.execute(
-                        "UPDATE assignments SET state='closed',revision=revision+1
+                    ensure!(
+                        tx.execute(
+                            "UPDATE assignments SET state='closed',revision=revision+1
                     WHERE id=? AND revision=? AND state='closing' AND ownership=1",
-                        params![r.assignment, self.revision]
-                    )? == 1,
-                    "stale assignment"
-                );
+                            params![r.assignment, self.revision]
+                        )? == 1,
+                        "stale assignment"
+                    );
+                }
                 crate::admission::release_execution(tx, op, &self.digest)?;
                 return Ok((
                     json!({"experiment":e,"operation":op,"terminal":r.terminal,

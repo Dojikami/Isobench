@@ -157,7 +157,7 @@ pub fn precheck(
     admission.resources(db, d, None)
 }
 
-pub fn issue(db: &Connection, d: &Definition, op: &str) -> Result<()> {
+pub fn issue(db: &Connection, d: &Definition, op: &str, instance: Option<&str>) -> Result<()> {
     let (e,a,actor,id,eval,revision,plan):(String,String,String,String,bool,i64,i64)=db.query_row(
         "SELECT a.experiment,a.id,o.actor,o.assignment,a.kind='evaluation',a.revision,p.revision
          FROM operations o JOIN activities a ON o.activity=a.id JOIN executions x ON x.id=o.run
@@ -189,8 +189,16 @@ pub fn issue(db: &Connection, d: &Definition, op: &str) -> Result<()> {
         "capability_unverified expired qualification"
     );
     db.execute(
-        "INSERT INTO admissions VALUES(?,?,?,?,?,?,'pending')",
-        params![op, configuration, contract, expires, revision, plan],
+        "INSERT INTO admissions VALUES(?,?,?,?,?,?,'pending',?)",
+        params![
+            op,
+            configuration,
+            contract,
+            expires,
+            revision,
+            plan,
+            instance
+        ],
     )?;
     admission.resources(db, d, Some(op))?;
     admission.shares(db, true)?;

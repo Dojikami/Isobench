@@ -102,6 +102,65 @@ establishes acceptance of the command. Check outcomes and open operations
 before advancing. On a failed run the agent ledger and protected journals
 can be the only per-call evidence. Archive them before retiring a guest.
 
+## Disposable instances
+
+Use the existing workload binding for a single fixed launcher. To select a
+different disposable environment for each execution, pin a stable operator
+adapter before planning. Provide a SHA-256 digest of the environment
+definition in `workload.environment_sha` and configure the independent
+`observer`. The definition must cover the required image, isolation policy,
+staged modules, transport and deployment checks. Keep the launcher, bridge,
+harness, service commands and dependency bytes stable. Changes to these
+pins or the required capabilities require a new plan.
+
+After planning, the operator obtains a fresh guest through the authorized
+lifecycle. The operator records the immutable mapping from its unique
+identity to the deployment receipt, run, environment definition, credentials
+and transport configuration in protected storage. The private installation
+profile for that resume adds only the following top-level selection.
+
+```json
+{
+  "instance": {
+    "run": "0123456789abcdef0123456789abcdef",
+    "instance_sha": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+}
+```
+
+Use the digest of a unique, immutable instance identity from the lifecycle
+authority. Never derive a fresh identity by changing the run, path or
+credential on a retired guest. The controller validates the selected run
+and atomically records the digest on the admission and executor start
+event. Each digest is single-use across the installation, including failed
+starts and retries. The guest capacity limit remains one. A retry receives
+a new run ID and needs its own selection. A multi-step resume can complete
+follow-up stages but stops before a second disposable execution.
+
+For this mode the supervisor appends three arguments to the pinned
+workload, tool and inference launcher commands in order. They are the run
+ID, parent operation ID and instance digest. Only trusted adapters receive
+these arguments. Resolve the exact protected receipt and verify ownership,
+freshness, credential binding, environment definition and module hashes
+before use. Reject missing, stale or substituted mappings. The trusted
+workload adapter verifies guest readiness and sends `workload.ready/2`
+with the original `harness` and `executor` digests plus `environment_sha`,
+`instance_sha`, `run` and `operation`. A mismatch blocks activation.
+The supervisor scopes persistent service sessions to the selected
+execution. A transport with additional Windows job members cannot be
+retained. Do not bypass containment to obtain reuse.
+
+Inspect `experiment show EXP`. Join `admissions.operation` to
+`operations.id` for the run and assignment, and compare `instance_sha`
+with the exported start event and the supervisor allocation. Preserve
+the instance, private receipt and evidence until collection and export
+are verified and retirement is authorized. Independently verify teardown
+and credential retirement. The pinned observer must echo the same
+`instance_sha` in its cessation report. The controller does not provision
+or erase guests, certify provider identities, or decide when it is safe to
+discard evidence. Correct mapping of an opaque ID to an actual guest is a
+trust obligation of the qualified adapter and lifecycle authority.
+
 ## What crosses each boundary
 
 The first executor message contains the visible plan. The [Isobench harness](../supervision/src/harness.rs) runs in a separate
@@ -234,7 +293,10 @@ operation and reconciliation states. Historical directly authorized calls
 keep their original decisions.
 
 An installation may bind a trusted status-only observer before planning.
-For a Closing execution assignment use `experiment reconcile EXP PARENT`.
+Use `experiment reconcile EXP OPERATION` for an unconfirmed local
+executor, assessor, checker, direct request preparation or delegated
+execution. A pinned execution observer can be used without installing
+a service adapter. For a dispatched request, use service status instead.
 The observer receives `execution.status/1` with `operation`, `assignment`,
 `ownership`, `run` and `request_sha`. It must independently establish
 cessation for that exact identity. Its `execution.ceased/1` response
@@ -247,6 +309,10 @@ evaluation and child effects stay unchanged. Replaying the command ID returns
 the receipt. A new command cannot reconcile the closed parent again.
 No operator-supplied status or substitution of observers is supported.
 The example adapter archive alone cannot attest guest cessation.
+An `execution.unknown/1` response yields `execution_evidence_unavailable`
+and preserves all holds. Confirmed cessation reports record
+`slot_available = 1` for execution capacity. Check the individual
+`released_by` references separately from any child or financial state.
 Keep the obligation open without a qualified source.
 No successor transfer is implemented.
 

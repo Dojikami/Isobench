@@ -105,7 +105,7 @@ pub fn transition(
     };
     decision::active(tx, &w.experiment)?;
     let event = r.log.last().context("missing event")?;
-    let (role, op, request) = r
+    let (role, op, request, instance) = r
         .log
         .iter()
         .rev()
@@ -114,7 +114,8 @@ pub fn transition(
                 role,
                 operation,
                 request_sha,
-            } => Some((*role, operation, request_sha)),
+                instance_sha,
+            } => Some((*role, operation, request_sha, instance_sha.as_deref())),
             _ => None,
         })
         .context("missing operation")?;
@@ -169,7 +170,7 @@ pub fn transition(
             "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
             params![op, r.run],
         )?;
-        crate::admission::issue(tx, &r.definition, op)?;
+        crate::admission::issue(tx, &r.definition, op, instance)?;
         if role == Role::Executor
             && r.definition.pins.tool.is_none()
             && let Some(pin) = &r.definition.pins.inference
@@ -220,7 +221,24 @@ pub fn transition(
                 &crate::admission::tariff(&r.definition)?,
             )?
         };
-        let (operation, reconciliation, assignment) = if resolved {
+        // Settlement can return an unused request while the local
+        // preparation is still unconfirmed. Conversely, a service offer
+        // proves the preparation ended even if the remote effect is lost.
+        let execution_available = if live && !delegated {
+            !matches!(
+                event,
+                Event::Failure {
+                    reason: Failure::Interrupted | Failure::Cancelled | Failure::Unconfirmed
+                }
+            ) || tx.query_row(
+                "SELECT parameters_sha IS NOT NULL FROM inference_details WHERE operation=?",
+                [op],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            resolved
+        };
+        let (operation, reconciliation, assignment) = if resolved && execution_available {
             (status, "resolved", "closed")
         } else if matches!(event, Event::Seal { .. }) {
             // The sealed output is verified. Environment cessation is separate.
@@ -322,23 +340,6 @@ pub fn transition(
             }
             _ => bail!("unsupported operation transition"),
         }
-        // A direct service offer follows the verified local preparation wait.
-        // A lost remote reply alone cannot keep that local position occupied.
-        let execution_available = if live && !delegated {
-            // Ordinary synchronous failures also follow a confirmed wait.
-            !matches!(
-                event,
-                Event::Failure {
-                    reason: Failure::Interrupted | Failure::Cancelled | Failure::Unconfirmed
-                }
-            ) || tx.query_row(
-                "SELECT parameters_sha IS NOT NULL FROM inference_details WHERE operation=?",
-                [op],
-                |row| row.get::<_, bool>(0),
-            )?
-        } else {
-            resolved
-        };
         crate::admission::finish(tx, op, execution_available, delegated)?;
     }
     decision::bump(tx, &w.experiment)
@@ -456,9 +457,11 @@ pub fn permit_next(
         _ => "evaluate",
     };
     store.permit(action, e.as_str())?;
-    validate(store, e, &load()?)?;
+    let installation = load()?;
+    validate(store, e, &installation)?;
     match phase.as_str() {
         "pending" => {
+            installation.instance(&store.db, &run)?;
             let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
             crate::inference::precheck(store, &d, e.as_str(), work.work.as_str())?;
         }
@@ -481,13 +484,19 @@ enum Step {
     Advanced,
     Invoke(Box<Record>),
 }
-fn step(store: &mut Store, e: &ExperimentId) -> Result<Step> {
+fn step(store: &mut Store, e: &ExperimentId, install: &Installation, first: bool) -> Result<Step> {
     let Some((run, c, n, command)) = next_run(store, e)? else {
         return Ok(Step::Done);
     };
     let w = work(&store.db, &run)?.context("unknown_run")?;
     if state(&store.db, &w.work)? == "pending" {
+        // A multi-step resume can finish publication and evaluation. A
+        // second disposable execution always needs its own selection.
+        if !first && install.pins.environment_sha.is_some() {
+            return Ok(Step::Done);
+        }
         store.permit("execute", e.as_str())?;
+        install.instance(&store.db, &run)?;
         let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
         crate::inference::precheck(store, &d, e.as_str(), w.work.as_str())?;
     }
@@ -573,7 +582,7 @@ pub async fn drive(
         validate(&store, e, install)?;
         reconcile(&mut store, e, Some(install))?;
     }
-    for _ in 0..steps {
+    for index in 0..steps {
         let next = {
             let mut store = writer.borrow_mut();
             if store.db.query_row(
@@ -583,7 +592,7 @@ pub async fn drive(
             )? {
                 break;
             }
-            step(&mut store, e)?
+            step(&mut store, e, install, index == 0)?
         };
         match next {
             Step::Done => break,
@@ -624,13 +633,14 @@ mod tests {
 
     #[test]
     fn local_activation_without_cessation_keeps_the_operation_open() -> Result<()> {
-        let (_dir, mut store, _, mut record) = super::super::tests::pending();
+        let (dir, mut store, e, mut record) = super::super::tests::pending();
         let op = id();
         let role = Role::Executor;
         let request_sha = digest(&record.request(role, &op)?)?;
         store.advance(
             &mut record,
             Event::Start {
+                instance_sha: None,
                 role,
                 operation: op.clone(),
                 request_sha,
@@ -657,6 +667,11 @@ mod tests {
             [&op],
             |row| row.get::<_, bool>(0),
         )?);
+        tx.commit()?;
+        let err = crate::inference::reconcile(&store, e.as_str(), &op, dir.path())
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "execution_evidence_unavailable");
         Ok(())
     }
 
@@ -680,6 +695,7 @@ mod tests {
             [e.as_str()],
         )?;
         record.log.push(Event::Start {
+            instance_sha: None,
             role: Role::Executor,
             operation: op.clone(),
             request_sha: "c".repeat(64),
@@ -696,6 +712,14 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(held, "method");
+        assert_eq!(
+            tx.query_row(
+                "SELECT reconciliation FROM operations WHERE id=?",
+                [&op],
+                |r| r.get::<_, String>(0)
+            )?,
+            "unresolved"
+        );
         assert!(tx.query_row(
             "SELECT committed=0 AND consumed=0 FROM balances WHERE unit='requests' AND scope=?",
             [e.as_str()],
@@ -814,6 +838,7 @@ mod tests {
             let role = Role::Executor;
             let request_sha = digest(&record.request(role, &operation).unwrap()).unwrap();
             record.log.push(Event::Start {
+                instance_sha: None,
                 role,
                 operation,
                 request_sha,

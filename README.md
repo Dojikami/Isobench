@@ -31,8 +31,9 @@ authorizes each call locally. The [portable harness](docs/agents.md#run-the-harn
 can run inside an isolated guest. After an interruption,
 [check a tool operation](docs/agents.md#reconcile-a-tool-operation) without
 repeating it. The [SQL repair example](methods/repair/src/lib.rs) tests a candidate, uses
-feedback and submits the last tested query for assessment. The existing
-[single-request workflow](docs/inference.md) remains available.
+feedback and submits the last tested query for assessment. For [successive disposable guests](docs/agents.md#disposable-instances),
+bind a fresh instance to each run under the same approved environment definition.
+The existing [single-request workflow](docs/inference.md) remains available.
 
 Inspect a running experiment through a confirmed SQLite snapshot. Use `show RUN` to see
 the workload, evaluation and method evidence together. See the
@@ -46,7 +47,7 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For an existing 0.9 installation, read the [upgrade procedure](docs/history.md#admission-and-accounting).
+For a previous installation, read the [upgrade procedure](docs/history.md#admission-and-accounting).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 

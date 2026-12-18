@@ -304,8 +304,9 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         anyhow::bail!("missing start")
     };
     let Some(anchor) = head(tx, parent)? else {
-        // No activation decision was committed.
-        return Ok(true);
+        // No service activation was committed. An already provisioned
+        // disposable guest still needs its independent retirement receipt.
+        return Ok(r.definition.pins.environment_sha.is_none());
     };
     ensure!(anchor.seq == 2, "allocation already processed");
     let segment = supervisor::segment(h.root(), &h.witnesses(), parent, &anchor, true)?;
@@ -319,6 +320,14 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         params![parent,r.run,plan.count("requests"),plan.count("calls")],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     ensure!(
         plan.parent == *parent
+            && plan.run == r.run
+            && plan.workload_sha == r.definition.pins.workload_sha
+            && plan.instance_sha
+                == tx.query_row(
+                    "SELECT instance_sha FROM admissions WHERE operation=?",
+                    [parent],
+                    |row| row.get::<_, Option<String>>(0)
+                )?
             && Some(&plan.chat) == r.definition.pins.inference.as_ref()
             && plan.tool == r.definition.pins.tool
             && plan.share == crate::admission::shares(tx, parent)?
@@ -546,6 +555,7 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
     // outlive both the controller and its transport. Only the local
     // private harness has a directly verifiable process wait.
     Ok(!segment.interrupted
+        && plan.instance_sha.is_none()
         && (items.len() == 2
             || (r.definition.pins.workload_sha.is_none()
                 && items.last().is_some_and(|v| {

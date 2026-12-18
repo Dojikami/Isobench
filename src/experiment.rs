@@ -520,6 +520,11 @@ pub fn public_error(e: anyhow::Error) -> Value {
             | "tool_budget_exhausted"
             | "budget_frozen"
             | "inference_in_progress"
+            | "execution_evidence_unavailable"
+            | "execution_evidence_conflict"
+            | "environment_instance_required"
+            | "environment_instance_mismatch"
+            | "environment_instance_used"
             | "inference_evidence_unavailable"
             | "inference_evidence_conflict"
             | "reconciliation_unavailable"
@@ -559,6 +564,7 @@ mod tests {
                 inference: None,
                 tool: None,
                 workload_sha: None,
+                environment_sha: None,
                 observer_sha: None,
                 contract: "method/1".into(),
                 mechanism: crate::installation::Mechanism::RestrictedWasm,
@@ -672,6 +678,7 @@ mod tests {
             .advance(
                 &mut record,
                 Event::Start {
+                    instance_sha: None,
                     role,
                     operation: operation.clone(),
                     request_sha: digest(&request).unwrap(),
@@ -724,6 +731,7 @@ mod tests {
             .advance(
                 &mut r,
                 Event::Start {
+                    instance_sha: None,
                     role: Role::Executor,
                     operation: op,
                     request_sha,
@@ -754,6 +762,7 @@ mod tests {
             .advance(
                 &mut r,
                 Event::Start {
+                    instance_sha: None,
                     role: Role::Executor,
                     operation: op.clone(),
                     request_sha: digest(&req).unwrap(),
