@@ -142,6 +142,7 @@ pub fn precheck(
     actor: &str,
     evaluation: bool,
 ) -> Result<()> {
+    crate::experiment::measurement::available(db, experiment)?;
     let admission = Admission {
         experiment,
         activity,
@@ -169,6 +170,7 @@ pub fn issue(
          FROM operations o JOIN activities a ON o.activity=a.id JOIN executions x ON x.id=o.run
          JOIN planned_runs p ON p.id=x.planned WHERE o.id=? AND p.experiment=a.experiment AND p.revision=1",
         [op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+    crate::experiment::measurement::available(db, &e)?;
     let admission = Admission {
         experiment: &e,
         activity: &a,
@@ -240,11 +242,13 @@ pub fn issue(
 }
 
 pub fn activate(db: &Connection, op: &str) -> Result<Option<i64>> {
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM collection_profiles c JOIN activities a ON a.experiment=c.experiment JOIN operations o ON o.activity=a.id WHERE o.id=? AND c.blocked IS NOT NULL)",[op],|row|row.get::<_,bool>(0))?,"essential_capture_unavailable");
     let expires=db.query_row("UPDATE admissions SET delivery='active' WHERE operation=?1 AND delivery='pending'
         AND (expires IS NULL OR expires>?2) AND EXISTS(SELECT 1 FROM operations o JOIN activities a ON a.id=o.activity
         WHERE o.id=?1 AND a.revision=admissions.activity_revision)
         AND NOT EXISTS(SELECT 1 FROM reservations WHERE operation=?1 AND released_by IS NOT NULL)
         RETURNING expires",params![op,crate::governance::now()?],|r|r.get(0)).context("inactive or expired reservation")?;
+    crate::experiment::measurement::activated(db, op)?;
     Ok(expires)
 }
 

@@ -70,6 +70,9 @@ fn interrupted_decision() {
             "finish" => {
                 finish(root).unwrap();
             }
+            action if action.starts_with("batch-") => {
+                ingest(root, &action[6..]).unwrap();
+            }
             action if action.starts_with("abandon-") => {
                 Store::abandon(root, &action[8..]).unwrap();
             }
@@ -389,4 +392,72 @@ fn failed_issue_rolls_back_delivery_reservation_budget_and_assignment() {
     assert_eq!(view["balances"].as_array().unwrap().len(), 1);
     assert_eq!(view["balances"][0]["committed"], 0);
     assert_eq!(view["balances"][0]["consumed"], 0);
+}
+
+fn ingest(root: &Path, e: &str) -> anyhow::Result<Value> {
+    cli(
+        root,
+        &[
+            "experiment",
+            "ingest",
+            e,
+            "sensor",
+            root.join("batch").to_str().unwrap(),
+            "--command-id",
+            &"3".repeat(32),
+        ],
+    )
+}
+
+#[test]
+fn interrupted_observation_publication() -> anyhow::Result<()> {
+    for stop in ["after_observations", "after_commit", "before_reply"] {
+        let (tmp, store, experiment, _) = pending();
+        let root = tmp.path();
+        drop(store);
+        let e = experiment.as_str();
+        for doc in [
+            serde_json::json!({"schema":"collection/1","maximum":4096,"reserve":1024}),
+            serde_json::json!({"schema":"source/1","registration":{"id":"sensor","collector":"local",
+             "priority":"essential","clock":"ticks","accuracy_ns":"1","resource":"board","kinds":{"reading":null}}}),
+        ] {
+            let path = root.join("doc");
+            fs::write(&path, doc.to_string())?;
+            cli(root, &["experiment", "measure", e, path.to_str().unwrap()])?;
+        }
+        let raw=br#"{"schema":"observation/1","source":"sensor","seq":"2","event":"reading","clock":"ticks","t_ns":"1","resource":"board"}"#;
+        fs::write(root.join("batch"), raw)?;
+        interrupt(root, &format!("batch-{e}"), stop);
+        let file = root.join("measurements").join(wire::hash(raw));
+        assert_eq!(fs::read(&file)?, raw);
+        if stop == "after_commit" {
+            assert!(Store::open(root, true).is_err());
+            finish(root)?;
+        }
+        let view = || cli(root, &["experiment", "measurements", e]);
+        let before = view()?;
+        assert_eq!(
+            before["collection"]["used"],
+            if stop == "after_observations" {
+                0
+            } else {
+                raw.len()
+            }
+        );
+        let ack = ingest(root, e)?;
+        assert_eq!(ack, ingest(root, e)?);
+        assert_eq!(ack["references"]["through"], "0");
+        assert_eq!(ack["references"]["missing"][0][0], "1");
+        assert_eq!(view()?["collection"]["used"], raw.len());
+        assert_eq!(fs::read_dir(root.join("measurements"))?.count(), 1);
+        let store = Store::open(root, false)?;
+        for table in ["observations", "observation_batches"] {
+            let count: i64 =
+                store
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 1);
+        }
+    }
+    Ok(())
 }

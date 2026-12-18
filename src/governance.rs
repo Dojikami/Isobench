@@ -18,6 +18,8 @@ const ACTIONS: &[&str] = &[
     "administer",
     "catalog_read",
     "catalog_write",
+    "collect",
+    "qualify",
     "start",
     "resume",
     "execute",
@@ -58,12 +60,12 @@ pub fn now() -> Result<i64> {
 fn eligible(db: &Connection, actor: &str, action: &str) -> Result<bool> {
     let roles: &[&str] = match action {
         "administer" | "backup" | "account" | "integrity" => &["administrator"],
-        "evaluate" => &["evaluator"],
+        "evaluate" | "qualify" => &["evaluator"],
         "resume" | "read" | "catalog_read" | "export" => {
             &["researcher", "evaluator", "administrator"]
         }
-        "start" | "retry" | "conclude" | "execute" | "cancel" | "catalog_write" | "inference"
-        | "tool" => &["researcher"],
+        "collect" | "start" | "retry" | "conclude" | "execute" | "cancel" | "catalog_write"
+        | "inference" | "tool" => &["researcher"],
         _ => return Ok(false),
     };
     for role in roles {

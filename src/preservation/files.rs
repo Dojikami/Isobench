@@ -74,6 +74,25 @@ fn put(path: &Path, data: &[u8]) -> Result<()> {
     }
     exact(path, data)
 }
+// All measurement objects use bounded, content-addressed protected files.
+pub(crate) fn measurement_file(root: &Path, sha: &str, create: Option<&[u8]>) -> Result<Vec<u8>> {
+    ensure!(crate::catalog::sha(sha), "invalid measurement digest");
+    let dir = root.join("measurements");
+    parents(&dir)?;
+    directory(&dir, create.is_some())?;
+    let path = dir.join(sha);
+    let bytes = if let Some(data) = create {
+        ensure!(wire::hash(data) == sha, "invalid object digest");
+        put(&path, data)?;
+        data.to_vec()
+    } else {
+        let data = evidence::read_file(&path, wire::LIMIT, true)?;
+        ensure!(wire::hash(&data) == sha, "measurement evidence changed");
+        exact(&path, &data)?;
+        data
+    };
+    Ok(bytes)
+}
 pub(crate) fn report(root: &Path, id: &str, bytes: &[u8], create: bool) -> Result<()> {
     ensure!(crate::valid_id(id), "bad report id");
     let dir = root.join("reports");

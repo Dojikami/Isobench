@@ -304,8 +304,20 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.assertNotEqual(client.wait(5), 0)
         self.server.release.set()
         until = time.monotonic()+5
-        while len(witness.read_bytes()) == len(proof):
+        # On Windows the supervisor's exclusive publication lock denies
+        # reads until the appended SHA-256 witness has been synchronized.
+        while True:
             self.assertLess(time.monotonic(), until)
+            try:
+                appended = witness.read_bytes()
+            except PermissionError:
+                if sys.platform != "win32":
+                    raise
+            else:
+                if len(appended) >= len(proof) + 64:
+                    self.assertTrue(appended.startswith(proof))
+                    self.assertEqual(len(appended) % 64, 0)
+                    break
             time.sleep(0.02)
         # Simulate loss of part of the last intent witness in this synthetic
         # store even though the counting server really received a POST.

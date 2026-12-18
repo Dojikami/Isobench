@@ -145,6 +145,7 @@ pub fn apply(
             bump(tx, e)?;
             Ok(json!({"experiment":e,"planned":planned,"run":next,"predecessor":run}))
         }
+        Action::Measure { .. } => bail!("measurement preparation required"),
         Action::Reassess { .. } => bail!("evaluation approval required"),
         Action::Evaluate {
             experiment,

@@ -156,7 +156,11 @@ impl Cli {
                     qualify(key)?;
                 }
             }
-            Command::Catalog {
+            Command::Experiment {
+                action: experiment::Cli::Measure { file, .. } | experiment::Cli::Ingest { file, .. },
+                ..
+            }
+            | Command::Catalog {
                 action: crate::catalog::CatalogCommand::Register { file },
             }
             | Command::Governance {
@@ -207,7 +211,9 @@ pub fn client(mut cli: Cli) -> Result<()> {
     if let Command::Experiment { action, command_id } = &mut cli.action
         && !matches!(
             action,
-            experiment::Cli::Show { .. }
+            experiment::Cli::Measurements { .. }
+                | experiment::Cli::Measurement { .. }
+                | experiment::Cli::Show { .. }
                 | experiment::Cli::Obligations { .. }
                 | experiment::Cli::List
         )
@@ -257,7 +263,8 @@ impl Job {
         matches!(
             self.request.cli.action,
             Command::Experiment {
-                action: experiment::Cli::Show { .. }
+                action: experiment::Cli::Measurements { .. }
+                    | experiment::Cli::Show { .. }
                     | experiment::Cli::Obligations { .. }
                     | experiment::Cli::List,
                 ..
@@ -306,8 +313,10 @@ impl Store {
                     Command::Experiment {
                         action: experiment::Cli::Resume { .. }
                             | experiment::Cli::Evaluate { .. }
+                            | experiment::Cli::Ingest { .. }
                             | experiment::Cli::CancelEvaluation { .. }
                             | experiment::Cli::Cancel { .. }
+                            | experiment::Cli::Measurements { .. }
                             | experiment::Cli::Show { .. }
                             | experiment::Cli::Obligations { .. }
                             | experiment::Cli::List,
@@ -379,6 +388,9 @@ impl Store {
                             _
                         ))
                     )
+                    && !matches!(&input,Ok((wire::commands::Command{
+                        request:wire::commands::Action::Measure{change,..},..
+                    },_)) if matches!(change["schema"].as_str(),Some("batch/1"|"gap/1"|"close/1")))
                 {
                     bail!("inference_in_progress")
                 }

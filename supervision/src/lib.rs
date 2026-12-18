@@ -163,6 +163,14 @@ pub fn launch(code: &[u8], req: &Request) -> Result<Output> {
     let reply: Reply = wire::decode(&data).map_err(|_| anyhow::anyhow!("invalid role reply"))?;
     req.verify(reply)
 }
+/// A reviewed, pure reduction gets only the authorized numeric projection.
+/// Use the same one-shot child, import prohibition and resource limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reduce(code: &[u8], input: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!input.is_empty(), "empty reduction");
+    exchange(code, input, &[], || Ok(()))
+}
+
 /// Check the interface in a disposable process before supplying any role data.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn inspect(code: &[u8], method: &str) -> Result<()> {

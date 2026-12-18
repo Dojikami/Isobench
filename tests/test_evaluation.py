@@ -78,6 +78,48 @@ class Evaluations(unittest.TestCase):
         if result:
             return result["references"]["evaluation"]
 
+    def test_independent_qualification_is_report_bound(self):
+        from test_measurement import work, proof
+        self.prepare()
+        self.approve()
+        first, = self.start()["evaluations"]
+        def doc(schema, **kw):
+            return fixture.save(self.root / "change", dict(schema=schema+"/1", **kw))
+        def govern(schema, **kw):
+            self.cli("governance", "apply", doc(schema, **kw))
+        def review(ev, ok, **kw):
+            args = dict(evaluation=ev["id"], report_sha=ev["report_sha"],
+                        method_sha=ev["method_sha"], proof=proof("auditor")) | kw
+            self.cli("--on-behalf-of", "auditor", "experiment", "measure", self.e,
+                     doc("qualification", **args), ok=ok)
+        def compute():
+            key = self.action("measure", doc("compute", name="credit", revision=1))["references"]["measurement"]
+            return key, self.action("measurement", key, "--replay")["output"]["groups"][0]
+        self.action("measure", doc("metric", metric=work(criteria=["fixture.1"], eligibility="independent",
+                                                        perspective="retrospective")))
+        until = int(time.time())+600
+        govern("actor.create", actor="auditor", roles=["evaluator"], kind="human")
+        govern("representation.issue", actor="auditor", action="*", target="*", expires=until)
+        for action in ["read", "evaluate", "qualify"]:
+            if action == "qualify":
+                review(first, False)
+            govern("grant.issue", subject="auditor", action=action, target=self.e,
+                   parent=None, delegable=False, expires=until)
+        review(first, False, report_sha="f"*64)
+        review(first, False, proof=proof("other"))
+        self.assertEqual(compute()[1]["status"], "unsupported")
+        review(first, True)
+        key, approved = compute()
+        self.assertEqual((approved["status"], approved["count"]), ("measured", "2"))
+        ev = self.commission(first, "repeat")
+        self.action("evaluate", ev)
+        second = self.show()["evaluations"][-1]
+        self.assertEqual(compute()[1]["status"], "unsupported")
+        review(second, False, report_sha=first["report_sha"])
+        review(second, True)
+        self.assertEqual(compute()[1]["count"], "2")
+        self.assertEqual(self.action("measurement", key, "--replay")["output"]["groups"], [approved])
+
     def test_correct_repeat_explore_and_preserve(self):
         self.prepare(fault="misgrade")
         before = self.start()

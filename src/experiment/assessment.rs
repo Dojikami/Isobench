@@ -410,6 +410,9 @@ pub(super) fn finalize(
         pending=NULL,gap=?2,report_sha=?1 WHERE id=?3 AND pending IS NOT NULL",params![sha,reason,id])?==1,"closed report");
     ensure!(tx.execute("UPDATE activities SET state=?,reason=?,evidence=?,revision=revision+1 WHERE id=? AND state='finalizing'",
         params![state,reason,sha,activity])?==1,"stale report");
+    if sha.is_some() {
+        super::measurement::mark(&tx, activity, "result_received")?;
+    }
     crate::admission::activity_end(&tx, activity)?;
     decision::bump(&tx, e)?;
     store.history.commit(tx, "evaluation.publication")?;

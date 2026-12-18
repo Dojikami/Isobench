@@ -40,7 +40,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1300,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1400,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
@@ -203,4 +203,27 @@ class M12InferenceUpgrade(FromM12, InferenceUpgrade):
 
 
 class M12ToolUpgrade(FromM12, ToolUpgrade):
+    pass
+
+
+class FromM131:
+    source = "ISOBENCH_M131"
+    version = "isobench 0.13.1"
+
+
+class M131InferenceUpgrade(FromM131, InferenceUpgrade):
+    def test_original_result_without_fabricated_observations(self):
+        self.start()
+        self.cli(*self.resume)
+        before = self.show()
+        view = self.upgrade()
+        for field in ("evaluations", "assessments", "inference_budget", "publications"):
+            self.assertEqual(view[field], before[field])
+        self.cli("experiment", "evaluation-report", self.e, view["evaluations"][0]["id"])
+        inventory = self.cli("experiment", "measurements", self.e)
+        for field in ("sources", "measurements", "qualifications"):
+            self.assertEqual(inventory[field], [])
+
+
+class M131ToolUpgrade(FromM131, ToolUpgrade):
     pass

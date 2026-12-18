@@ -13,7 +13,7 @@ use std::{collections::BTreeSet, path::Path};
 use wire::{Submission, digest, hash};
 
 mod files;
-pub(crate) use files::{parents, report};
+pub(crate) use files::{measurement_file, parents, report};
 
 pub(crate) fn manifest(r: &Record) -> Result<Option<Value>> {
     Ok(sealed(r)?.map(|(_, b)| b.manifest))

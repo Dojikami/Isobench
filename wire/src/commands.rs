@@ -77,6 +77,11 @@ pub enum Action {
         work_funding: String,
         evaluation_funding: String,
     },
+    #[serde(rename = "measurement.apply/1")]
+    Measure {
+        experiment: ExperimentId,
+        change: Value,
+    },
     #[serde(rename = "experiment.resume/1")]
     Resume {
         experiment: ExperimentId,

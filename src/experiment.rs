@@ -3,6 +3,7 @@
 mod assessment;
 mod decision;
 pub mod execution;
+pub(crate) mod measurement;
 pub mod query;
 use crate::{
     Inputs, Installation, evidence, planning,
@@ -12,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use wire::commands::{
     self, Action, Command, CommandId, EvaluationId, ExperimentId, ObligationId, OperationId, RunId,
 };
@@ -32,6 +33,28 @@ pub enum Cli {
         work_funding: String,
         #[arg(long, default_value = "local-evaluation")]
         evaluation_funding: String,
+    },
+    /// Apply one collection, source, qualification or metric document.
+    Measure {
+        experiment: ExperimentId,
+        file: PathBuf,
+    },
+    /// Deliver one bounded newline-delimited observation batch.
+    Ingest {
+        experiment: ExperimentId,
+        source: String,
+        file: PathBuf,
+    },
+    /// Query registered sources, missing ranges and measurement identities.
+    Measurements {
+        experiment: ExperimentId,
+    },
+    /// Verify a retained calculation, optionally repeating the reduction.
+    Measurement {
+        experiment: ExperimentId,
+        id: String,
+        #[arg(long)]
+        replay: bool,
     },
     List,
     Show {
@@ -148,6 +171,36 @@ impl Cli {
                     store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
                 }
                 return Ok(v);
+            }
+            Self::Measure { experiment, file } => Action::Measure {
+                experiment,
+                change: wire::decode(&evidence::bytes(&file)?)?,
+            },
+            Self::Ingest {
+                experiment,
+                source,
+                file,
+            } => {
+                let data =
+                    String::from_utf8(evidence::read_file(&file, measurement::BATCH, false)?)?;
+                Action::Measure {
+                    experiment,
+                    change: json!({"schema":"batch/1","source":source,"data":data}),
+                }
+            }
+            Self::Measurements { experiment } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                s.permit("read", experiment.as_str())?;
+                return measurement::summary(s, &experiment);
+            }
+            Self::Measurement {
+                experiment,
+                id,
+                replay,
+            } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                s.permit("read", experiment.as_str())?;
+                return measurement::read(s, &experiment, &id, replay, profile);
             }
             Self::Show { experiment } => {
                 return query_store(session, &experiment, false);
@@ -345,6 +398,9 @@ fn accept(
         return Ok((v, false));
     }
     let (action, scope) = match &cmd.request {
+        Action::Measure { experiment, change } => {
+            (measurement::authority(change), experiment.as_str())
+        }
         Action::Start { .. } => ("start", "*"),
         Action::Reassess { experiment, .. } => ("administer", experiment.as_str()),
         Action::Evaluate { experiment, .. } => ("evaluate", experiment.as_str()),
@@ -363,7 +419,16 @@ fn accept(
     let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
     let mut commission = None;
+    let mut measurement = None;
     let prepared = match &cmd.request {
+        Action::Measure { experiment, change } => {
+            store.permit("read", scope)?;
+            measurement = Some((
+                experiment,
+                measurement::prepare(store, experiment, change, profile)?,
+            ));
+            None
+        }
         Action::Reassess { run, .. } => {
             store.permit("read", scope)?;
             store.permit("evaluate", scope)?;
@@ -465,7 +530,10 @@ fn accept(
     for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event)?;
     }
-    let references = if let Some((r, install)) = commission {
+    let references = if let Some((e, prepared)) = measurement {
+        crate::governance::authorize(&tx, &store.history, "read", scope)?;
+        measurement::apply(&tx, &store.history, e, prepared)?
+    } else if let Some((r, install)) = commission {
         for action in ["read", "evaluate"] {
             crate::governance::authorize(&tx, &store.history, action, scope)?;
         }
@@ -585,6 +653,7 @@ pub fn resume_error(err: anyhow::Error) -> anyhow::Error {
         || code.ends_with("_budget_exhausted")
         || code.starts_with("budget_exhausted ")
         || code == "budget_frozen"
+        || code == "essential_capture_unavailable"
         || code.starts_with("capability_unverified ")
     {
         return anyhow::anyhow!("resume_accepted: {err}");
@@ -654,6 +723,7 @@ pub fn public_error(e: anyhow::Error) -> Value {
             | "method_capacity_unavailable"
             | "tool_budget_exhausted"
             | "budget_frozen"
+            | "essential_capture_unavailable"
             | "inference_in_progress"
             | "execution_evidence_unavailable"
             | "execution_evidence_conflict"

@@ -343,6 +343,7 @@ pub fn transition(
             _ => bail!("unsupported operation transition"),
         }
         if role == Role::Executor {
+            super::measurement::mark(tx, a.as_str(), "work_finished")?;
             crate::preservation::journal(tx, r, reason)?;
         }
         crate::admission::finish(tx, op, execution_available, delegated)?;

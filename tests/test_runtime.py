@@ -47,6 +47,30 @@ class Resident:
 
 
 class Controller(Resident, ServiceFixture):
+    def test_essential_loss_while_direct_preparation_is_live(self):
+        self.start()
+        path = self.root / "collection.json"
+        for body in [dict(schema="collection/1", maximum=64, reserve=64),
+                     dict(schema="source/1", registration=dict(id="meter", collector="local", clock="ticks",
+                          resource="board", accuracy_ns="1", priority="essential", kinds={"sample":None}))]:
+            path.write_text(json.dumps(body))
+            self.cli("experiment", "measure", self.e, path)
+        self.server.accept.clear()
+        worker = self.background(*self.resume, "--steps", "1")
+        self.assertTrue(self.server.discovered.wait(6))
+        path.write_text(json.dumps(dict(schema="observation/1", source="meter", clock="ticks", event="sample",
+                                        resource="board", seq="1", t_ns="1")))
+        ack = self.cli("experiment", "ingest", self.e, "meter", path)["references"]
+        self.assertEqual(ack["loss"], "storage_limit")
+        self.server.accept.set()
+        worker.communicate(timeout=15)
+        self.assertEqual(self.server.requests, [])
+        self.stop()
+        self.serve()
+        self.assertEqual(self.cli("experiment", "measurements", self.e)["collection"]["blocked"], "essential_loss")
+        self.assertEqual(self.show()["inference_budget"]["consumed"], 0)
+        self.cli("integrity")
+
     def test_disconnect_keeps_execution_and_receipt(self):
         self.start()
         self.server.release.clear()

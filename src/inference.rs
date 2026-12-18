@@ -194,6 +194,8 @@ pub fn supervisor_lock(store: &Store) -> Result<Option<File>> {
 pub(crate) fn allowed(store: &Store, op: &str, active: bool) -> Result<bool> {
     Ok(store.db.query_row(
         "SELECT a.state=?2 AND a.ownership=1 AND o.state='running' AND a.reason IS NULL
+        AND NOT EXISTS(SELECT 1 FROM activities x JOIN collection_profiles p ON x.experiment=p.experiment
+            WHERE x.id=o.activity AND p.blocked IS NOT NULL)
         FROM assignments a JOIN operations o ON o.assignment=a.id WHERE o.id=?1",
         params![op, if active { "active" } else { "issued" }],
         |r| r.get(0),

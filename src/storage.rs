@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 1300;
+const SCHEMA: i64 = 1400;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -101,7 +101,23 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 1200 {
         db.execute_batch(include_str!("preservation.sql"))?;
     }
-    db.execute_batch(include_str!("evaluation.sql"))?;
+    if from < 1300 {
+        db.execute_batch(include_str!("evaluation.sql"))?;
+    }
+    db.execute_batch(include_str!("measurement.sql"))?;
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM actors WHERE id='local')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        // Only the installation owner receives the new local actions.
+        for action in ["collect", "qualify"] {
+            db.execute(
+                "INSERT INTO grants VALUES(?,1,'local','local',?,'*',NULL,0,NULL,NULL)",
+                params![id(), action],
+            )?;
+        }
+    }
     db.pragma_update(None, "user_version", SCHEMA)?;
     Ok(())
 }
@@ -112,7 +128,10 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
 pub(super) fn version(db: &Connection) -> Result<i64> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(v, 0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | SCHEMA),
+        matches!(
+            v,
+            0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | SCHEMA
+        ),
         "incompatible controller schema"
     );
     let mut present =
@@ -129,6 +148,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("admitted_instance", v >= 1101),
         ("publications", v >= 1200),
         ("result_revisions", v >= 1300),
+        ("observation_sources", v >= 1400),
         ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
         ("effect_evidence", v >= 907),
@@ -398,12 +418,14 @@ impl Store {
         ensure!(
             (!exists && version == 0)
                 || version == SCHEMA
-                || (maintenance && matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200)),
-            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101 or 1200 requires integrity --upgrade before writes"
+                || (maintenance
+                    && matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300)),
+            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101, 1200 or 1300 requires integrity --upgrade before writes"
         );
         ensure!(
-            mode != Write::Upgrade || matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200),
-            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101 or 1200"
+            mode != Write::Upgrade
+                || matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300),
+            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101, 1200 or 1300"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

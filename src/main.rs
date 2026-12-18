@@ -91,7 +91,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9, 901–908, 1000, 1100, 1101 or 1200 installation in place.
+        /// Explicitly upgrade a verified schema 9, 901–908, 1000, 1100, 1101, 1200 or 1300 installation in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
