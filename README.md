@@ -17,6 +17,11 @@ runs preserve a sealed submission and publish immutable objects followed by
 a manifest. Inspect missing attempts before evaluation. Verify the full
 protected export before authorizing attended retirement of a disposable guest.
 
+**[Observations and metrics](docs/measurement.md)** Register a collector,
+ingest a numbered stream and inspect its coverage. Compute and replay a
+metric from the retained evidence. Qualify checked judgments separately
+before using them as independently verified work.
+
 **[Independent evaluation](docs/evaluation.md)** Inspect checked findings,
 coverage gaps and result revisions. Commission a separately funded evaluation
 of the same verified evidence without running the workload again.
@@ -161,9 +166,11 @@ and [contribution guide](CONTRIBUTING.md). After building the release artifacts 
 ```sh
 cargo fmt --all --check
 cargo fmt --manifest-path tests/fixture/Cargo.toml --check
+cargo fmt --manifest-path tests/reducer/Cargo.toml --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fetch --locked --manifest-path tests/fixture/Cargo.toml --target wasm32-unknown-unknown
+cargo fetch --locked --manifest-path tests/reducer/Cargo.toml --target wasm32-unknown-unknown
 python -I -B -m unittest discover -s tests -v
 ```
 

@@ -34,6 +34,7 @@ A missing input stays missing.
 | milestone-12 | Version 0.12.0, schema 1200. Governed seals include a publication intent and authenticated manifest digest. |
 | milestone-13 | Version 0.13.0, schema 1300. Evaluation history, verified reports and explicit result revisions. |
 | milestone-13.1 | Version 0.13.1, schema 1300. Governed cancellation of an evaluation after handoff. No migration or retroactive result selection. |
+| milestone-14 | Version 0.14.0, schema 1400. Ordered observations, metric definitions, measurement receipts and independent result qualification. |
 
 ## Identify the historical executable
 
@@ -51,7 +52,14 @@ positions still held by the named operation.
 
 ## Admission and accounting
 
-Version 0.13.1 reads verified schema 9, 901 through 908, 1000, 1100, 1101 and 1200 installations.
+Version 0.14.0 reads verified schema 9, 901 through 908, 1000, 1100, 1101,
+1200 and 1300 installations. The [schema 1400 migration](../src/measurement.sql)
+adds collection and measurement records and grants the new actions to the
+local owner. Older runs acquire no synthetic readings, clock boundaries
+or independent qualifications. Preserve the private `measurements` directory
+with the installation and retain separately approved reducer binaries by digest.
+See [measurement replay](measurement.md#verify-a-calculation).
+
 The [schema 1300 migration](../src/evaluation.sql) retains each original
 evaluation row and permits linked reassessments. Historical findings retain
 their original method log and outcome. No report receipt, assessment or result

@@ -158,11 +158,28 @@ filesystem synchronization still run synchronously. The polling interval
 is four milliseconds when idle between active turns. It is not a bound on
 command latency. Verify the receipt after any loss of contact.
 
+## Measurement decisions
+
+The [measurement commands](measurement.md) use the experiment writer and
+[existing receipts](experiments.md). Collectors report observations through
+an authorized source. They cannot create an assignment, change accounting
+or select an evaluation result. A supervisor capture is another input with
+a verified origin. Method output stays in its original trust class.
+
+Keep immutable batches and calculation snapshots in protected files.
+SQLite holds the indexes, authority, progress and version bindings.
+This lets a later delivery change the next calculation while replay still
+uses the original selection. It costs extra space for references in each
+snapshot. Size limits apply independently to collection and computation.
+Use the existing supervisor to run pinned Wasm on the selected numeric
+projection. Additional calculations need no executable extension inside
+the writer.
+
 ## State and failure handling
 
 The controller serializes writers with `session.lock`. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 1300 and uses SQLite
+writes schema 1400 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -568,6 +585,7 @@ decision. Use a new run for a fresh execution.
 | Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or guaranteed in-flight stop |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
+| [Observation ingestion and measurement](measurement.md) | Stream registration, delayed and contradictory input, priority loss during preparation, interrupted publication, clock continuity, fractional arithmetic, retry and reassessment selection, separate Wasm reduction | Local represented collectors and bounded snapshots. Source accuracy and independent review require evidence from the operator. No general device qualification or cross-clock timing. |
 | [Attempt preservation](preservation.md) | Supervised tool boundaries, missing milestones, multi-file handoffs, interrupted writes, linked and substituted files, export replay, simulated guest retirement | Restricted local volume, bounded whole files and embedded observations. External guest destruction and credential cleanup require independent verification. |
 | [Admission](admission.md) | Shared and exclusive positions, failed issue rollback, actor ceilings, delegated token, time and price checks, late per-unit settlement, historical upgrades | Controlled fixtures. No physical resource enforcement or cross-experiment spending pool |
 | [Supervision](#concurrent-execution) | Overlapping assignments, contention, revocation, contact loss, inherited output, interrupted publication and verified prefix copies | Local Windows jobs and controlled loopback services. No authenticated cross-host supervision, hard real-time stop or automated ownership transfer |
@@ -602,7 +620,7 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 1300 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000, 1100, 1101 and 1200.
+The [schema 1400 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000, 1100, 1101, 1200 and 1300.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
 not promote that suffix. Current acknowledgement withholds processing

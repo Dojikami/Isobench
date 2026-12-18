@@ -155,6 +155,9 @@ pass. The original revision stays addressable. The `credited_tasks` projection
 groups passing, current, nonexploratory task judgments by planned run and
 task. Retries share this counting unit. A run-level finding never adds
 task credit. This diagnostic count can include unqualified methods.
+For [verified work metrics](measurement.md#count-verified-work), require
+a separately authorized qualification against the selected report and method
+digests. A replacement report needs its own evidence of qualification.
 Metric eligibility requires separate evidence of qualification and
 independence. No rate or statistical comparison is implied.
 
