@@ -32,7 +32,7 @@ start through the fence immediately before sending. This bounds local
 observation age. Only a trusted origin can attest the served deployment.
 No generation, activation or tool dispatch is retried.
 
-Append either or both options **after the journal path** in the private
+Append any of these options **after the journal path** in the private
 chat command before planning. Tool commands keep their existing arguments.
 
 - `--keep-alive` permits one serial HTTP connection per adapter process.
@@ -44,6 +44,10 @@ chat command before planning. Tool commands keep their existing arguments.
 - `--no-trace` suppresses optional transport events. Discovery deadlines,
   intent, controller and supervisor decisions, raw service evidence and
   settlement remain mandatory. Treat a missing trace as a diagnostic gap.
+- `--clock ID` identifies the monotonic clock epoch for streaming capture.
+  Without this argument the adapter generates a fresh ID per process.
+  Only reuse an ID across processes when an independent check establishes a
+  shared monotonic time base. Change the ID after an epoch or host change.
 
 The private transport trace records the budget in milliseconds on
 `discovery_start`, elapsed microseconds, phase, exception class and
@@ -153,7 +157,9 @@ the answer as code. The assessment can fail even when the checker agrees.
 3. The import-free executor can return `generate` with only `prompt` and
    `max_tokens`. This prepares arguments. It gives the guest no transport,
    credentials or ability to claim service usage. The trusted path sets
-   the model, a single user message, temperature zero and streaming off.
+   the model, a single user message, temperature zero and the installed
+   streaming mode. For a load profile the prompt must also equal the
+   registered task input.
    An ordinary submission cannot substitute for a live result.
 4. Commit the offer digest and linked authorization check. The adapter
    journals an exclusive operation ID, checks the served name and returns
@@ -171,14 +177,61 @@ the answer as code. The assessment can fail even when the checker agrees.
    provider-defined subsets. Do not add cached or reasoning tokens twice.
    The basic binding enforces request count only. Additional token, time
    and cost ceilings need [scoped evidence](admission.md#review-additional-controls).
-   Independent billing, time to first token measurement and automatic
-   qualification remain unavailable.
+   Independent billing remains unavailable.
 
 `experiment show` and `experiment obligations` expose the ledger and
 `allocated − consumed − committed` balance. Manual charge reports have
 separate identities. Manual settlement cannot free an inference reservation.
 The hard budget is per experiment. Granting broad start authority permits
 new experiments. This is unsuitable for a shared spending pool.
+
+## Capture a direct stream
+
+Add `"stream": true` inside the private `inference` binding before planning.
+The default remains a synchronous response. Streaming is available for
+direct requests only. The controller pins the mode and includes
+`"stream":true` and `"stream_options":{"include_usage":true}` in the
+authorized POST. Preserve the exact earlier adapter and its dependencies
+for earlier plans and unsettled calls.
+
+The example adapter accepts an uncompressed UTF-8 `text/event-stream`
+with a single Content-Length or chunked transfer. Each data frame identifies
+the same provider request and served model. Require one assistant choice
+at index zero, a terminal `stop` or `length`, one final usage report and a
+delimited `[DONE]`. Usage may accompany the finish or follow in a frame
+with an empty choices list. The adapter closes a chunked connection after
+the body. Limits are 1 MiB of framed data, 16,384 body reads, 4,096
+nonempty text deltas and 65,536 UTF-8 text bytes.
+
+One `chat.observation/1` records the operation, authorized parameters
+digest, response digest, text digest, token totals and a `chat.stream/1`
+capture. Keep the private `models`, `response` and `timing` files. The
+capture pins their digests even with `--no-trace`. Timing records pair each
+read's cumulative body length with the local monotonic nanosecond reading.
+The adapter retains the clock ID and nominal resolution. A resolution
+alone cannot establish accuracy.
+
+| Measurement | Boundaries and limits |
+| --- | --- |
+| Time to first text token | From `sent_ns` immediately after the POST write to the read completing the first nonempty text event. Ignore empty deltas, assistant role announcements, comments and separate reasoning fields. Withhold this duration for an empty answer. Multiple events from one read can share a timestamp. |
+| End-to-end HTTP time | From `start_ns` before connection acquisition through `end_ns` after the full framed body, including the usage footer. Excludes discovery, activation, durable writes, parsing the saved body and evaluation. Accounting retains the whole microseconds in `elapsed_us`, rounded down. |
+| Prefill | The adapter can pair a provider's final `timings.prompt_n` with `prompt_ms`. This counts work reported for prompt processing, which can exclude cached input. |
+| Generation | The separate pair `timings.predicted_n` and `predicted_ms` describes generation under the provider's counting convention. A text delta need not be one token. |
+
+Provider timing fields are optional. The adapter converts decimal
+milliseconds exactly to integer nanoseconds and retains the reported
+decimal step as `resolution_ns`. Counts must be positive and within the
+corresponding usage total. A phase with an unsupported duration or missing
+counter has no derived rate. Qualify the provider's definitions and accuracy
+before enabling those counters in a metric. Token counts, text arrival
+times and total HTTP latency alone cannot establish either engine phase.
+Hardware occupancy requires a separate [measurement source](measurement.md).
+
+An incomplete stream or identity change can leave the request and slot
+held. A completed stream without usable counts can establish cessation
+during reconciliation while the charge remains committed. Recovery
+reconstructs the reply from the saved exchange and read boundaries.
+No part of a stream grants permission for a second POST.
 
 ## Recovery
 
@@ -264,14 +317,17 @@ python -I -B tools/audit_method.py "$private/export" --expect SEAL --journal /pr
 
 The independent calculation checks the expected request, answer and
 assessment. With the optional journal it checks the offer, raw response
-digests and reported usage. It cannot prove that a provider executed the
-call or that the journal covers all traffic. Experiment state and accounting
-remain in the authenticated installation.
+digests and reported usage. For a stream it also reconstructs the text and
+its receive boundaries from the raw frames and read offsets. This check
+does not qualify a clock or the engine's internal counters. It cannot prove
+that a provider executed the call or that the journal covers all traffic.
+Experiment state and accounting remain in the authenticated installation.
 
 ## Qualification
 
-The live checks covered successful assessment and offline journal replay,
-denial before reservation, revocation during discovery, budget exhaustion,
+The earlier synchronous live checks covered successful assessment and
+offline journal replay, denial before reservation, revocation during
+discovery, budget exhaustion,
 interruption after a durable reply and cancellation during an active request.
 Recovery obtained the original reply without another generation. In a second
 case cancellation won the race with a durable answer. A later status query
@@ -291,7 +347,8 @@ checks, with continuing growth across calls in the same installation.
 See the [writer protocol](implementation.md#why-a-service-call-changes-the-writer-protocol)
 for the design tradeoff. No service latency or throughput guarantee follows.
 
-Run [the integration tests](../tests/test_inference.py) and
+Run the [synchronous](../tests/test_inference.py) and
+[streaming](../tests/test_streaming.py) integration tests and
 `python -I -B tools/measure_inference.py --pairs 24` after the release build. The local
 timing control alternates a fresh direct Python client with a governed
 one-step resume using a counting loopback fixture, compares exact POST bytes
@@ -318,7 +375,7 @@ It samples discovery, send completion, response headers and body timing in
 memory and writes one `transport/1` trace after receipt or on a controlled
 error. A hard kill may leave no diagnostic trace. Missing diagnostics
 cannot establish prevention. The saved result and status checks remain
-independent of this trace. Reported generation time includes the HTTP
+independent of this trace. Synchronous elapsed time includes the HTTP
 exchange through body receipt and connection retention or close. It excludes discovery,
 intent, response and trace writes. Earlier adapters timed synchronous
 phase writes inside the exchange. Keep the original method with each

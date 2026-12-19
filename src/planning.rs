@@ -99,6 +99,20 @@ impl Resolution {
             profile.method
         );
         desc.supports(operation)?;
+        if let Some(load) = &profile.load {
+            ensure!(
+                desc.inference.as_ref().is_some_and(|i| i.stream)
+                    && desc.tool.is_none()
+                    && w.tasks.len() == 1
+                    && w.tasks[0]
+                        .input
+                        .as_str()
+                        .is_some_and(|p| p.len() == load.prompt_bytes)
+                    && s.repetitions >= load.concurrency as usize
+                    && s.axes.iter().all(|a| a.field == "limit"),
+                "load requires direct streaming and a matching request shape"
+            );
+        }
         if let Some(pin) = &desc.inference {
             ensure!(
                 profile.components.len() == 1 + usize::from(desc.tool.is_some()),
@@ -178,6 +192,12 @@ impl Resolution {
                                 .is_some_and(|n| (1..=u64::from(pin.max_tokens)).contains(&n)),
                         "generation limit exceeds binding"
                     );
+                    if let Some(load) = &profile.load {
+                        ensure!(
+                            limit["value"].as_u64().unwrap() < u64::from(load.context_tokens),
+                            "output limit exceeds context"
+                        );
+                    }
                 }
                 desc.contract(&row.configuration, &self.reviews)?;
                 for needed in [&w.requires, requires, &profile.requires] {
@@ -206,6 +226,35 @@ impl Resolution {
 }
 
 impl Selection {
+    fn profile(&self) -> Result<&catalog::Configuration> {
+        let Body::Profile(p) = catalog::body(
+            &self.resolution.definitions,
+            &self.resolution.request.profile,
+        )?
+        else {
+            bail!("expected profile")
+        };
+        Ok(p)
+    }
+    pub fn load(&self) -> Result<Option<&catalog::Load>> {
+        Ok(self.profile()?.load.as_deref())
+    }
+    pub fn configuration(&self, d: &Definition) -> Result<Value> {
+        let load = self.load()?.context("no direct load profile")?;
+        let graph = &self.resolution.definitions;
+        let engine = &self.profile()?.components[0];
+        let pin = d.pins.inference.as_ref().context("missing inference")?;
+        let row = self.selected()?;
+        Ok(
+            json!({"schema":"operating-point/1","preview_sha":self.preview_sha,
+            "configuration":row.configuration,"profile":self.resolution.request.profile,
+            "load":load,"declared_model":catalog::body(graph,&load.model)?,
+            "engine":engine,"declared_engine":catalog::body(graph,engine)?,
+            "binding":pin,"controls_expire":self.contract(d)?.2,"request":{"prompt_sha":wire::hash(d.plan.tasks[0].input.as_str().context("expected text")?.as_bytes()),
+                "max_tokens":row.settings["limit"]["value"],"stream":pin.stream},
+            "combination":self.combination,"repetitions":row.repetitions.len()}),
+        )
+    }
     pub(crate) fn request(&self) -> Result<Value> {
         Ok(serde_json::to_value(&self.resolution.request)?)
     }
@@ -220,6 +269,22 @@ impl Selection {
             "resolution drift"
         );
         let row = self.selected()?;
+        if let Some(load) = self.load()? {
+            let pin = d.pins.inference.as_ref().context("missing inference")?;
+            let policy = d.pins.admission.as_ref();
+            let physical = policy
+                .and_then(|p| p.resources.get(&pin.destination))
+                .unwrap_or(&pin.destination);
+            ensure!(
+                *physical == load.resource
+                    && load.concurrency
+                        <= policy
+                            .and_then(|p| p.inference.as_ref())
+                            .map_or(1, |p| p.positions)
+                    && (d.pins.workload_sha.is_none() || load.concurrency == 1),
+                "load exceeds resource binding"
+            );
+        }
         ensure!(
             w.plan(
                 catalog::method(&p.definitions, &w.method)?.0,

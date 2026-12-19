@@ -109,6 +109,72 @@ def tables(config, inp, key):
     return events, "submission", encode(final).encode(), final is not None and matched, dict(trials=trials)
 
 
+def check_stream(root, obs, text):
+    """Independently reconstruct text, usage and adapter receive boundaries.
+
+    This checks the recorded pairing, not the service's internal counters,
+    physical placement or the accuracy of the adapter clock.
+    """
+    stream = obs["stream"]
+    timing = read(root / "timing", stream["timing_sha"])
+    models = read(root / "models", stream["models_sha"])
+    need(sum(m["id"] == obs["model"] for m in models["data"]) == 1)
+    need(stream["schema"] == "chat.stream/1")
+    for key in ("clock", "start_ns", "sent_ns", "end_ns", "resolution_ns"):
+        same(timing[key], stream[key], "timing mismatch")
+    start, sent, end = (int(timing[key]) for key in ("start_ns", "sent_ns", "end_ns"))
+    need(start <= sent <= end and (end - start) // 1000 == obs["elapsed_us"])
+    path = root / "response"
+    need(path.is_file() and not path.is_symlink())
+    with path.open("rb") as f:
+        data = f.read(1048577)
+    need(len(data) <= 1048576 and hashlib.sha256(data).hexdigest() == obs["response_sha"])
+    reads = timing["reads"]
+    size, prior = 0, sent
+    for offset, stamp in reads:
+        need(size < offset <= len(data) and prior <= int(stamp) <= end)
+        size, prior = offset, int(stamp)
+    need(size == len(data))
+    content, chunks, fields = [], [], []
+    received = position = 0
+    done = False
+    usage = finish = None
+    for line in data.splitlines(keepends=True):
+        position += len(line)
+        if line.startswith(b":"):
+            continue
+        if line not in (b"\n", b"\r\n"):
+            need(line.startswith(b"data:") and not done)
+            fields.append(line[5:])
+            continue
+        if not fields:
+            continue
+        payload = b"".join(fields).strip()
+        fields.clear()
+        if payload == b"[DONE]":
+            done = True
+            continue
+        part = json.loads(payload.decode(), object_pairs_hook=unique)
+        need(part["model"] == obs["model"] and part["id"] == obs["provider_id"] and "error" not in part)
+        if part["choices"]:
+            choice, = part["choices"]
+            delta = choice["delta"]
+            need(finish is None and choice["index"] == 0 and delta.get("role", "assistant") == "assistant"
+                 and not delta.get("tool_calls") and not delta.get("function_call"))
+            if delta.get("content"):
+                while reads[received][0] < position:
+                    received += 1
+                content.append(delta["content"])
+                chunks.append(dict(bytes=len(content[-1].encode()), at_ns=reads[received][1]))
+            finish = choice.get("finish_reason")
+        if part.get("usage") is not None:
+            need(usage is None and finish is not None)
+            usage = part["usage"]
+    need(done and finish == obs["finish"] and "".join(content) == text)
+    same(chunks, stream["chunks"], "stream delta mismatch")
+    return usage
+
+
 def chat(record, work, sub, journal):
     d = record["definition"]
     pin, plan = d["pins"]["inference"], d["plan"]
@@ -122,9 +188,13 @@ def chat(record, work, sub, journal):
     need(obs["schema"] == "chat.observation/1" and obs["model"] == pin["model"])
     limit = plan["config"]["limit"]
     need(limit["unit"] == "tokens" and 0 < limit["value"] <= pin["max_tokens"])
-    body = ordered(dict(model=pin["model"], messages=[dict(role="user", content=task["input"])],
-                        temperature=0, stream=False, max_tokens=limit["value"]))
-    need(digest(body) == obs["parameters_sha"] and obs["finish"] in ("stop", "length"))
+    stream = pin.get("stream", False)
+    need(stream is ("stream" in obs))
+    body = dict(model=pin["model"], messages=[dict(role="user", content=task["input"])],
+                temperature=0, stream=stream, max_tokens=limit["value"])
+    if stream:
+        body["stream_options"] = dict(include_usage=True)
+    need(digest(ordered(body)) == obs["parameters_sha"] and obs["finish"] in ("stop", "length"))
     need(type(obs["completion_tokens"]) is int and 0 <= obs["completion_tokens"] <= limit["value"])
     need(type(obs["prompt_tokens"]) is int and obs["prompt_tokens"] >= 0)
     data = bytes(artifact["bytes"])
@@ -143,12 +213,16 @@ def chat(record, work, sub, journal):
              and offer["adapter_sha"] == pin["adapter_sha"] and offer["destination"] == pin["destination"]
              and offer["parameters_sha"] == obs["parameters_sha"] and offer["model"] == pin["model"]
              and offer["exchange"]["request_sha"] == work["request_sha"])
-        reply = read(root / "response", obs["response_sha"])
-        choice, = reply["choices"]
-        need(reply["id"] == obs["provider_id"] and reply["model"] == pin["model"])
-        need(choice["message"]["content"] == text and choice["finish_reason"] == obs["finish"])
+        if stream:
+            usage = check_stream(root, obs, text)
+        else:
+            reply = read(root / "response", obs["response_sha"])
+            choice, = reply["choices"]
+            need(reply["id"] == obs["provider_id"] and reply["model"] == pin["model"])
+            need(choice["message"]["content"] == text and choice["finish_reason"] == obs["finish"])
+            usage = reply["usage"]
         for key in ("prompt_tokens", "completion_tokens"):
-            same(reply["usage"][key], obs[key], "usage mismatch")
+            same(usage[key], obs[key], "usage mismatch")
     verdict = "inconclusive" if not isinstance(d["key"], str) else "pass" if text.strip() == d["key"] else "fail"
     return expected, [dict(task=task["id"], verdict=verdict, detail=dict(bytes=len(data)))]
 

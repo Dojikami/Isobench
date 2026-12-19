@@ -116,7 +116,7 @@ class Gateway:
         return conn
 
 
-def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fresh_until=None):
+def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fresh_until=None, timing=None):
     deadline = time.monotonic() + timeout
     conn = gateway.acquire(timeout) if gateway else http.client.HTTPConnection(address, port, timeout=timeout)
     timer = None
@@ -145,20 +145,29 @@ def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fre
             require(time.monotonic() < deadline and not disconnected.is_set()
                     and (fresh_until is None or time.monotonic() < fresh_until))
             conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            if timing is not None:
+                timing["sent_ns"] = str(time.monotonic_ns())
         if trace:
             trace("sent")
         res = conn.getresponse()
         if trace:
             trace("headers", res.status)
-        require(res.status == 200 and res.headers.get_content_type() == "application/json")
+        mime = "application/json" if timing is None else "text/event-stream"
+        require(res.status == 200 and res.headers.get_content_type() == mime)
         if body is None:
             require(res.headers.get_all("Age", ["0"]) == ["0"])
         # Only retain a fully framed, unambiguous response on a trusted link.
         lengths = res.headers.get_all("Content-Length", [])
-        if gateway and lengths:
+        if (gateway or timing is not None) and lengths:
             require(len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit()
                     and not res.headers.get_all("Transfer-Encoding"))
-        data = res.read(1048577)
+        if timing is None:
+            data = res.read(1048577)
+        else:
+            require(len(res.headers.get_all("Content-Type")) == 1
+                    and res.headers.get_all("Content-Encoding", ["identity"]) == ["identity"]
+                    and (lengths or (res.chunked and len(res.headers.get_all("Transfer-Encoding")) == 1)))
+            data = read_stream(res, timing)
         if body is None and time.monotonic() >= deadline:
             raise TimeoutError
         require(len(data) <= 1048576 and not res.length)
@@ -182,8 +191,116 @@ def bounded_count(n):
     return type(n) is int and 0 <= n <= 2**32 - 1
 
 
-def observation(data, offer, digest, elapsed):
-    reply = decode(data)
+def read_stream(res, timing):
+    # read(n) can wait for n bytes, hiding the first token until the tail.
+    # Save byte offsets so a status query can pair events with the original
+    # receive boundaries without a second request or a clock comparison.
+    buf = bytearray()
+    reads = timing["reads"] = []
+    while block := res.read1(65536):
+        at = time.monotonic_ns()
+        buf.extend(block)
+        require(len(buf) <= 1048576 and len(reads) < 16384)
+        reads.append([len(buf), str(at)])
+    timing["end_ns"] = str(time.monotonic_ns())
+    return bytes(buf)
+
+
+def phase(timings, prefix, total, elapsed_ns):
+    # The provider reports milliseconds and a count for this phase. Never
+    # substitute total prompt tokens for the uncached prefill count.
+    from decimal import Decimal
+    tokens = timings.get(prefix + "_n")
+    ms = timings.get(prefix + "_ms")
+    if not (bounded_count(tokens) and 0 < tokens <= total and type(ms) in (int, Decimal) and ms > 0):
+        return None
+    _, digits, exponent = Decimal(ms).as_tuple()
+    if not -6 <= exponent <= 0 or len(digits) > 16:
+        return None
+    resolution = 10 ** (6 + exponent)
+    duration = int(Decimal(ms) * 1000000)
+    if duration <= elapsed_ns + resolution:
+        return dict(tokens=tokens, duration_ns=str(duration), resolution_ns=resolution)
+
+
+def streaming(data, offer, timing, models_sha):
+    from decimal import Decimal
+    fields = ("clock", "resolution_ns", "start_ns", "sent_ns", "end_ns")
+    stream = dict(schema="chat.stream/1", models_sha=models_sha, timing_sha=sha(encode(timing)),
+                  **{k: timing[k] for k in fields}, chunks=[])
+    reads = timing["reads"]
+    require(0 < len(reads) <= 16384 and reads[-1][0] == len(data))
+    idx, pos, done = 0, 0, False
+    provider = finish = usage = timings = None
+    parts = []
+    for boundary in re.finditer(rb"\r?\n\r?\n", data):
+        frame, pos = data[pos:boundary.start()], boundary.end()
+        # A data event arrives at the read that completed its delimiter.
+        while reads[idx][0] < pos:
+            idx += 1
+        lines = []
+        for line in frame.split(b"\n"):
+            line = line.removesuffix(b"\r")
+            if not line or line.startswith(b":"):
+                continue
+            require(line.startswith(b"data:"))
+            lines.append(line[5:].removeprefix(b" "))
+        if not lines:
+            continue
+        require(not done)
+        payload = b"\n".join(lines)
+        if payload == b"[DONE]":
+            done = True
+            continue
+        # No tool calls, attribution changes, alternate choices, post-finish
+        # deltas or repeated usage. Empty role and reasoning frames do not
+        # define a first text token.
+        event = json.loads(payload.decode("utf-8"), object_pairs_hook=unique, parse_float=Decimal)
+        if provider is None:
+            provider = event["id"]
+        require(isinstance(provider, str) and event["id"] == provider
+                and event["model"] == offer["model"] and "error" not in event)
+        if event["choices"] != []:
+            choice, = event["choices"]
+            delta = choice["delta"]
+            require(finish is None and type(choice["index"]) is int and choice["index"] == 0
+                    and delta.get("role", "assistant") == "assistant"
+                    and not delta.get("tool_calls") and not delta.get("function_call"))
+            content = delta.get("content")
+            if content is not None:
+                require(type(content) is str)
+                if content:
+                    require(len(parts) < 4096)
+                    parts.append(content)
+                    stream["chunks"].append(dict(at_ns=reads[idx][1], bytes=len(content.encode())))
+            finish = choice.get("finish_reason")
+            require(finish in (None, "stop", "length"))
+        else:
+            require(finish is not None and event.get("usage") is not None)
+        if event.get("usage") is not None:
+            require(finish is not None and usage is None)
+            usage = event["usage"]
+        if event.get("timings") is not None and finish is not None:
+            require(timings is None)
+            timings = event["timings"]
+    require(done and finish and not data[pos:].strip(b"\r\n"))
+    if isinstance(timings, dict) and isinstance(usage, dict):
+        for key, prefix, n in (("prefill", "prompt", "prompt_tokens"),
+                               ("generation", "predicted", "completion_tokens")):
+            if bounded_count(usage.get(n)):
+                p = phase(timings, prefix, usage[n], int(stream["end_ns"]) - int(stream["start_ns"]))
+                if p:
+                    stream[key] = p
+    choice = dict(message=dict(role="assistant", content="".join(parts)), finish_reason=finish)
+    return dict(id=provider, model=offer["model"], choices=[choice], usage=usage), stream
+
+
+def observation(data, offer, digest, elapsed, timing=None, models_sha=None):
+    if timing is None:
+        reply = decode(data)
+    else:
+        reply, stream = streaming(data, offer, timing, models_sha)
+        elapsed = (int(stream["end_ns"]) - int(stream["start_ns"])) // 1000
     choice, = reply["choices"]
     msg = choice["message"]
     require(reply["model"] == offer["model"] and msg["role"] == "assistant"
@@ -205,6 +322,8 @@ def observation(data, offer, digest, elapsed):
                text_sha=sha(text.encode()), finish=choice["finish_reason"],
                elapsed_us=elapsed, prompt_tokens=usage["prompt_tokens"],
                completion_tokens=usage["completion_tokens"])
+    if timing is not None:
+        obs["stream"] = stream
     return dict(observation=obs, text=text)
 
 
@@ -241,7 +360,13 @@ def status(root, op, digest):
                            source_sha=sha(activation), terminal="prevented", slot_available=True))
     final = read_entry("finished")
     elapsed = decode(final).get("observation", {}).get("elapsed_us")
-    require(encode(observation(read_entry("response"), offer, digest, elapsed)) == final)
+    timing = models_sha = None
+    if decode(intent["body"].encode())["stream"]:
+        saved = read_entry("timing")
+        timing = decode(saved)
+        require(encode(timing) == saved)
+        models_sha = sha(read_entry("models"))
+    require(encode(observation(read_entry("response"), offer, digest, elapsed, timing, models_sha)) == final)
     return final
 
 
@@ -292,7 +417,7 @@ def activate(raw, offer, journal, destination, model=None, discover=None):
     return body, digest, raw, started + active["valid_ms"] / 1000
 
 
-def handle(raw, address, port, destination, model, journal, gateway=None, tracing=True):
+def handle(raw, address, port, destination, model, journal, gateway=None, tracing=True, clock=None):
     ip = ipaddress.IPv4Address(address)
     require(ip.is_private and not ip.is_unspecified and not ip.is_link_local)
     os.umask(0o077)
@@ -323,18 +448,18 @@ def handle(raw, address, port, destination, model, journal, gateway=None, tracin
 
     try:
         result = request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush,
-                               gateway, tracing)
+                               gateway, tracing, clock)
     finally:
         flush()
     send(result)
 
 
 def request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush,
-                  gateway, tracing):
-    fresh_until = None
+                  gateway, tracing, clock):
+    fresh_until = models_sha = None
 
     def discover(folder):
-        nonlocal fresh_until
+        nonlocal fresh_until, models_sha
         # Separate from generation. Keep both GETs inside a single budget
         # and the offered lease duration. The supervisor fences activation.
         scope = offer["exchange"]
@@ -357,6 +482,7 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
                 models = exchange(address, port, remaining / (3 - attempt), trace=progress, gateway=gateway)
                 phase = "validate"
                 save(folder / "models", models)
+                models_sha = sha(models)
                 require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
                 if time.monotonic() >= end:
                     raise TimeoutError
@@ -375,8 +501,17 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
     request = decode(body)
     prompt = request["messages"][0]["content"]
     require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
-    require(request == dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=False,
-                            messages=[dict(role="user", content=prompt)]))
+    stream = request["stream"]
+    require(type(stream) is bool)
+    expected = dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=stream,
+                    messages=[dict(role="user", content=prompt)])
+    timing = None
+    if stream:
+        import math
+        expected["stream_options"] = dict(include_usage=True)
+        resolution = math.ceil(time.get_clock_info("monotonic").resolution * 1_000_000_000)
+        timing = dict(clock=clock, resolution_ns=resolution)
+    require(request == expected)
     now = time.monotonic()
     expired = now >= deadline or now >= fresh_until
     if expired or disconnected.is_set():
@@ -408,8 +543,10 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
         require(timeout > 0 and not disconnected.is_set())
         trace("post_start")
         start = time.monotonic_ns()
+        if timing is not None:
+            timing["start_ns"] = str(start)
         data = exchange(address, port, timeout, body, trace if tracing else None,
-                        gateway=gateway, fresh_until=fresh_until)
+                        gateway=gateway, fresh_until=fresh_until, timing=timing)
         elapsed = (time.monotonic_ns() - start) // 1000
         trace("post_complete")
     except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -419,17 +556,27 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
         done.set()
         monitor.join()
     save(root / "response", data)
-    finished = encode(observation(data, offer, digest, elapsed))
+    if timing is not None:
+        save(root / "timing", encode(timing))
+    finished = encode(observation(data, offer, digest, elapsed, timing, models_sha))
     save(root / "finished", finished)
     trace("receipt_saved")
     return finished
 
 
 def run(address, port, destination, model, journal, *options):
+    # Cross-process comparison requires a separately verified common clock
+    # epoch. Omission deliberately creates a new ID on every process start.
+    clock = os.urandom(16).hex()
+    if "--clock" in options:
+        i = options.index("--clock")
+        clock = options[i+1]
+        require(re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}", clock) and not clock.startswith("--"))
+        options = options[:i] + options[i+2:]
     require(set(options) <= {"--keep-alive", "--no-trace"} and len(set(options)) == len(options))
     gateway = Gateway(address, port) if "--keep-alive" in options else None
     try:
-        serve(handle, address, port, destination, model, journal, gateway, "--no-trace" not in options)
+        serve(handle, address, port, destination, model, journal, gateway, "--no-trace" not in options, clock)
     finally:
         if gateway:
             gateway.conn.close()

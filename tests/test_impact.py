@@ -152,6 +152,20 @@ class Impact(Links, unittest.TestCase):
 
 
 class HistoricalImpact(Links, unittest.TestCase):
+    def test_accepted_scope_and_impact_survive_inference_extension(self):
+        original = self.prepare("ISOBENCH_M171", "0.17.1")
+        key = self.work_finding()
+        old = self.inspect(key, "--detail", "--replay")
+        cut = self.m.action("measurement", self.m.last, "--replay")
+        point = self.cli("integrity")
+        self.g.app[0] = gov.BIN
+        self.expect_links("evaluation", original["id"], [self.m.last], [key])
+        self.expect_links("criterion", "unavailable.1", [self.m.last], [key])
+        self.assertEqual(self.inspect(key, "--detail", "--replay")["revision_record"],
+                         old["revision_record"])
+        self.assertEqual(self.m.action("measurement", self.m.last, "--replay"), cut)
+        self.assertEqual(self.cli("integrity"), point)
+
     def prepare(self, source, version):
         binary = os.environ.get(source)
         if not binary:

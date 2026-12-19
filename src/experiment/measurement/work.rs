@@ -10,6 +10,11 @@ pub(super) struct Rule {
     rate: Format,
 }
 impl Rule {
+    pub(super) fn matches_load(&self, load: &crate::catalog::Load) -> bool {
+        self.perspective == "original"
+            && self.eligibility == load.eligibility
+            && self.criteria.as_slice() == [load.criterion.as_str()]
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.criteria.is_empty()

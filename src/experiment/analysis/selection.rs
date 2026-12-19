@@ -177,6 +177,10 @@ fn definitions(
         |r| r.get(0),
     )?;
     let mut m = measurement::portable_metric(&bytes)?;
+    ensure!(
+        m["reduction"] != "inference",
+        "use the exact operating range query"
+    );
     m["qualification"] = policy(&m["qualification"]);
     fields(conditions, "metric", &m)?;
     out["metric"] = m;

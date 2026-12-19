@@ -208,7 +208,8 @@ impl Package {
                     report["report_sha"].as_str().context("report pin")?,
                 )?)?;
             }
-        } else {
+        }
+        if !data["reports"].is_object() || metric["reduction"] == "inference" {
             for source in data["sources"].as_array().context("missing sources")? {
                 for r in source["records"].as_array().context("missing records")? {
                     let raw = object(r["artifact"].as_str().context("batch pin")?)?;

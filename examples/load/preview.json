@@ -1,0 +1,21 @@
+{
+  "schema": "resolve/1",
+  "profile": "load@1",
+  "source": "text@1",
+  "repetitions": 2,
+  "axes": [
+    {
+      "field": "limit",
+      "values": [
+        {
+          "value": 32,
+          "unit": "tokens"
+        },
+        {
+          "value": 64,
+          "unit": "tokens"
+        }
+      ]
+    }
+  ]
+}

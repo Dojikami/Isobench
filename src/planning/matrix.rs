@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Axis {
-    field: String,
+    pub(super) field: String,
     values: Vec<Value>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]

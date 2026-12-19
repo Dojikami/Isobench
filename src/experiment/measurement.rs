@@ -95,7 +95,7 @@ fn legacy_bytes_and_fingerprints() -> Result<()> {
 
 pub(super) mod decimal;
 mod metric;
-pub(crate) use metric::{read, verify};
+pub(crate) use metric::{range, read, schedule, verify};
 mod stream;
 pub(crate) use stream::portable_event;
 mod work;

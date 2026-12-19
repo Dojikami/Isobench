@@ -596,6 +596,7 @@ mod tests {
             experiment: crate::id(),
             activity: crate::id(),
             chat: Inference {
+                stream: false,
                 adapter_sha: hash(b"adapter"),
                 model: "fixture".into(),
                 destination: "model".into(),

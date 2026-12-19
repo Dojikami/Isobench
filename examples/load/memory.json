@@ -1,0 +1,27 @@
+{
+  "schema": "source/1",
+  "registration": {
+    "id": "ram1",
+    "collector": "local",
+    "resource": "local-chat",
+    "priority": "essential",
+    "clock": "shared-epoch",
+    "accuracy_ns": "5000000",
+    "kinds": {
+      "occupied_bytes": {
+        "unit": "bytes",
+        "precision": 18,
+        "scale": 0,
+        "rounding": "half_even"
+      }
+    },
+    "qualification": {
+      "issuer": "reviewer",
+      "conditions": "synthetic inputs on a common monotonic clock",
+      "limitations": "fixture only",
+      "evidence": "Known samples checked against a separate local reference",
+      "evidence_sha": "0760e7475ec12bc14a616215c49a2bdfbbdca5626b788d2a79b2d2a96a9eb9a4",
+      "expires": 2000000000
+    }
+  }
+}

@@ -20,6 +20,7 @@ use wire::{Generation, Submission, authority::Exchange, digest, hash};
 
 pub mod agent;
 mod reconciliation;
+mod stream;
 pub mod supervisor;
 pub use reconciliation::{Conflict, Evidence, reconcile};
 
@@ -69,6 +70,8 @@ struct Observation {
     prompt_tokens: u32,
     completion_tokens: u32,
     text_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream: Option<stream::Capture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supervisor: Option<supervisor::Checkpoint>,
 }
@@ -315,6 +318,7 @@ fn validate_chat(
     ensure!(
         answer.text.len() <= 65536
             && obs.schema == "chat.observation/1"
+            && obs.stream.is_some() == pin.stream
             && obs.supervisor.is_none()
             && obs.operation == op
             && obs.offer_sha == offer
@@ -328,6 +332,9 @@ fn validate_chat(
             && u64::from(obs.completion_tokens) <= limit,
         "invalid adapter receipt"
     );
+    if let Some(capture) = &obs.stream {
+        capture.verify(obs, &answer.text)?;
+    }
     Ok(answer)
 }
 
@@ -428,6 +435,12 @@ impl<'a> Call<'a> {
         v
     }
     fn chat(r: &'a Record, g: Generation) -> Result<Option<Self>> {
+        if let Some(selection) = &r.definition.selection
+            && selection.load()?.is_some()
+            && !matches!(r.definition.plan.tasks.as_slice(), [task] if task.input == g.prompt)
+        {
+            return Ok(None);
+        }
         let pin = r
             .definition
             .pins
@@ -450,10 +463,12 @@ impl<'a> Call<'a> {
         {
             return Ok(None);
         }
-        let body = serde_json::to_string(
-            &json!({"model":pin.model,"max_tokens":g.max_tokens,"temperature":0,
-                    "stream":false,"messages":[{"role":"user","content":g.prompt}]}),
-        )?;
+        let mut request = json!({"model":pin.model,"max_tokens":g.max_tokens,"temperature":0,
+                    "stream":pin.stream,"messages":[{"role":"user","content":g.prompt}]});
+        if pin.stream {
+            request["stream_options"] = json!({"include_usage":true});
+        }
+        let body = serde_json::to_string(&request)?;
         Ok(Some(Self {
             action: "inference",
             destination: &pin.destination,

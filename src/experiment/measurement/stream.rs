@@ -18,6 +18,8 @@ pub(super) struct Source {
     pub qualification: Option<Proof>,
     previous: Option<String>,
     break_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
 }
 impl Source {
     pub fn validate(&self, db: &Connection, e: &str) -> Result<()> {
@@ -79,6 +81,22 @@ impl Source {
             proof.validate()?;
             ensure!(proof.issuer != self.collector, "self qualification");
         }
+        if let Some(id) = &self.continues {
+            let prior = source(db, e, id)?;
+            ensure!(
+                self.previous.is_none()
+                    && self.resource.is_some()
+                    && self.resource == prior.resource
+                    && self.clock == prior.clock
+                    && self.collector == prior.collector
+                    && self.priority == prior.priority
+                    && self.kinds == prior.kinds
+                    && self.accuracy_ns == prior.accuracy_ns
+                    && coverage(db, e, id)?["complete"] == true
+                    && bounds(db, e, id)?.0 > 0,
+                "incompatible observation window"
+            );
+        }
         for (kind, format) in &self.kinds {
             ensure!(wire::id(kind), "invalid observation kind");
             if let Some(format) = format {
@@ -97,7 +115,7 @@ impl Source {
             }
         }
         db.execute("INSERT INTO observation_sources(experiment,id,collector,previous,definition) VALUES(?,?,?,?,?)",
-            params![e,self.id,self.collector,self.previous,serde_json::to_vec(self)?])?;
+            params![e,self.id,self.collector,self.previous.as_ref().or(self.continues.as_ref()),serde_json::to_vec(self)?])?;
         Ok(json!({"source":self.id,"registration_sha":digest(self)?}))
     }
     pub fn public(&self) -> Result<Value> {

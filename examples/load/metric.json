@@ -1,0 +1,50 @@
+{
+  "schema": "metric/1",
+  "metric": {
+    "name": "range",
+    "revision": 1,
+    "group": "configuration",
+    "attribution": "shared",
+    "missing": "strict",
+    "reduction": "inference",
+    "output": {
+      "unit": "tokens_per_s",
+      "precision": 18,
+      "scale": 3,
+      "rounding": "half_even"
+    },
+    "sources": [
+      "ram1",
+      "ram2"
+    ],
+    "work": {
+      "criteria": [
+        "chat.1"
+      ],
+      "eligibility": "diagnostic",
+      "perspective": "original",
+      "rate": {
+        "unit": "tasks_per_hour",
+        "precision": 18,
+        "scale": 3,
+        "rounding": "half_even"
+      }
+    },
+    "inference": {
+      "preview_sha": "REPLACE_WITH_PREVIEW_FINGERPRINT",
+      "clock": "shared-epoch",
+      "adapter_accuracy_ns": "100000",
+      "max_error_ns": "10000000",
+      "max_sample_gap_ns": "250000000",
+      "provider_phases": false
+    },
+    "qualification": {
+      "issuer": "reviewer",
+      "conditions": "synthetic inputs on a common monotonic clock",
+      "limitations": "fixture only",
+      "evidence": "Known samples checked against a separate local reference",
+      "evidence_sha": "0760e7475ec12bc14a616215c49a2bdfbbdca5626b788d2a79b2d2a96a9eb9a4",
+      "expires": 2000000000
+    }
+  }
+}

@@ -1,0 +1,54 @@
+[
+  {
+    "schema": "definition/1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "id": "weights@1",
+    "body": {
+      "kind": "model",
+      "artifact_sha": "1111111111111111111111111111111111111111111111111111111111111111",
+      "settings": {
+        "quantization": "fixture"
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "id": "load@1",
+    "body": {
+      "kind": "profile",
+      "method": "chat@1",
+      "settings": {},
+      "components": [
+        "gateway@1"
+      ],
+      "load": {
+        "schema": "load/1",
+        "model": "weights@1",
+        "engine_settings": {
+          "batch": 1
+        },
+        "resource": "local-chat",
+        "allocation": {
+          "hosts": 1
+        },
+        "context_tokens": 256,
+        "prompt_bytes": 30,
+        "concurrency": 1,
+        "pattern": "closed_loop",
+        "criterion": "chat.1",
+        "eligibility": "diagnostic",
+        "max_elapsed_ns": "5000000000",
+        "max_first_ns": "2000000000",
+        "max_occupied_bytes": "999999999999",
+        "require_phases": false
+      }
+    }
+  }
+]

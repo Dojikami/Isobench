@@ -87,10 +87,12 @@ impl Links {
                 }
                 links.link("qualification", &result["qualification"]["proof_sha"]);
             }
-        } else {
+        }
+        if data["sources"].is_array() {
             for source in array(&data["sources"])? {
                 links.link("source", &source["registration"]["id"]);
                 links.link("source", &source["registration"]["previous"]);
+                links.link("source", &source["registration"]["continues"]);
                 links.link("run", &source["registration"]["run"]);
                 if source["registration"]["capture"].is_string()
                     && !array(&source["records"])?.is_empty()
@@ -173,14 +175,15 @@ pub(in crate::experiment) fn impact(
     let mut stmt=db.prepare("SELECT m.id,
         EXISTS(SELECT 1 FROM measurement_dependencies d WHERE d.measurement=m.id AND d.kind=?2 AND d.reference=?3),
         EXISTS(SELECT 1 FROM measurement_dependencies d WHERE d.measurement=m.id AND d.kind='index' AND d.reference='2'),
-        json_extract(CAST(t.definition AS TEXT),'$.reduction')='work'
+        json_extract(CAST(t.definition AS TEXT),'$.reduction')
         FROM measurements m JOIN metrics t USING(experiment,name,revision)
         WHERE m.experiment=?1 ORDER BY m.id")?;
     let mut rows = stmt.query(params![scope, kind, key])?;
     while let Some(row) = rows.next()? {
         let cut: String = row.get(0)?;
-        let work_cut = row.get::<_, bool>(3)?;
-        if (work && !work_cut) || (work_cut && matches!(kind, "source" | "batch")) {
+        let reduction = row.get::<_, String>(3)?;
+        let work_cut = matches!(reduction.as_str(), "work" | "inference");
+        if (work && !work_cut) || (reduction == "work" && matches!(kind, "source" | "batch")) {
             continue;
         }
         let matched = if kind == "experiment" {

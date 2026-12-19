@@ -28,6 +28,12 @@ ingest a numbered stream and inspect its coverage. Compute and replay a
 metric from the retained evidence. Qualify checked judgments separately
 before using them as independently verified work.
 
+**[Inference and hardware qualification](docs/load.md)** Schedule bounded
+direct requests against a revisioned profile. Check first visible text,
+full response time, available engine phase rates, shared memory samples,
+reliability and quality for each exact configuration. Replay the evidence
+and refuse unmeasured points.
+
 **[Independent evaluation](docs/evaluation.md)** Inspect checked findings,
 coverage gaps and result revisions. Commission a separately funded evaluation
 of the same verified evidence without running the workload again.
@@ -203,6 +209,7 @@ trusted offline executable. See [historical versions](docs/history.md).
 | `ISOBENCH_M14`, `ISOBENCH_VT4`, `ISOBENCH_M15` | 0.14.0, 0.14.1, 0.15.0 |
 | `ISOBENCH_M16`, `ISOBENCH_M161`, `ISOBENCH_M162`, `ISOBENCH_M163`, `ISOBENCH_M164` | 0.16.0, 0.16.1, 0.16.2, 0.16.3, 0.16.4 |
 | `ISOBENCH_M17` | 0.17.0 for partial indexes, original analysis replay and mixed-version recovery |
+| `ISOBENCH_M171` | 0.17.1 for the accepted evaluation scope, impact and measurement replay |
 
 Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 

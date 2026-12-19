@@ -401,7 +401,7 @@ pub fn close_execution(
     Ok(())
 }
 
-fn frozen(db: &Connection, e: &ExperimentId) -> Result<Definition> {
+pub(super) fn frozen(db: &Connection, e: &ExperimentId) -> Result<Definition> {
     let data: Vec<u8> = db.query_row(
         "SELECT frozen FROM plans WHERE experiment=? AND revision=1",
         [e.as_str()],
@@ -594,9 +594,17 @@ fn step(
         if !first && install.pins.environment_sha.is_some() {
             return Ok(Step::Done);
         }
+        let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
+        // One load client slot can start at most one request. An early
+        // refusal must never spend leftover steps on the next position.
+        if !first
+            && let Some(selection) = &d.selection
+            && selection.load()?.is_some()
+        {
+            return Ok(Step::Done);
+        }
         store.permit("execute", e.as_str())?;
         install.instance(&store.db, &run)?;
-        let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
         crate::inference::precheck(store, &d, e.as_str(), w.work.as_str())?;
     }
     if !store.db.query_row(
@@ -1135,6 +1143,7 @@ mod tests {
         let tx = store.db.transaction_with_behavior(Immediate)?;
         let op = id();
         record.definition.pins.inference = Some(crate::installation::Inference {
+            stream: false,
             adapter_sha: "a".repeat(64),
             destination: "fixture".into(),
             model: "fixture".into(),

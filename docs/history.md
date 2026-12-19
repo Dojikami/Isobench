@@ -43,6 +43,25 @@ A missing input stays missing.
 | vertical-test-5.1 | Version 0.16.2, schema 1401. Publication retry, receipted import completion, scoped measurement access and conservative adapter lifecycle checks. |
 | milestone-16-completion | Version 0.16.3, schema 1401. Pre-loss replay exercise and first external lock protocol. |
 | milestone-16-completion.1 | Version 0.16.4, schema 1401. Forward recovery after loss and explicit offline ownership transition. |
+| milestone-17.1 | Schema 1700. Scoped qualification comparison and complete historical impact links. |
+
+## Moving from 0.17.1 to 0.18.0
+
+Schema 1700 remains unchanged. The direct streaming flag defaults to
+false. Older definitions omit the load, window continuation, stream and
+inference metric fields on reserialization. Existing work and analysis
+selections keep their original interpretation. A synchronous elapsed time
+cannot establish first-token or engine-phase timing.
+
+Close or reconcile old work using its original controller and adapter.
+Exclude old writers. Preserve the original store, checkpoint location,
+executable, dependencies and verified recovery set. Rehearse readback on
+copies before any change. Keep older readers away from installations that
+have recorded new variants even when the schema number matches. Use a fresh
+home for qualification. Rebind new executable and adapter identities, review
+their [configuration and measurement coverage](load.md) and rehearse a full
+backup and restore with the exact new executable. An older backup remains
+bound to the original executable.
 
 ## Moving from 0.17.0 to 0.17.1
 

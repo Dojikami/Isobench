@@ -2,6 +2,8 @@
 //! Replay reopens the referenced evidence without selecting newer observations.
 use super::*;
 use stream::integer;
+mod operating;
+pub(crate) use operating::{range, schedule};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +20,8 @@ pub(super) struct Metric {
     timing: Option<Timing>,
     external: Option<Reducer>,
     pub work: Option<work::Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inference: Option<operating::Rule>,
     qualification: Proof,
 }
 #[derive(Serialize, Deserialize)]
@@ -57,12 +61,17 @@ impl Metric {
         );
         let op = self.reduction.as_str();
         ensure!(
-            (op == "work") == self.work.is_some()
+            matches!(op, "work" | "inference") == self.work.is_some()
+                && (op == "inference") == self.inference.is_some()
                 && (op == "external") == self.external.is_some()
                 && matches!(op, "rate" | "duration") == self.timing.is_some(),
             "inconsistent reduction"
         );
         if let Some(w) = &self.work {
+            if let Some(rule) = &self.inference {
+                w.validate()?;
+                return rule.validate(s, e, self, w);
+            }
             ensure!(
                 self.sources.is_empty()
                     && self.event.is_none()
@@ -232,7 +241,9 @@ pub(super) fn compute(
         );
     }
     let at = governance::now()?;
-    let data = if let Some(w) = &m.work {
+    let mut data = if let Some(w) = &m.work
+        && m.inference.is_none()
+    {
         work::snapshot(s, e, w, at)?
     } else {
         // Resolve identities from the controller, never from the collector.
@@ -250,6 +261,9 @@ pub(super) fn compute(
                 FROM charges c JOIN operations o ON o.id=c.operation JOIN activities a ON a.id=o.activity WHERE a.experiment=? ORDER BY c.rowid")?
         })
     };
+    if let Some(rule) = &m.inference {
+        rule.snapshot(s, e, &m, at, &mut data)?;
+    }
     let collection = query::rows(
         &s.db,
         "SELECT * FROM collection_profiles WHERE experiment=?",
@@ -336,6 +350,11 @@ fn inspect(s: &Store, e: &ExperimentId, id: &str, purpose: Purpose<'_>) -> Resul
             reduce(s, e, &m, input, profile)? == result["output"],
             "reduction changed"
         );
+    } else if m.inference.is_some() {
+        operating::verify(s, e, &input["data"])?;
+        for src in array(&input["data"]["sources"])? {
+            records(s, e.as_str(), src)?;
+        }
     } else if m.work.is_some() {
         work::verify(s, e, &input["data"])?;
     } else {
@@ -345,7 +364,7 @@ fn inspect(s: &Store, e: &ExperimentId, id: &str, purpose: Purpose<'_>) -> Resul
     }
     // New contradictions and delayed evidence affect new selections only.
     let mut changed = vec![];
-    if m.work.is_none() {
+    if m.work.is_none() || m.inference.is_some() {
         for item in array(&input["data"]["sources"])? {
             let source = text(&item["registration"]["id"])?;
             if stream::coverage(&s.db, e.as_str(), source)? != item["coverage"] {
@@ -389,6 +408,9 @@ fn reduce(
     profile: Option<&Path>,
 ) -> Result<Value> {
     let data = &input["data"];
+    if let Some(rule) = &m.inference {
+        return rule.reduce(s, e, m, input);
+    }
     if let Some(w) = &m.work {
         work::verify(s, e, data)?;
         return work::reduce(data, w, &m.output);

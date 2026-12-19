@@ -85,6 +85,23 @@ pub enum Cli {
     Measurements {
         experiment: ExperimentId,
     },
+    /// Read the pinned schedule for a direct load.
+    Load {
+        experiment: ExperimentId,
+    },
+    /// Check one exact request point against a retained qualification.
+    Range {
+        experiment: ExperimentId,
+        id: String,
+        #[arg(long)]
+        configuration: String,
+        #[arg(long)]
+        context_tokens: u32,
+        #[arg(long)]
+        max_tokens: u32,
+        #[arg(long)]
+        concurrency: u32,
+    },
     /// Verify a retained calculation, optionally repeating the reduction.
     Measurement {
         experiment: ExperimentId,
@@ -264,6 +281,31 @@ impl Cli {
                 let s = session.open(actor, || Store::inspect(home))?;
                 s.permit("read", experiment.as_str())?;
                 return measurement::summary(s, &experiment);
+            }
+            Self::Load { experiment } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                s.permit("read", experiment.as_str())?;
+                return measurement::schedule(s, &experiment);
+            }
+            Self::Range {
+                experiment,
+                id,
+                configuration,
+                context_tokens,
+                max_tokens,
+                concurrency,
+            } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                s.permit("read", experiment.as_str())?;
+                return measurement::range(
+                    s,
+                    &experiment,
+                    &id,
+                    &configuration,
+                    context_tokens,
+                    max_tokens,
+                    concurrency,
+                );
             }
             Self::Measurement {
                 experiment,

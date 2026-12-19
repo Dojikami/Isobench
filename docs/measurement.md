@@ -10,6 +10,9 @@ Replace `EXP` with the experiment ID. Keep the measurement ID for
 to one execution can still include experiment-wide context in its
 measurement evidence.
 
+For streamed requests, continuous resource windows and the joint
+quality and hardware reduction, see [direct load qualification](load.md).
+
 ## Set a collection limit and register the source
 
 Save each JSON document in its own UTF-8 file. Apply each setup document

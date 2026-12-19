@@ -68,12 +68,60 @@ pub struct Workload {
 pub struct Configuration {
     pub method: String,
     pub settings: Values,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Box<Load>>,
     #[serde(default)]
     pub components: Vec<String>,
     #[serde(default)]
     pub constraints: Restrictions,
     #[serde(default)]
     pub requires: Requirements,
+}
+
+/// One revision of an offered workload. Placement and engine settings
+/// describe the operator's deployment, never an instruction to change it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Load {
+    pub schema: String,
+    pub model: String,
+    pub engine_settings: Values,
+    pub resource: String,
+    pub allocation: Values,
+    pub context_tokens: u32,
+    pub prompt_bytes: usize,
+    pub concurrency: u32,
+    pub pattern: String,
+    pub criterion: String,
+    pub eligibility: String,
+    pub max_first_ns: String,
+    pub max_elapsed_ns: String,
+    pub max_occupied_bytes: String,
+    pub require_phases: bool,
+}
+impl Load {
+    fn validate(&self, graph: &Graph) -> Result<()> {
+        let positive = |s: &str| s.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == s);
+        ensure!(
+            self.schema == "load/1"
+                && matches!(body(graph, &self.model)?, Body::Model { .. })
+                && [&self.engine_settings, &self.allocation]
+                    .into_iter()
+                    .all(|m| (1..=32).contains(&m.len()) && m.keys().all(|k| id(k)))
+                && id(&self.resource)
+                && (1..=32768).contains(&self.prompt_bytes)
+                && self.context_tokens > 0
+                && (1..=crate::admission::LOCAL_POSITIONS).contains(&self.concurrency)
+                && matches!(self.pattern.as_str(), "closed_loop" | "waves")
+                && id(&self.criterion)
+                && matches!(self.eligibility.as_str(), "independent" | "diagnostic")
+                && positive(&self.max_first_ns)
+                && positive(&self.max_elapsed_ns)
+                && positive(&self.max_occupied_bytes),
+            "invalid load profile"
+        );
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -249,6 +297,9 @@ impl Definition {
             }
             Body::Profile(c) => {
                 keys.insert(&c.method);
+                if let Some(load) = &c.load {
+                    keys.insert(&load.model);
+                }
                 for component in &c.components {
                     ensure!(keys.insert(component), "duplicate component");
                 }
@@ -282,6 +333,9 @@ impl Definition {
                 requires.validate()?;
             }
             Body::Profile(c) => {
+                if let Some(load) = &c.load {
+                    load.validate(graph)?;
+                }
                 config::layer(method(graph, &c.method)?.1, &c.settings, &c.constraints)?;
                 for key in &c.components {
                     ensure!(

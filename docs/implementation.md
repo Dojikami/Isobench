@@ -604,6 +604,21 @@ successful handoff. A failed checker leaves the assessment unverified. A
 disagreement remains visible. Independent replay cannot overwrite a prior
 decision. Use a new run for a fresh execution.
 
+## Direct load qualification
+
+Use the existing configuration graph and the resident writer. The
+[load client](../tools/run_load.py) can offer work only through ordinary
+resume commands. Admission checks a profile's concurrency bound inside
+the same reservation transaction. The direct adapter owns transport
+framing. A separate [sampler](../adapters/memory.py) supplies shared
+readings. One [reduction](../src/experiment/measurement/metric/operating.rs)
+selects the whole experiment, original quality judgments and hardware
+windows, using the existing measurement objects and impact index. The
+framed writer permits a continuation of a closed window during a call.
+Source registration still requires administration and delivery requires
+collection authority. This design adds no service budget, writer or
+unrestricted execution path.
+
 ## What was checked
 
 | Scope | Evidence | Remaining limit |
@@ -613,6 +628,7 @@ decision. Use a new run for a fresh execution.
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
 | [Analysis](analysis.md) | Paired loopback backends, numeric controls, incomplete populations, [held-out assessment](independence.md), correction impact, revocation, loss and replay | Bounded local comparisons, observed ranges only. No automatic causal attribution or baseline promotion |
 | [Replication](replication.md) | Frozen definitions, matrix lineage, fresh admission and accounting, replay and drift refusal | Same installation and exact bindings. The operator verifies external conditions |
+| [Inference and hardware](load.md) | [Streaming and journal reconstruction](../tests/test_streaming.py), [bounded request scheduling, clock mismatch, window rollover, range refusal, portable cuts and restoration](../tests/test_load.py) | Direct text only. Exact observed settings and peak overlap. Shared host memory only. Engine counters need separate coverage. No device, energy or cross-host clock guarantees. |
 | [Observation ingestion and measurement](measurement.md) | Stream registration, delayed and contradictory input, essential failures during preparation and execution, qualification renewal, mixed verdicts, interrupted publication, clock continuity, fractional arithmetic, retry and reassessment selection, separate Wasm reduction | Local represented collectors and bounded snapshots. Source accuracy and independent review require evidence from the operator. No general device qualification or cross-clock timing. |
 | [Attempt preservation](preservation.md) | Supervised tool boundaries, missing milestones, multi-file handoffs, interrupted writes, linked and substituted files, export replay, simulated guest retirement | Restricted local volume, bounded whole files and embedded observations. External guest destruction and credential cleanup require independent verification. |
 | [Admission](admission.md) | Shared and exclusive positions, failed issue rollback, actor ceilings, delegated token, time and price checks, late per-unit settlement, historical upgrades | Controlled fixtures. No physical resource enforcement or cross-experiment spending pool |

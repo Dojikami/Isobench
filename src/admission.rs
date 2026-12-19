@@ -78,6 +78,15 @@ impl Admission<'_> {
             sharing: Some("restricted-wasm/1".into()),
         }];
         if !self.evaluation {
+            if let Some(selection) = &d.selection
+                && let Some(load) = selection.load()?
+            {
+                let held: u32 = db.query_row(
+                    "SELECT count(*) FROM reservations r JOIN inference_details i ON i.operation=r.operation
+                    WHERE i.experiment=? AND r.kind='inference' AND r.released_by IS NULL",
+                    [self.experiment], |r| r.get(0))?;
+                ensure!(held < load.concurrency, "inference_capacity_unavailable");
+            }
             if self.pins.workload_sha.is_some() {
                 resources.push(Resource {
                     kind: "guest",

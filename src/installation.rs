@@ -40,6 +40,8 @@ struct Profile {
 pub struct Adapter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
     pub program: PathBuf,
     pub args: Vec<String>,
     dependencies: Vec<PathBuf>,
@@ -52,6 +54,8 @@ pub struct Adapter {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Inference {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
     pub adapter_sha: String,
     pub destination: String,
     pub model: String,
@@ -170,6 +174,7 @@ impl Adapter {
     pub fn pin(&self) -> Result<Inference> {
         let hashes = dependencies(&self.program, &self.args, &self.dependencies)?;
         Ok(Inference {
+            stream: self.stream,
             adapter_sha: digest(&("chat.adapter/1", self, hashes))?,
             destination: self.destination.clone(),
             model: self.model.clone(),
@@ -254,6 +259,7 @@ impl Pins {
         if let Some(i) = &self.inference {
             ensure!(
                 id(&i.destination)
+                    && (!i.stream || self.tool.is_none())
                     && id(&i.model)
                     && crate::catalog::sha(&i.adapter_sha)
                     && (1..=32768).contains(&i.max_tokens)
