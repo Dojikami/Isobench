@@ -232,10 +232,20 @@ attempt on one target passes every criterion. Never combine passes on
 different targets. Without such a pass, an ineligible required judgment
 makes the task unsupported. A missing attempt record, missing verdict or
 inconclusive verdict leaves the task inconclusive even if another criterion
-failed. Failure requires a complete failure on every eligible attempt.
-Unattempted requires affirmative evidence of no attempt. New work selections
-record `complete_criteria/1`. Replay preserves the original M14 interpretation
-for older snapshots. Compute a fresh measurement to apply the corrected rule.
+failed. Failure requires a complete failure on every applicable eligible
+attempt. Unattempted requires affirmative evidence of no attempt.
+
+New selections record `complete_criteria/2`. Each judgment carries
+`applicable`, derived from the verified approval scope and its preserved
+input boundary. A submission-only method excludes intermediate tool
+outputs, even when all attempts were preserved. A target outside any
+required scope cannot satisfy the combined rule and contributes no
+verdict or eligibility requirement. A missing judgment alone never
+establishes exclusion. Gaps and absent submissions retain uncertainty.
+Keep the original report and its limitations, including
+`no_matching_finding`. Replay of unversioned M14 and `complete_criteria/1`
+measurements keeps their original interpretations. Compute a fresh
+measurement to apply the corrected rule.
 
 Use the controller's first
 work activation and last required original report receipt. Include waits,

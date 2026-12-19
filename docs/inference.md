@@ -19,6 +19,22 @@ its own discovery, challenge, deadline and journal. The supplied HTTP
 adapter opens a fresh HTTP connection per request. A changed pin requires
 a new binding and plan.
 
+Discovery uses a separate monotonic budget bounded by five seconds,
+the offered timeout and the offered lease duration. The delegated
+supervisor also fences acceptance by the remaining child and parent
+deadlines and a ten-second setup ceiling. Each discovery GET requests
+connection close. Half the budget is reserved for one fresh GET if
+the first times out or disconnects waiting for headers. A refused
+connection, invalid response, wrong model or failed validation stops
+discovery. No generation, activation or tool dispatch is retried.
+
+The private transport trace records the budget in milliseconds on
+`discovery_start`, elapsed microseconds, phase, exception class and
+attempt on `discovery_error`. The supervisor retains its own phase,
+failure category and elapsed time on a trajectory error. These diagnostics
+convey no authority to activate, settle or infer service cessation. An
+abrupt loss can still prevent a final trace write.
+
 
 Use a fresh private installation with the [release builds](../README.md#build).
 The following example uses a trusted loopback service with model discovery

@@ -1,8 +1,8 @@
 """Trusted chat/1 adapter for a protected local inference gateway.
 
 Run on a private pipe. The operator supplies the destination and journal,
-never the workload. No URL handling, redirects, retries, shell or environment
-proxy. Connection loss can leave an outstanding effect at the service.
+never the workload. No redirects, generation retries, shell or environment
+proxy. Only a stalled read-only discovery may use a second connection.
 """
 import hashlib
 import http.client
@@ -99,9 +99,25 @@ def save(path, data):
 
 def exchange(address, port, timeout, body=None, trace=None):
     conn = http.client.HTTPConnection(address, port, timeout=timeout)
+    timer = None
     try:
         if body is None:
-            conn.request("GET", "/v1/models")
+            # Socket timeouts alone reset on every read. Bound even a slowly
+            # trickling response on this single-use discovery connection.
+            deadline = time.monotonic() + timeout
+            conn.connect()
+            trace("connected")
+            sock = conn.sock
+
+            def expire():
+                try:
+                    sock.shutdown(2)
+                except OSError:
+                    pass
+
+            timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+            timer.start()
+            conn.request("GET", "/v1/models", headers={"Connection": "close"})
         else:
             conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
         if trace:
@@ -111,9 +127,18 @@ def exchange(address, port, timeout, body=None, trace=None):
             trace("headers", res.status)
         require(res.status == 200 and res.headers.get_content_type() == "application/json")
         data = res.read(1048577)
+        if body is None and time.monotonic() >= deadline:
+            raise TimeoutError
         require(len(data) <= 1048576 and not res.length)
         return data
+    except (OSError, http.client.HTTPException) as exc:
+        if body is None and time.monotonic() >= deadline:
+            raise TimeoutError from exc
+        raise
     finally:
+        if timer:
+            timer.cancel()
+            timer.join()
         conn.close()
 
 
@@ -254,11 +279,39 @@ def handle(raw, address, port, destination, model, journal):
 
 def request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush):
     def discover(folder):
-        trace("discovery_start")
-        models = exchange(address, port, 5, trace=lambda stage, code=None: trace("discovery_" + stage, code))
-        trace("discovery_complete")
-        save(folder / "models", models)
-        require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
+        # Separate from generation. Keep both GETs inside a single budget
+        # and the offered lease duration. The supervisor fences activation.
+        scope = offer["exchange"]
+        limit = min(5000, offer["timeout_ms"], 1000 * (scope["expires"] - scope["issued"]))
+        end = time.monotonic() + limit / 1000
+        trace("discovery_start", limit)
+        for attempt in (1, 2):
+            phase = "connect"
+
+            def progress(stage, code=None):
+                nonlocal phase
+                phase = {"connected": "send", "sent": "headers", "headers": "body"}[stage]
+                trace("discovery_" + stage, code)
+
+            try:
+                remaining = end - time.monotonic()
+                if remaining <= 0 or disconnected.is_set():
+                    raise TimeoutError
+                models = exchange(address, port, remaining / (3 - attempt), trace=progress)
+                phase = "validate"
+                save(folder / "models", models)
+                require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
+                if time.monotonic() >= end:
+                    raise TimeoutError
+                trace("discovery_complete")
+                return
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
+                trace("discovery_error", dict(phase=phase, error=type(exc).__name__, attempt=attempt))
+                if (attempt != 1 or phase != "headers" or disconnected.is_set()
+                        or not isinstance(exc, (TimeoutError, ConnectionResetError))
+                        or time.monotonic() >= end):
+                    raise
+                trace("discovery_retry")
 
     body, digest, raw, deadline = activate(raw, offer, journal, destination, model, discover)
     trace("activated")

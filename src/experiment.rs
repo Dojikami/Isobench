@@ -727,6 +727,8 @@ pub fn public_error(e: anyhow::Error) -> Value {
             | "inference_in_progress"
             | "execution_evidence_unavailable"
             | "execution_evidence_conflict"
+            | "original_controller_required"
+            | "retirement_mismatch"
             | "environment_instance_required"
             | "environment_instance_mismatch"
             | "environment_instance_used"

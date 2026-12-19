@@ -70,7 +70,7 @@ struct Cessation {
     terminal: String,
 }
 enum Effect {
-    Execution(Cessation),
+    Execution(Cessation, Option<String>),
     Available(Availability, bool),
     Chat(Report),
     Tool(ToolReport),
@@ -157,8 +157,12 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                 },
             "invalid execution evidence"
         );
+        let permit = match instance {
+            Some(id) => crate::preservation::disposition(store, &record, op, &id)?,
+            None => None,
+        };
         return Ok(Evidence {
-            report: Effect::Execution(fact),
+            report: Effect::Execution(fact, permit),
             digest,
             revision,
             finish: None,
@@ -409,12 +413,21 @@ impl Evidence {
             }
         }
         let (terminal, source, available, settlement) = match &self.report {
-            Effect::Execution(r) => {
+            Effect::Execution(r, permit) => {
+                let available = r.instance_sha.is_none() || permit.is_some();
                 ensure!(!same && r.operation==op && tx.execute(
-                    "INSERT INTO effect_evidence SELECT ?,?,?,?, ?,?,1,NULL,unixepoch()
+                    "INSERT INTO effect_evidence SELECT ?,?,?,?, ?,?,?,NULL,unixepoch()
                      WHERE NOT EXISTS(SELECT 1 FROM effect_evidence WHERE source_sha=?5 OR operation=?1)",
-                    params![op,self.revision+1,command,r.terminal,r.source_sha,self.digest])?==1,
+                    params![op,self.revision+1,command,r.terminal,r.source_sha,self.digest,available])?==1,
                     "execution_evidence_conflict");
+                if !available {
+                    return Ok((
+                        json!({"experiment":e,"operation":op,"terminal":r.terminal,
+                        "reconciliation":"unresolved","reason":"cessation_without_authorization",
+                        "report_sha":self.digest}),
+                        true,
+                    ));
+                }
                 // Schema 1100 could close a pre-offer assignment with a method
                 // still held. Preserve that prior disposition and only append
                 // the new availability evidence in this case.
@@ -431,7 +444,7 @@ impl Evidence {
                         &r.terminal,
                     )?;
                 }
-                crate::admission::release_execution(tx, op, &self.digest)?;
+                crate::admission::release_execution(tx, op, &self.digest, permit.as_deref())?;
                 return Ok((
                     json!({"experiment":e,"operation":op,"terminal":r.terminal,
                     "reconciliation":"resolved","report_sha":self.digest}),

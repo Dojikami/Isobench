@@ -56,13 +56,29 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
     });
     selected.reverse();
     let mut reports = BTreeMap::new();
+    let mut applicability = BTreeMap::new();
     for row in &mut selected {
         let id = text(&row["evaluation"])?.to_owned();
         if !reports.contains_key(&id) {
             let report = assessment::read(s, e, &id)?;
+            // A missing finding does not identify the scope. Use the verified
+            // approval and preserved boundary, leaving report/1 bytes intact.
+            for a in array(&report["inputs"]["attempts"])? {
+                let applies = match text(&report["approval"]["scope"])? {
+                    "attempts" => true,
+                    "submission" => a["boundary"] == "submission",
+                    _ => bail!("invalid task scope"),
+                };
+                applicability.insert((id.clone(), text(&a["target"])?.to_owned()), applies);
+            }
             reports.insert(id.clone(),json!({"method_sha":report["method_sha"],"qualification":report["qualification"],
                 "scope":report["approval"]["scope"],"limitations":report["approval"]["limitations"],"report_sha":row["report_sha"]}));
         }
+        row["applicable"] = json!(
+            applicability
+                .get(&(id.clone(), text(&row["target"])?.to_owned()))
+                .context("unbound work target")?
+        );
         let revision = row
             .as_object_mut()
             .unwrap()
@@ -86,7 +102,7 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
         |r| r.get(0),
     )?;
     Ok(
-        json!({"verdict_rule":"complete_criteria/1","workload_revision":preview,"runs":runs,"reports":reports,"results":selected,
+        json!({"verdict_rule":"complete_criteria/2","workload_revision":preview,"runs":runs,"reports":reports,"results":selected,
         "tasks":rows("SELECT t.* FROM planned_tasks t JOIN executions x ON x.id=t.run WHERE x.experiment=? ORDER BY t.rowid")?,
         "attempts":rows("SELECT t.*,a.target FROM attempts t JOIN executions x ON x.id=t.run
             LEFT JOIN assessment_targets a USING(run,task,number) WHERE x.experiment=? ORDER BY t.rowid")?,
@@ -174,12 +190,19 @@ pub(super) fn reduce(data: &Value, rule: &Rule, format: &Format) -> Result<Value
         planned.entry(text(&run["planned"])?).or_default().push(run);
     }
     // Only already sealed M14 snapshots use the earlier fail-first rule.
-    let complete_criteria = match data.get("verdict_rule") {
-        None => false,
-        Some(rule) if rule == "complete_criteria/1" => true,
+    let (complete_criteria, scoped) = match data.get("verdict_rule") {
+        None => (false, false),
+        Some(rule) if rule == "complete_criteria/1" => (true, false),
+        Some(rule) if rule == "complete_criteria/2" => (true, true),
         _ => bail!("unknown work verdict rule"),
     };
     let results = array(&data["results"])?;
+    if scoped {
+        ensure!(
+            results.iter().all(|v| v["applicable"].is_boolean()),
+            "missing applicability"
+        );
+    }
     let mut groups = vec![];
     for (plan, runs) in planned {
         let mut tasks: BTreeMap<&str, Task> = BTreeMap::new();
@@ -215,6 +238,17 @@ pub(super) fn reduce(data: &Value, rule: &Rule, format: &Format) -> Result<Value
                     .filter(matches)
                     .filter(|a| a["selected"] == 1)
                 {
+                    // Required criteria must all apply to the same target.
+                    // An absent judgment cannot establish an exclusion.
+                    if scoped
+                        && results.iter().any(|v| {
+                            v["target"] == a["target"]
+                                && rule.criteria.iter().any(|c| v["criterion"] == *c)
+                                && v["applicable"] == false
+                        })
+                    {
+                        continue;
+                    }
                     found = true;
                     let mut incomplete = false;
                     let mut failed = false;
@@ -302,7 +336,7 @@ mod tests {
         let format: Format = serde_json::from_value(
             json!({"unit":"tasks","precision":10,"scale":0,"rounding":"exact"}),
         )?;
-        let mut data = json!({"verdict_rule":"complete_criteria/1","runs":[],"tasks":[],"attempts":[],"results":[],"gaps":[]});
+        let mut data = json!({"verdict_rule":"complete_criteria/2","runs":[],"tasks":[],"attempts":[],"results":[],"gaps":[]});
         for (i, (a, b)) in pairs.iter().enumerate() {
             let run = if retry { i } else { 0 };
             if retry || i == 0 {
@@ -319,11 +353,36 @@ mod tests {
             for (criterion, verdict) in [("a", *a), ("b", *b)] {
                 if verdict != "missing" {
                     data["results"].as_array_mut().unwrap().push(json!({"target":i,"criterion":criterion,
-                        "eligible":verdict!="unsupported","verdict":if verdict=="unsupported"{"pass"}else{verdict}}));
+                        "applicable":verdict!="excluded", "eligible":!matches!(verdict,"unsupported"|"excluded"),
+                        "verdict":if verdict=="unsupported"{"pass"}else{verdict}}));
                 }
             }
         }
         Ok(reduce(&data, &rule, &format)?["groups"][0].clone())
+    }
+
+    #[test]
+    fn scope_is_an_intersection_and_does_not_mask_missing_evidence() -> Result<()> {
+        for pair in [
+            ("pass", "excluded"),
+            ("excluded", "missing"),
+            ("excluded", "unsupported"),
+        ] {
+            assert_eq!(outcome(&[pair], false)?["tasks"]["one"], "inconclusive");
+            assert_eq!(
+                outcome(&[pair, ("fail", "pass")], false)?["tasks"]["one"],
+                "fail"
+            );
+            assert_eq!(
+                outcome(&[pair, ("fail", "missing")], false)?["tasks"]["one"],
+                "inconclusive"
+            );
+            assert_eq!(
+                outcome(&[pair, ("fail", "pass"), ("pass", "pass")], true)?["count"],
+                "1"
+            );
+        }
+        Ok(())
     }
 
     #[test]

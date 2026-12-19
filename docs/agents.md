@@ -304,9 +304,11 @@ cessation for that exact identity. Its `execution.ceased/1` response
 echoes the fields and adds the SHA-256 of the protected source as
 `source_sha` and a verified `terminal`. An unconfirmed operation can report
 `completed`, `failed` or `cancelled`. An operation with a sealed result
-can only confirm `completed`. A late success closes the parent and releases
-its remaining method and guest positions. The original run outcome, submission,
-evaluation and child effects stay unchanged. Replaying the command ID returns
+can only confirm `completed`. A late success can close the parent and release
+its remaining method and guest positions. Disposable instances additionally
+require a matching [prior disposition](preservation.md#authorize-attended-retirement).
+The original run outcome, submission, evaluation and child effects stay
+unchanged. Replaying the command ID returns
 the receipt. A new command cannot reconcile the closed parent again.
 No operator-supplied status or substitution of observers is supported.
 The example adapter archive alone cannot attest guest cessation.
@@ -373,7 +375,16 @@ cannot establish remote process termination. Check the guest externally.
 
 Before planning, an operator may install a separate `observer` with `program`,
 `args` and `dependencies`. Its pinned identity is used only for explicit
-reconciliation. The [archive reader](../adapters/archive.py) takes the
+reconciliation. Route by the exact schema before resolving an instance.
+An execution status query binds a parent. The `chat.status/1` and
+`tool.status/1` queries instead bind a child operation and its offer digest.
+Use the original verified service journal for that child. If its status
+cannot be established, return the matching `chat.unknown/1` or
+`tool.unknown/1` and echo `offer_sha`. Rehearse all three protocols
+before binding. A rejection reason describes the handoff. A conflict
+after a seal still requires evidence of a completed execution.
+
+The [archive reader](../adapters/archive.py) takes the
 protected export directory and the independently collected SHA-256 inventory
 as arguments. Pin the reader and both adapters. Inventory keys are relative
 `operation/filename` paths. Keep both inputs inaccessible to workloads.

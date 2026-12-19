@@ -20,6 +20,7 @@ pub(crate) fn manifest(r: &Record) -> Result<Option<Value>> {
 }
 mod retirement;
 pub use retirement::Retirement;
+pub(crate) use retirement::disposition;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

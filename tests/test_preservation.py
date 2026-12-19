@@ -144,6 +144,38 @@ class Restricted(ServiceFixture):
 
 
 class Attempts(AgentFixture):
+    def test_submission_scope_failure_with_all_attempts(self):
+        from test_measurement import work
+        self.actions = ["TEST\nSELECT 1", "SUBMIT"]
+        state = self.run_policy("all")
+        self.assertEqual([a["verdict"] for a in state["assessments"]],
+                         ["inconclusive", "inconclusive", "fail"])
+        self.assertEqual(state["diagnostic_passing_tasks"], [])
+
+        def measure(schema, **fields):
+            path = self.root / "measure.json"
+            path.write_text(json.dumps(dict(schema=schema+"/1", **fields)))
+            return self.cli("experiment", "measure", self.e, path)["references"]
+
+        for unit, name in (("requests", "inference_budget"), ("calls", "tool_budget")):
+            balances = [b for b in state["balances"] if b["unit"] == unit]
+            self.assertTrue(any(b["returned"] for b in balances))
+            for b in balances:
+                self.assertEqual(b["allocated"], b["original"] - b["returned"])
+                self.assertEqual(b["available"], b["allocated"] - b["committed"] - b["consumed"])
+                if b["scope"] == self.e:
+                    for field in ("allocated", "consumed", "committed", "available"):
+                        self.assertEqual(state[name][field], b[field])
+        for name, criteria, expected in [
+            ("single", ["repair.1"], "fail"),
+            ("both", ["repair.1", "missing"], "inconclusive"),
+        ]:
+            measure("metric", metric=dict(work(criteria=criteria), name=name))
+            key = measure("compute", name=name, revision=1)["measurement"]
+            result = self.cli("experiment", "measurement", self.e, key, "--replay")
+            group, = result["output"]["groups"]
+            self.assertEqual((group["tasks"], group["count"]), ({"latest": expected}, "0"))
+
     def run_policy(self, selection, milestones=()):
         self.binding["preservation"] = dict(boundary="tool_then_submission", selection=selection,
                                              milestones=list(milestones))
@@ -162,6 +194,8 @@ class Attempts(AgentFixture):
         self.assertEqual(state["assessments"][0]["verdict"], "inconclusive")
         self.assertEqual(state["assessments"][1]["verdict"], "pass")
         self.assertEqual(len(state["credited_tasks"]), 1)
+        self.assertEqual(state["diagnostic_passing_tasks"], state["credited_tasks"])
+        self.assertIn("diagnostic", state["credited_tasks_semantics"])
         out = self.root / "copy"
         seal = self.cli("export", self.run_id, out, "--include-protected")["record_sha"]
         _, m = manifest(out)

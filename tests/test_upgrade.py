@@ -270,3 +270,37 @@ class M14InferenceUpgrade(FromM14, InferenceUpgrade):
 
 class M14ToolUpgrade(FromM14, ToolUpgrade):
     pass
+
+
+class VT4Work(Upgrade, AgentFixture):
+    source = "ISOBENCH_VT4"
+    version = "isobench 0.14.1"
+
+    def test_preserve_old_failure_interpretation_on_new_controller(self):
+        from test_measurement import work
+        self.binding["preservation"] = dict(boundary="tool_then_submission", selection="all")
+        self.actions = ["TEST\nSELECT 1", "SUBMIT"]
+        self.start()
+        self.cli(*self.run_agent)
+        self.cli(*self.resume)
+        path = self.root / "work.json"
+
+        def apply(schema, **fields):
+            path.write_text(json.dumps(dict(schema=schema+"/1", **fields)))
+            return self.cli("experiment", "measure", self.e, path)["references"]
+
+        def read(key):
+            return self.cli("experiment", "measurement", self.e, key, "--replay")
+
+        apply("metric", metric=work(criteria=["repair.1"]))
+        first = apply("compute", name="credit", revision=1)["measurement"]
+        old = read(first)
+        self.assertEqual(old["output"]["groups"][0]["tasks"]["latest"], "inconclusive")
+        self.cmd[0] = str(test_inference.BIN)
+        self.assertEqual(read(first), old)
+        fresh = read(apply("compute", name="credit", revision=1)["measurement"])
+        self.assertEqual(fresh["output"]["groups"][0]["tasks"]["latest"], "fail")
+        self.assertEqual([r["applicable"] for r in fresh["input"]["data"]["results"]], [False, False, True])
+        self.assertEqual(read(first), old)
+        self.assertEqual(len(self.server.requests), 2)
+        self.cli("integrity")

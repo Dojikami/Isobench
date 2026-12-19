@@ -1,5 +1,6 @@
 """Disposable instance selection on simulated guests, with real agent calls."""
 import json
+import socket
 import test_delegation
 from test_agent import QUERY
 from test_runtime import Resident, AgentFixture
@@ -35,6 +36,162 @@ class Instances(Resident, AgentFixture):
     def bind(self, run, key):
         self.binding["instance"] = dict(run=run, instance_sha=key)
         self.profile.write_text(json.dumps(self.binding))
+
+    def discovery_fault(self, error, phase, gets):
+        # Windows can take about two seconds to return ECONNREFUSED.
+        limit = 900 if gets else 5000
+        self.binding["inference"]["timeout_ms"] = limit
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        self.cli(*self.run_agent)
+        self.cli(*self.resume)
+        state = self.show()
+        self.assertEqual(self.server.paths, ["/v1/models"] * gets)
+        self.assertFalse(self.server.requests)
+        call, = state["inference_calls"]
+        self.assertEqual(call["allocation"], "returned")
+        self.assertEqual(state["inference_budget"]["committed"], 0)
+        self.assertEqual(state["inference_budget"]["consumed"], 0)
+        self.assertEqual(state["tool_budget"]["consumed"], 1)
+        root = self.journal / call["operation"]
+        self.assertEqual({f.name for f in root.iterdir()}, {"assign", "trace"})
+        events = json.loads((root/"trace").read_bytes())["events"]
+        faults = [e for e in events if e["phase"] == "discovery_error"]
+        self.assertEqual([e["status"] for e in faults],
+                         [dict(phase=phase, error=error, attempt=i+1) for i in range(max(gets, 1))])
+        self.assertEqual(events[0]["status"], limit)
+        self.assertLess(events[-1]["elapsed_us"], (limit+500)*1000)
+        parent = state["operations"][0]["id"]
+        raw = (self.home / "supervisor" / (parent + ".log")).read_bytes()
+        frames = []
+        while raw:
+            n = int.from_bytes(raw[:4], "big")
+            frames.append(json.loads(raw[4:4+n]))
+            raw = raw[4+n:]
+        self.assertEqual(sum(f["event"] == "call_intent" for f in frames), 1)
+        self.assertEqual(frames[-1]["data"]["diagnostic"]["phase"], "discovery")
+        self.assertEqual(frames[-1]["data"]["failure"], "unconfirmed")
+        self.cli("integrity")
+
+    def test_actual_discovery_timeout(self):
+        self.server.accept.clear()
+        self.discovery_fault("TimeoutError", "headers", 2)
+
+    def test_stalled_discovery_recovered_once_before_activation(self):
+        self.binding["inference"]["timeout_ms"] = 1600
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        self.server.accept.clear()
+        client = self.background(*self.run_agent)
+        self.assertTrue(self.server.discovered.wait(8))
+        self.server.discovered.clear()
+        self.assertTrue(self.server.discovered.wait(4))
+        self.server.accept.set()
+        self.assertEqual(client.wait(15), 0)
+        state = self.show()
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.server.paths.count("/v1/models"), 3)
+        self.assertEqual(state["inference_budget"]["consumed"], 2)
+        call = state["inference_calls"][0]
+        trace = json.loads((self.journal / call["operation"] / "trace").read_bytes())
+        phases = [e["phase"] for e in trace["events"]]
+        for phase in ("discovery_retry", "activated", "post_start"):
+            self.assertEqual(phases.count(phase), 1)
+        self.assertLess(phases.index("discovery_retry"), phases.index("activated"))
+
+    def test_permitted_cancellation_does_not_settle_child(self):
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        self.server.release.clear()
+        client = self.background(*self.run_agent)
+        self.assertTrue(self.server.post.wait(10))
+        self.cli("experiment", "cancel", self.e)
+        self.server.release.set()
+        self.assertEqual(client.wait(10), 0)
+        before = self.show()
+        op = before["operations"][0]
+        self.cli("authorize-retirement", self.run_id, "--instance-sha", "1"*64,
+                 "--reject", "cancelled")
+        fact = dict(schema="execution.ceased/1", operation=op["id"], assignment=op["assignment"],
+                    request_sha=op["request_sha"], ownership=1, run=self.run_id, terminal="cancelled",
+                    source_sha="6"*64, instance_sha="1"*64)
+        self.report.write_text(json.dumps(fact))
+        self.cli("experiment", "reconcile", self.e, op["id"])
+        state = self.show()
+        self.assertEqual(state["inference_budget"]["committed"], 1)
+        self.assertEqual(state["inference_calls"][0]["slot"], "held")
+        self.assertEqual([r["kind"] for r in state["reservations"] if not r["released_by"]], ["inference"])
+        for key in ("balances", "charges", "inference_calls"):
+            self.assertEqual(before[key], state[key])
+        self.cli("integrity")
+
+    def test_publication_is_required_at_authorization_and_release(self):
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        self.cli(*self.run_agent)
+        out = self.root / "copy"
+        permit = ["authorize-retirement", self.run_id, "--instance-sha", "1"*64]
+        self.assertEqual(self.show()["publications"][0]["state"], "pending")
+        self.cli(*permit, "--reject", "execution_failed", error="rejected handoff")
+        self.cli(*permit, "--export", out, error="verified publication required")
+        self.cli(*self.resume)
+        before = self.show()
+        self.cli("export", self.run_id, out, "--include-protected")
+        self.cli(*permit, "--export", out)
+        op = before["operations"][0]
+        self.report.write_text(json.dumps(dict(schema="execution.ceased/1", operation=op["id"],
+            assignment=op["assignment"], request_sha=op["request_sha"], ownership=1,
+            run=self.run_id, terminal="completed", source_sha="6"*64, instance_sha="1"*64)))
+        args = ["experiment", "reconcile", self.e, op["id"]]
+        manifest, = (self.home / "published" / self.run_id / "manifests").iterdir()
+        missing = self.root / "missing"
+        manifest.rename(missing)
+        try:
+            self.cli(*args, error="Error")
+            self.assertEqual(self.show()["reservations"], before["reservations"])
+        finally:
+            missing.rename(manifest)
+        self.cli(*args)
+        self.assertTrue(all(r["released_by"] for r in self.show()["reservations"]))
+        self.cli("integrity")
+
+    def test_actual_discovery_connection_refused(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            self.binding["inference"]["args"][4] = str(reserved.getsockname()[1])
+            self.discovery_fault("ConnectionRefusedError", "connect", 0)
+
+    def test_unauthorized_disappearance_cannot_be_relabelled(self):
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        self.cli(*self.run_agent)
+        self.cli(*self.resume)
+        before = self.show()
+        op = before["operations"][0]
+        out = self.root / "copy"
+        self.cli("export", self.run_id, out, "--include-protected")
+        fact = dict(schema="execution.ceased/1", operation=op["id"], assignment=op["assignment"],
+                    request_sha=op["request_sha"], ownership=1, run=self.run_id, terminal="completed",
+                    source_sha="6"*64, instance_sha="1"*64)
+        self.report.write_text(json.dumps(fact))
+        args = ["experiment", "reconcile", self.e, op["id"]]
+        command = args + ["--command-id", "9"*32]
+        result = self.cli(*command)
+        self.assertEqual(result, self.cli(*command))
+        self.assertEqual(result["references"]["reason"], "cessation_without_authorization")
+        self.cli(*args, error="execution_evidence_conflict")
+        self.cli("authorize-retirement", self.run_id, "--instance-sha", "1"*64, "--export", out,
+                 error="cessation_without_authorization")
+        self.stop()
+        self.serve()
+        after = self.show()
+        self.assertEqual(after["disposable_sources"][0]["disposition"], "cessation_without_authorization")
+        fact, = after["execution_evidence"]
+        self.assertEqual(fact["slot_available"], 0)
+        for field in ("charges","reservations","balances","operations","assignments","publications"):
+            self.assertEqual(before[field], after[field])
+        self.cli("experiment", "retry", self.e, self.run_id, error="retry_unavailable")
+        self.cli("integrity")
 
     def test_discovery_failure_retirement_and_measured_retry(self):
         from test_measurement import work
@@ -179,7 +336,9 @@ class Instances(Resident, AgentFixture):
                 self.report.write_text(json.dumps(bad))
                 self.cli(*args, error="invalid execution evidence")
             self.report.write_text(json.dumps(dict(fact, instance_sha=instance)))
-            self.cli(*args)
+            command = args + ["--command-id", str(n)*32]
+            self.assertEqual(self.cli(*command), self.cli(*command))
+            self.cli(*args, error="reconciliation_unavailable")
             self.assertEqual(rec, self.cli("show",run))
             self.stop()
             self.serve()

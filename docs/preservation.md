@@ -149,3 +149,19 @@ disposal and credential cleanup separately. Use the original pinned
 observer to [reconcile cessation](agents.md#disposable-instances).
 An observation of actual cessation remains independently admissible.
 A closed assignment cannot authorize disposal of the source.
+
+On disposable executions the original controller also checks the bound
+authorization at reconciliation. It verifies the authorized record prefix,
+including its execution identity, and checks the current local publication
+and receipt for a verified export. A later assessment can append to that
+record. Keep the private export and recheck it before disposal. The
+controller cannot attest its continued availability on another system.
+
+A valid cessation report without a prior decision records
+`cessation_without_authorization` with availability withheld. The operation
+stays unresolved, its positions remain held and later authorization cannot
+convert the disappearance into an approved retirement. Preserve the evidence
+for review. A missing or invalid cessation report also leaves the holds in
+place. Service effects, charges and credential retirement require their own
+evidence. An `original_controller_required` error means the binary differs
+from the one bound at dispatch. Resume with the original installation.

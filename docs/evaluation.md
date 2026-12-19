@@ -151,10 +151,12 @@ unfinished evaluations. Exploratory results remain separate.
 
 The supported rule, `latest_checked`, selects one published assessment
 per target and criterion. An inconclusive result can supersede an earlier
-pass. The original revision stays addressable. The `credited_tasks` projection
+pass. The original revision stays addressable. The `diagnostic_passing_tasks` projection
 groups passing, current, nonexploratory task judgments by planned run and
 task. Retries share this counting unit. A run-level finding never adds
-task credit. This diagnostic count can include unqualified methods.
+task credit. The compatibility field `credited_tasks` is the same diagnostic
+list. A single passing judgment suffices, including an unqualified method
+or a partial set of criteria. Neither field establishes verified work.
 For [verified work metrics](measurement.md#count-verified-work), require
 a separately authorized qualification against the selected report and method
 digests. A replacement report needs its own evidence of qualification.

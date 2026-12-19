@@ -176,6 +176,7 @@ Use `experiment show EXP` or `experiment obligations EXP`.
 | `admissions` | Operation, configuration, contract digest, review expiry, activity and plan revisions, delivery status. Issue starts pending. Verified activation records active delivery for local roles and service assignments. Finished delivery can still have unresolved effects. |
 | `reservations` | One position per operation and resource kind. A null `released_by` means held. A delegated call borrows the parent position and inherits a hold on uncertain dispatch. |
 | `balances` | One row per funding scope and unit. `original − returned = allocated = available + committed + consumed`. Only experiment rows are additive across distinct experiments in the same unit. |
+| `inference_budget`, `tool_budget` | Summaries of the experiment's request and call balances. Allocation is net of returns at that scope. Never subtract a child return again at its parent. |
 | `charges` | Unique operation, unit and billable part with maximum, verified amount, final evidence reference, actor, activity, assignment, run and funding label. |
 | `inference_budget`, `tool_budget` | Compatibility views of the request and call balances. Reported token counts can exist without a token budget. |
 

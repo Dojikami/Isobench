@@ -2,7 +2,7 @@
 use super::*;
 use rusqlite::types::ValueRef;
 
-pub(super) fn rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
+pub(crate) fn rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(sql)?;
     let fields = stmt
         .column_names()
@@ -83,6 +83,21 @@ pub fn list(db: &Connection) -> Result<Value> {
         json!({"experiments":rows(db,"SELECT id, state, CAST(revision AS TEXT) AS revision, objective FROM experiments WHERE id<>? ORDER BY rowid DESC","")?}),
     )
 }
+// Older schemas expose only their service-specific budgets. Once balances
+// exist the summary must use exactly the same net allocation and availability.
+fn budget_summary(state: &Value, key: &str, unit: &str, mut budget: Value) -> Result<Value> {
+    if let Some(rows) = state["balances"].as_array() {
+        let root = rows
+            .iter()
+            .find(|b| b["scope"] == key && b["unit"] == unit)
+            .context("missing experiment balance")?;
+        for field in ["allocated", "unit", "consumed", "committed", "available"] {
+            budget[field] = root[field].clone();
+        }
+    }
+    Ok(budget)
+}
+
 pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Value> {
     let db = &store.db;
     let key = id.as_str();
@@ -104,7 +119,9 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         )?);
         v["disposable_sources"] = json!(rows(
             db,
-            "SELECT o.run,coalesce(t.decision,'retain_source') AS disposition
+            "SELECT o.run,CASE WHEN EXISTS(SELECT 1 FROM effect_evidence e
+                WHERE e.operation=o.id AND e.slot_available=0 AND e.terminal IS NOT NULL)
+                THEN 'cessation_without_authorization' ELSE coalesce(t.decision,'retain_source') END AS disposition
             FROM operations o JOIN admissions d ON d.operation=o.id JOIN executions x ON x.id=o.run
             LEFT JOIN retirement_authorizations t ON t.run=o.run
             WHERE x.experiment=? AND d.instance_sha IS NOT NULL ORDER BY o.rowid",
@@ -146,7 +163,7 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         }
     }
     if schema >= 902 && let Some(budget)=rows(db,if schema>=1000 {
-        "SELECT allocated,unit,consumed,committed,allocated-consumed-committed AS available,
+        "SELECT
         (SELECT sum(prompt_tokens) FROM inference_details WHERE experiment=?1) AS reported_prompt_tokens,
         (SELECT sum(completion_tokens) FROM inference_details WHERE experiment=?1) AS reported_completion_tokens
         FROM balances WHERE scope=?1 AND unit='requests'"
@@ -157,7 +174,7 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
           SUM(c.prompt_tokens) AS reported_prompt_tokens,SUM(c.completion_tokens) AS reported_completion_tokens
          FROM inference_budgets b LEFT JOIN inference_calls c ON b.experiment=c.experiment
          WHERE b.experiment=? GROUP BY b.experiment"},key)?.pop() {
-        v["inference_budget"]=budget;
+        v["inference_budget"]=budget_summary(&v, key, "requests", budget)?;
         v["inference_calls"]=json!(rows(db,&format!("SELECT * FROM inference_calls WHERE experiment=? ORDER BY {ordinal}"),key)?);
         if schema >= 903 {
             let table=if schema>=907 {"effect_evidence"}else{"inference_evidence"};
@@ -168,21 +185,26 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     if schema >= 904
         && let Some(budget) = rows(
             db,
-            if schema>=1000 {"SELECT allocated,destination,unit,consumed,committed,allocated-consumed-committed AS available
-            FROM balances WHERE scope=? AND unit='calls'"}else{"SELECT b.calls AS allocated,b.destination, 'calls' AS unit,
+            if schema >= 1000 {
+                "SELECT destination FROM balances WHERE scope=? AND unit='calls'"
+            } else {
+                "SELECT b.calls AS allocated,b.destination, 'calls' AS unit,
           COUNT(*) FILTER(WHERE c.tool_allocation='consumed') AS consumed,
           COUNT(*) FILTER(WHERE c.tool_allocation IN ('reserved','unresolved')) AS committed,
           b.calls-COUNT(*) FILTER(WHERE c.tool_allocation<>'returned') AS available
          FROM tool_budgets b LEFT JOIN agent_calls c ON b.experiment=c.experiment
-         WHERE b.experiment=? GROUP BY b.experiment"},
+         WHERE b.experiment=? GROUP BY b.experiment"
+            },
             key,
         )?
         .pop()
     {
-        v["tool_budget"] = budget;
+        v["tool_budget"] = budget_summary(&v, key, "calls", budget)?;
         v["agent_calls"] = json!(rows(
             db,
-            &format!("SELECT c.*,o.actor,o.action,o.assignment,o.run FROM agent_calls c JOIN operations o ON c.operation=o.id WHERE c.experiment=? ORDER BY c.{ordinal}"),
+            &format!(
+                "SELECT c.*,o.actor,o.action,o.assignment,o.run FROM agent_calls c JOIN operations o ON c.operation=o.id WHERE c.experiment=? ORDER BY c.{ordinal}"
+            ),
             key
         )?);
         if schema >= 905 {
@@ -271,10 +293,18 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
             ("assessments","SELECT a.* FROM assessments a JOIN evaluations v ON a.evaluation=v.id WHERE v.experiment=? ORDER BY a.rowid"),
             ("result_revisions","SELECT r.* FROM result_revisions r JOIN assessments a ON r.selected=a.id JOIN evaluations v ON v.id=a.evaluation WHERE v.experiment=? ORDER BY r.rowid"),
             ("assessment_targets","SELECT t.* FROM assessment_targets t JOIN executions x ON x.id=t.run WHERE x.experiment=? ORDER BY t.rowid"),
-            ("credited_tasks","SELECT DISTINCT x.planned,a.task FROM result_revisions r JOIN assessments a ON r.selected=a.id JOIN executions x ON x.id=a.run
+            ("diagnostic_passing_tasks","SELECT DISTINCT x.planned,a.task FROM result_revisions r JOIN assessments a ON r.selected=a.id JOIN executions x ON x.id=a.run
                 WHERE x.experiment=? AND a.task IS NOT NULL AND a.verdict='pass' AND r.perspective<>'exploratory'
                 AND NOT EXISTS(SELECT 1 FROM result_revisions n WHERE n.predecessor=r.id AND n.perspective<>'exploratory') ORDER BY x.planned,a.task")
         ] { v[name]=json!(rows(db,sql,key)?); }
+        v["credited_tasks"] = v["diagnostic_passing_tasks"].clone();
+        if schema >= 1401 {
+            v["credited_tasks_semantics"] = json!("diagnostic_any_current_nonexploratory_pass");
+        } else {
+            v.as_object_mut()
+                .unwrap()
+                .remove("diagnostic_passing_tasks");
+        }
     }
     for (name,sql) in [
         ("runs","SELECT x.id AS run,x.origin AS command_id,x.planned,p.combination,p.repetition,x.predecessor,x.state,x.activity,v.id AS evaluation,v.activity AS evaluation_activity,v.target,v.outcome,v.gap

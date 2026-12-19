@@ -11,6 +11,51 @@ use std::{
 };
 use wire::{digest, hash};
 
+// These are ordered serde_json bytes, not canonical JSON. Changing a
+// fingerprint requires a new version and a reader for the original format.
+#[cfg(test)]
+#[test]
+fn legacy_bytes_and_fingerprints() -> Result<()> {
+    fn check<T: serde::de::DeserializeOwned + Serialize>(raw: &str, expected: &str) -> Result<T> {
+        let bytes = raw.trim_end_matches(['\r', '\n']).as_bytes();
+        let parsed: T = wire::decode(bytes)?;
+        assert_eq!(serde_json::to_vec(&parsed)?, bytes);
+        assert_eq!(digest(&parsed)?, expected);
+        Ok(parsed)
+    }
+    check::<Proof>(
+        include_str!("../../tests/golden/proof.json"),
+        "1dd9ce7a9a09b8388fe52f53f9dde9814b75911a3a227e811fae0f408dc4f300",
+    )?;
+    check::<stream::Event>(
+        include_str!("../../tests/golden/event.json"),
+        "4d26987e3f6628da0edf84994bfe43de3110b33ca43a2b4ba610047681bacfc2",
+    )?;
+    let record = check::<crate::record::Record>(
+        include_str!("../../tests/golden/record.json"),
+        "53fa8d9a54c999cc5479eb7f9f325808b3f2a7771ae226052be5d3fdbc59a60c",
+    )?;
+    let policy = check::<crate::evaluation::Policy>(
+        include_str!("../../tests/golden/policy.json"),
+        "d45b4e10fd3298d16656bac2bf369adc717b67741058d836b895e3437693dade",
+    )?;
+    record.verify()?;
+    assert_eq!(
+        policy.method()?,
+        "ba51ecb9d428de41d810810190b5333771bb2d2d46b25cc1808c619d624a5a82"
+    );
+    let (assignment, runtime, _) = policy.contract("input", "controller")?;
+    assert_eq!(
+        assignment,
+        "f6d48a50c0fe13f388593b9ab9c4dfb1243f5d322f81b142de3dff7191b0f38d"
+    );
+    assert_eq!(
+        runtime,
+        "32f79856c623f72a7e6f418e144da4fd0520d9a77b175a224221298cb31bf6ca"
+    );
+    Ok(())
+}
+
 mod decimal;
 mod metric;
 mod stream;

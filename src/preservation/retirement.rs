@@ -3,6 +3,87 @@ use super::*;
 use crate::governance;
 use std::path::PathBuf;
 
+fn rejection(state: &str, reason: Option<&str>) -> Result<&'static str> {
+    Ok(match (state, reason) {
+        ("cancelled", _) => "cancelled",
+        ("failed", Some("publication_failed")) => "publication_conflict",
+        ("failed", Some("restricted")) => "restricted",
+        ("failed" | "timed_out", _) => "execution_failed",
+        _ => anyhow::bail!("disposal requires a rejected handoff"),
+    })
+}
+
+// Called under the experiment writer before applying a cessation report.
+// A later assessment may have appended events to the authorized record.
+pub(crate) fn disposition(
+    store: &Store,
+    r: &Record,
+    op: &str,
+    instance: &str,
+) -> Result<Option<String>> {
+    ensure!(
+        r.definition.controller == crate::build()?,
+        "original_controller_required"
+    );
+    let (start_op, _, bound) = start(r)?;
+    ensure!(
+        start_op == op && bound == Some(instance),
+        "environment_instance_mismatch"
+    );
+    let Some(mut permit) = crate::experiment::query::rows(
+        &store.db,
+        "SELECT 'retirement/1' AS schema,t.* FROM retirement_authorizations t WHERE run=?",
+        &r.run,
+    )?
+    .pop() else {
+        return Ok(None);
+    };
+    let authorization = permit
+        .as_object_mut()
+        .unwrap()
+        .remove("authorization")
+        .unwrap();
+    ensure!(
+        permit["operation"] == op
+            && permit["instance_sha"] == instance
+            && permit["run"] == r.run
+            && authorization == digest(&permit)?,
+        "retirement_mismatch"
+    );
+    let (state, reason): (String, Option<String>) = store.db.query_row(
+        "SELECT a.state,a.reason FROM activities a JOIN operations o ON a.id=o.activity
+         WHERE o.id=? AND o.run=? AND o.action='execute'",
+        params![op, r.run],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if permit["decision"] == "verified_export" {
+        let (capture, _) = sealed(r)?.context("missing publication")?;
+        ensure!(
+            state == "completed"
+                && permit["receipt"] == capture.receipt()?
+                && permit["destination_sha"]
+                    .as_str()
+                    .is_some_and(crate::catalog::sha),
+            "retirement_mismatch"
+        );
+        verify(store, r)?;
+    } else {
+        ensure!(
+            permit["decision"] == "rejected_disposal"
+                && permit["reason"] == rejection(&state, reason.as_deref())?,
+            "retirement_mismatch"
+        );
+    }
+    let mut prefix = r.clone();
+    while prefix.log.len() >= 2 {
+        if permit["record_sha"] == digest(&prefix)? && !prefix.verify()?.running() {
+            return Ok(Some(digest(&permit)?));
+        }
+        prefix.log.pop();
+    }
+    anyhow::bail!("retirement_mismatch")
+}
+
 #[derive(clap::Args, Serialize, Deserialize)]
 pub struct Retirement {
     run: String,
@@ -27,10 +108,16 @@ impl Retirement {
         );
         let (op, _, instance) = start(&r)?;
         ensure!(
-            instance == Some(self.instance_sha.as_str())
-                && r.definition.controller == crate::build()?,
+            instance == Some(self.instance_sha.as_str()),
             "environment_instance_mismatch"
         );
+        ensure!(
+            r.definition.controller == crate::build()?,
+            "original_controller_required"
+        );
+        ensure!(!store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM effect_evidence WHERE operation=? AND slot_available=0)",
+            [op], |row| row.get::<_,bool>(0))?, "cessation_without_authorization");
         let (state, reason): (String, Option<String>) = store.db.query_row(
             "SELECT a.state,a.reason FROM operations o JOIN activities a ON a.id=o.activity
              JOIN admissions d ON d.operation=o.id WHERE o.id=? AND o.run=? AND d.instance_sha=?
@@ -58,13 +145,7 @@ impl Retirement {
                 )
             }
             (None, Some(reject)) => {
-                let expected = match (state.as_str(), reason.as_deref()) {
-                    ("cancelled", _) => "cancelled",
-                    ("failed", Some("publication_failed")) => "publication_conflict",
-                    ("failed", Some("restricted")) => "restricted",
-                    ("failed" | "timed_out", _) => "execution_failed",
-                    _ => anyhow::bail!("disposal requires a rejected handoff"),
-                };
+                let expected = rejection(&state, reason.as_deref())?;
                 ensure!(reject == expected, "incorrect rejection reason");
                 ("rejected_disposal", None, None)
             }

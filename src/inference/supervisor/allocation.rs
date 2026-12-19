@@ -22,6 +22,7 @@ struct Work<'a> {
     authority: Authority,
     end: Instant,
     started: Instant,
+    phase: &'static str,
 }
 
 impl Work<'_> {
@@ -55,6 +56,7 @@ impl Work<'_> {
         let mut message = json!({"scope":self.scope,"request":request,"admitted_at":admitted});
         let mut generated = false;
         for seq in 1..=65 {
+            self.phase = "workload";
             self.check()?;
             let begin = self.elapsed();
             let deadline = (Instant::now() + Duration::from_secs(10)).min(self.end);
@@ -101,13 +103,19 @@ impl Work<'_> {
             )?;
             let reserved = self.elapsed();
             let protocol = if tool { "tool" } else { "chat" };
-            let discovery = (Instant::now() + Duration::from_secs(10)).min(self.end);
+            self.phase = "adapter_connect";
+            let remaining = Duration::from_secs(child.expires.try_into()?).saturating_sub(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
+            );
+            let discovery = (Instant::now() + remaining.min(Duration::from_secs(10))).min(self.end);
             let (mut session, reuse, key) =
                 channels.connect(tool, self.frame[protocol].clone(), &plan, discovery, || {
                     self.check()
                 })?;
             self.check()?;
+            self.phase = "offer";
             session.send_checked(&offer, discovery, || self.check())?;
+            self.phase = if tool { "tool_accept" } else { "discovery" };
             let accepted = session.receive(discovery, || self.check())?;
             let challenge = accepted["challenge"]
                 .as_str()
@@ -133,6 +141,7 @@ impl Work<'_> {
             let lease = &self.lease;
             let data = json!({"operation":op,"offer_sha":sha,"challenge":challenge,"adapter_pid":session.id(),
                 "valid_ms":valid.as_millis(),"discovery_us":self.elapsed()-reserved});
+            self.phase = "activation";
             self.journal.admit("call_intent", data, || {
                 lease.fast()?;
                 ensure!(
@@ -145,6 +154,7 @@ impl Work<'_> {
                     || lease.fast(),
                 )
             })?;
+            self.phase = "service_reply";
             let response = session.receive(deadline, || self.check())?;
             let received = self.elapsed();
             let reuse = session.retain(reuse)?;
@@ -279,10 +289,23 @@ pub(super) fn run(
         authority,
         end,
         started: budget.started,
+        phase: "admission",
     };
+    let mut diagnostic = None;
     let result = match work.trajectory(request, budget, channels) {
         Ok(r) => r,
         Err(err) => {
+            // Retain only bounded controller categories on the private journal.
+            // Do not persist arbitrary adapter messages or change settlement.
+            let class = if err.is::<supervision::Deadline>() {
+                "deadline"
+            } else if err.is::<std::io::Error>() {
+                "io"
+            } else {
+                "unconfirmed"
+            };
+            diagnostic =
+                Some(json!({"phase":work.phase,"class":class,"elapsed_us":work.elapsed()}));
             let reason = if err.is::<supervision::Deadline>() {
                 Failure::Deadline
             } else {
@@ -294,9 +317,10 @@ pub(super) fn run(
     let local_ceased = work.harness.stop_and_wait() && budget.plan.workload_sha.is_none();
     drop(work.harness);
     let elapsed = budget.started.elapsed().as_micros();
-    work.journal.append(
-        "finished",
-        json!({"digest":digest(&result)?,"control":work.lease.progress(),"elapsed_us":elapsed,"local_ceased":local_ceased,"failure":result.get("failure")}),
-    )?;
+    let mut finish = json!({"digest":digest(&result)?,"control":work.lease.progress(),"elapsed_us":elapsed,"local_ceased":local_ceased,"failure":result.get("failure")});
+    if let Some(detail) = diagnostic {
+        finish["diagnostic"] = detail;
+    }
+    work.journal.append("finished", finish)?;
     work.journal.reply(result)
 }

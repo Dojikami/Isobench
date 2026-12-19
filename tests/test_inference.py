@@ -606,7 +606,8 @@ class TransportTiming(unittest.TestCase):
         env = adapter["handle"].__globals__
         op = "b" * 32
         model = "fixture"
-        offer = dict(operation=op, schema="chat.assign/1", max_tokens=64, model=model, parameters_sha="e"*64)
+        offer = dict(operation=op, schema="chat.assign/1", max_tokens=64, model=model, parameters_sha="e"*64,
+                     exchange=dict(issued=1, expires=31), timeout_ms=5000)
         body = adapter["encode"](dict(model=model, max_tokens=64, temperature=0, stream=False,
                                       messages=[dict(role="user", content="pass")]))
         clock = [0]
@@ -651,8 +652,11 @@ class TransportTiming(unittest.TestCase):
                 raise TimeoutError
             with patch.dict(env, exchange=fail, activate=lambda *a: a[-1](dest)), patch.object(os,"umask"):
                 with self.assertRaises(TimeoutError):
-                    adapter["handle"](adapter["encode"](dict(operation=op,schema="chat.assign/1")),
+                    adapter["handle"](adapter["encode"](dict(operation=op,schema="chat.assign/1",
+                                     exchange=dict(issued=1, expires=31), timeout_ms=5000)),
                                       "127.0.0.1",1,"fixture","model",tmp)
             events = json.loads((dest / "trace").read_bytes())["events"]
-            self.assertEqual([e["phase"] for e in events],["discovery_start","discovery_sent"])
+            self.assertEqual([e["phase"] for e in events], ["discovery_start", "discovery_sent",
+                             "discovery_error", "discovery_retry", "discovery_sent", "discovery_error"])
+            self.assertEqual(events[-1]["status"], dict(phase="headers", error="TimeoutError", attempt=2))
             self.assertFalse((dest / "dispatch_intent").exists())

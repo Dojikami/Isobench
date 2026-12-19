@@ -1,0 +1,1 @@
+{"schema":"observation/1","source":"probe","seq":"1","clock":"ticks","t_ns":"123","capture_sha":null,"event":"bytes","run":"11111111111111111111111111111111","operation":"22222222222222222222222222222222","request":"33333333333333333333333333333333","resource":null,"unit":"bytes","value":"10"}

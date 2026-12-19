@@ -286,7 +286,24 @@ pub fn release(db: &Connection, op: &str, kind: &str, evidence: &str) -> Result<
 
 // A parent may have both positions, or a historical release already on file.
 // Its cessation never establishes the availability of a child service.
-pub fn release_execution(db: &Connection, op: &str, evidence: &str) -> Result<()> {
+pub fn release_execution(
+    db: &Connection,
+    op: &str,
+    evidence: &str,
+    permit: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM admissions d JOIN operations o ON o.id=d.operation
+         WHERE d.operation=?1 AND d.instance_sha IS NOT NULL AND NOT EXISTS(
+            SELECT 1 FROM retirement_authorizations t JOIN effect_evidence e USING(operation)
+            WHERE t.operation=?1 AND t.run=o.run AND t.instance_sha=d.instance_sha
+            AND t.authorization=?2 AND e.report_sha=?3 AND e.slot_available=1))",
+            params![op, permit, evidence],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "retirement_mismatch"
+    );
     db.execute(
         "UPDATE reservations SET released_by=? WHERE operation=? AND released_by IS NULL
          AND kind IN ('method','guest')",
@@ -304,7 +321,7 @@ pub fn finish(db: &Connection, op: &str, execution_available: bool, delegated: b
         "duplicate close"
     );
     if execution_available {
-        release_execution(db, op, op)?;
+        release_execution(db, op, op, None)?;
     }
     if delegated {
         // Outstanding service positions have already moved to their children.
@@ -347,4 +364,50 @@ pub fn settle(db: &Connection, op: &str, t: &Tariff, fact: Evidence<'_>) -> Resu
             params![fact.source,op,if fact.tool{"tool"}else{"inference"}])?;
     }
     funds::finish(db, op)
+}
+
+#[test]
+fn disposable_release_requires_both_matched_facts() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE operations(id,run);
+        CREATE TABLE admissions(operation,instance_sha);
+        CREATE TABLE retirement_authorizations(operation,run,instance_sha,authorization);
+        CREATE TABLE effect_evidence(operation,report_sha,slot_available);
+        CREATE TABLE reservations(operation,kind,released_by);
+        INSERT INTO operations VALUES('op','run');
+        INSERT INTO admissions VALUES('op','guest');
+        INSERT INTO reservations VALUES('op','method',NULL),('op','guest',NULL);",
+    )?;
+    let release = || release_execution(&db, "op", "report", Some("permit"));
+    assert!(release().is_err());
+    db.execute("INSERT INTO effect_evidence VALUES('op','report',1)", [])?;
+    assert!(release().is_err());
+    for bad in [
+        ["wrong", "run", "guest", "permit"],
+        ["op", "wrong", "guest", "permit"],
+        ["op", "run", "wrong", "permit"],
+        ["op", "run", "guest", "wrong"],
+    ] {
+        db.execute("INSERT INTO retirement_authorizations VALUES(?,?,?,?)", bad)?;
+        assert!(release().is_err());
+        db.execute("DELETE FROM retirement_authorizations", [])?;
+    }
+    db.execute(
+        "INSERT INTO retirement_authorizations VALUES('op','run','guest','permit')",
+        [],
+    )?;
+    assert!(release_execution(&db, "op", "other", Some("permit")).is_err());
+    assert!(release_execution(&db, "op", "report", None).is_err());
+    let held = || {
+        db.query_row(
+            "SELECT count(*) FROM reservations WHERE released_by IS NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(held()?, 2);
+    release()?;
+    assert_eq!(held()?, 0);
+    Ok(())
 }

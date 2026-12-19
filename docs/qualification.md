@@ -115,3 +115,26 @@ The [discovery failure regression](../tests/test_instances.py) uses a
 simulated guest and a loopback service. It checks that a consumed inspection
 survives a prevented generation, rejected handoff, restart and retry. Physical
 retirement and the trustworthiness of the observer require deployment checks.
+
+## Corrective qualification
+
+Before a new deployment, exercise a refused connection, stalled headers,
+one recovered discovery and a valid reply for the wrong model. Check the
+phase trace against the supervisor reservation and activation sequence.
+Only read-only discovery can repeat. A timed-out generation remains an
+uncertain effect until a separate verified observation resolves it.
+
+Rehearse each supported rejection and its execution terminal state. Include
+a completed executor whose publication conflicted, a cancellation with
+an outstanding child, a missing authorization and a lost publication.
+Check that the pinned observer answers both service protocols from verified
+journals or returns the corresponding unknown response. Preserve a dated
+record of authorization, instance identity, export or diagnostic digests
+and inventory before disposal. Keep host cleanup receipts separately.
+
+Use a failing final submission with all tool attempts preserved. Confirm
+the fresh failure and the historical inconclusive result against the same
+evidence. Supply the pinned 0.14.1 executable in `ISOBENCH_VT4` for the
+[compatibility test](../tests/test_upgrade.py). The [golden vectors](../tests/golden)
+freeze ordered serialization bytes for existing fingerprints. These vectors
+do not establish canonical JSON compliance.
