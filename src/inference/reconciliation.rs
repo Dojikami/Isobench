@@ -68,6 +68,20 @@ struct Cessation {
     run: String,
     source_sha: String,
     terminal: String,
+    retirement: Option<Box<RetirementProof>>,
+}
+
+// A disposition authorizes teardown. Only the independently pinned observer
+// can establish that it happened under that decision, with evidence intact.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementProof {
+    authorization: String,
+    environment_sha: String,
+    session_sha: String,
+    inventory_sha: String,
+    disposed: bool,
+    credentials_retired: bool,
 }
 enum Effect {
     Execution(Cessation, Option<String>),
@@ -126,7 +140,14 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
         );
         let mut observer = Installation::status_channel(profile, pins, false)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut query = json!({"schema":"execution.status/1","operation":op,"assignment":assignment,
+        // Assessor/checker assignments have no guest, even on a workspace run.
+        let workspace = instance.is_some() && pins.session_sha.is_some();
+        let (status, ceased) = if workspace {
+            ("execution.status/2", "execution.ceased/2")
+        } else {
+            ("execution.status/1", "execution.ceased/1")
+        };
+        let mut query = json!({"schema":status,"operation":op,"assignment":assignment,
             "request_sha":request,"run":run,"ownership":1});
         if let Some(id) = &instance {
             query["instance_sha"] = json!(id);
@@ -134,14 +155,18 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
         observer.send(&query, deadline)?;
         let value = observer.receive(deadline, || Ok(()))?;
         ensure!(
-            value["schema"] != "execution.unknown/1",
+            value["schema"] != "execution.unknown/1" && value["schema"] != "execution.unknown/2",
             "execution_evidence_unavailable"
+        );
+        ensure!(
+            workspace || value.get("retirement").is_none(),
+            "invalid execution evidence"
         );
         let digest = digest(&value)?;
         let fact: Cessation =
             serde_json::from_value(value).context("invalid execution evidence")?;
         ensure!(
-            fact.schema == "execution.ceased/1"
+            fact.schema == ceased
                 && fact.run == run
                 && fact.operation == op
                 && fact.assignment == assignment
@@ -161,6 +186,23 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
             Some(id) => crate::preservation::disposition(store, &record, op, &id)?,
             None => None,
         };
+        if workspace {
+            match (&permit, &fact.retirement) {
+                // Actual cessation without a decision is recorded but cannot
+                // release capacity or be authorized retroactively.
+                (None, None) => {}
+                (Some(authorization), Some(proof)) => ensure!(
+                    proof.authorization == *authorization
+                        && Some(&proof.session_sha) == pins.session_sha.as_ref()
+                        && Some(&proof.environment_sha) == pins.environment_sha.as_ref()
+                        && crate::catalog::sha(&proof.inventory_sha)
+                        && proof.disposed
+                        && proof.credentials_retired,
+                    "retirement_mismatch"
+                ),
+                _ => anyhow::bail!("retirement_mismatch"),
+            }
+        }
         return Ok(Evidence {
             report: Effect::Execution(fact, permit),
             digest,
@@ -445,11 +487,12 @@ impl Evidence {
                     )?;
                 }
                 crate::admission::release_execution(tx, op, &self.digest, permit.as_deref())?;
-                return Ok((
-                    json!({"experiment":e,"operation":op,"terminal":r.terminal,
-                    "reconciliation":"resolved","report_sha":self.digest}),
-                    true,
-                ));
+                let mut result = json!({"experiment":e,"operation":op,"terminal":r.terminal,
+                    "reconciliation":"resolved","report_sha":self.digest});
+                if let Some(proof) = &r.retirement {
+                    result["retirement"] = json!(proof);
+                }
+                return Ok((result, true));
             }
             Effect::Available(r, _) => {
                 if !same {

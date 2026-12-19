@@ -402,7 +402,7 @@ pub async fn execute(
             reason: Failure::InvalidReply,
         }));
     };
-    let allocation = supervisor::Allocation::issue(&writer.borrow().db, r, scope, op)?;
+    let allocation = supervisor::Allocation::issue(&writer.borrow().db, r, scope, op, None)?;
     Ok(
         match dispatch(writer, install, r, op, scope, &call, &allocation).await? {
             Dispatch::Cancelled => None,

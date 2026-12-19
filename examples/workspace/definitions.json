@@ -1,0 +1,133 @@
+[
+  {
+    "schema": "definition/1",
+    "id": "workspace@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "method",
+      "operation": {
+        "name": "workspace.1",
+        "contract": "method/1",
+        "input": "workload/2"
+      },
+      "fields": {
+        "limit": {
+          "type": "integer",
+          "unit": "tokens",
+          "default": {
+            "value": 768,
+            "unit": "tokens"
+          }
+        }
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "gateway@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "engine",
+      "operations": [
+        {
+          "name": "generate",
+          "contract": "inference/1",
+          "input": "chat/1"
+        }
+      ],
+      "settings": {
+        "destination": "local-chat",
+        "model": "example-model"
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "edit@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "workload",
+      "method": "workspace@1",
+      "requires": {
+        "operations": [
+          {
+            "name": "session",
+            "contract": "agent.session/1",
+            "input": "workspace/1"
+          }
+        ]
+      },
+      "objective": "Update a one-line station report",
+      "tasks": [
+        {
+          "id": "edit",
+          "needs": [],
+          "input": {
+            "instructions": "Use the read-only SQL tool to find the latest valid sample value for station 1. Send inspect to see the schema and example rows. Choose valid=1, greatest tick, then greatest sample id. In report.txt replace unknown with the value, preserving the final LF.",
+            "initial": "latest=unknown\n"
+          },
+          "outputs": [
+            "report.txt"
+          ]
+        }
+      ],
+      "metrics": {
+        "correct": "exact-utf8/1"
+      },
+      "criteria": {
+        "comparison": "byte-for-byte"
+      },
+      "preservation": "sealed",
+      "collection": {
+        "events": true
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "query@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "tool",
+      "operations": [
+        {
+          "name": "invoke",
+          "contract": "tool/1",
+          "input": "text/1"
+        }
+      ],
+      "settings": {
+        "destination": "development-db"
+      }
+    }
+  },
+  {
+    "schema": "definition/1",
+    "id": "editor@1",
+    "provenance": {
+      "source": "synthetic",
+      "revision": "1"
+    },
+    "body": {
+      "kind": "profile",
+      "method": "workspace@1",
+      "settings": {},
+      "components": [
+        "gateway@1",
+        "query@1"
+      ]
+    }
+  }
+]

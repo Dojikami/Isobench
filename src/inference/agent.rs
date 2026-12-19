@@ -135,7 +135,13 @@ pub async fn run(
         dir.path().join("executor.wasm"),
         install.code(Role::Executor)?,
     )?;
-    let plan = supervisor::Allocation::issue(&writer.borrow().db, r, &scope, parent)?;
+    let plan = supervisor::Allocation::issue(
+        &writer.borrow().db,
+        r,
+        &scope,
+        parent,
+        install.session.clone(),
+    )?;
     let tool = &plan.tool.as_ref().context("no tool")?.destination;
     let fail = |reason| Ok(Some(Event::Failure { reason }));
     let prepared = supervisor::prepare(writer, &plan, &scope, dir.path(), install).await?;
@@ -322,6 +328,12 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         plan.parent == *parent
             && plan.run == r.run
             && plan.workload_sha == r.definition.pins.workload_sha
+            && plan
+                .runtime
+                .as_ref()
+                .map(crate::harness::Runtime::pin)
+                .transpose()?
+                == r.definition.pins.session_sha
             && plan.instance_sha
                 == tx.query_row(
                     "SELECT instance_sha FROM admissions WHERE operation=?",
@@ -590,9 +602,18 @@ pub(crate) fn show_allocation(store: &Store, e: &str, v: &mut Value) -> Result<(
             supervisor::segment(&store.root, &store.history.witnesses(), &op, &anchor, false)?;
         let cursor = segment.cursor;
         let items = segment.entries;
-        let allocation = json!({"interrupted":segment.interrupted,"operation":op,"requests":requests,"calls":calls,"revision":revision,
+        let mut allocation = json!({"interrupted":segment.interrupted,"operation":op,"requests":requests,"calls":calls,"revision":revision,
             "sequence":cursor.seq,"head":cursor.head,"last_event":items.last().context("empty segment")?["event"],
             "latest_call":items.iter().rev().find(|v|v["event"]=="reserved").map(|v|&v["data"]["offer"]["operation"])});
+        if let Some(runtime) = items[0]["data"]["allocation"].get("runtime") {
+            allocation["runtime"] = runtime.clone();
+            allocation["reported_progress"] = json!(
+                items
+                    .iter()
+                    .rev()
+                    .find_map(|v| v["data"]["progress"].as_array()?.last())
+            );
+        }
         if v["balances"].is_array() {
             project_share(&store.db, &op, v, &items)?;
             reports.push(allocation);

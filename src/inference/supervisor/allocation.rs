@@ -1,6 +1,7 @@
 //! Only this private pipe binds a workload to the assignment. Workload
 //! replies carry neither authority nor destinations, sequence selects the call.
 use super::*;
+use crate::harness::{Progress, Workspace};
 use wire::Output;
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +24,7 @@ struct Work<'a> {
     end: Instant,
     started: Instant,
     phase: &'static str,
+    progress: Progress,
 }
 
 impl Work<'_> {
@@ -46,14 +48,34 @@ impl Work<'_> {
         channels: &mut Channels,
     ) -> Result<Value> {
         self.check()?;
-        // Only this trusted host enforces wall-clock validity. Pass the
-        // checked admission time to the isolated, import-free guest.
+        // Only the supervisor can authorize the start. The legacy Wasm
+        // harness also validates its exchange against this admission time.
         let admitted = governance::now()?;
         ensure!(
             budget.plan.permits(&self.scope, admitted) && admitted < self.authority.expires,
             supervision::Deadline
         );
-        let mut message = json!({"scope":self.scope,"request":request,"admitted_at":admitted});
+        let runtime = budget.plan.runtime.clone();
+        let plan = runtime
+            .as_ref()
+            .map(|_| serde_json::from_value(request.body.clone()))
+            .transpose()?;
+        let workspace = plan.as_ref().map(Workspace::open).transpose()?;
+        let mut message = if let (Some(ws), Some(rt)) = (&workspace, &runtime) {
+            ws.start(
+                rt,
+                &budget.plan.chat.model,
+                budget.plan.limit,
+                &budget
+                    .plan
+                    .tool
+                    .as_ref()
+                    .context("missing tool")?
+                    .destination,
+            )
+        } else {
+            json!({"scope":self.scope,"request":request,"admitted_at":admitted})
+        };
         let mut generated = false;
         for seq in 1..=65 {
             self.phase = "workload";
@@ -62,11 +84,26 @@ impl Work<'_> {
             let deadline = (Instant::now() + Duration::from_secs(10)).min(self.end);
             self.harness
                 .send_checked(&message, deadline, || self.lease.check())?;
-            let reply = self.harness.receive(deadline, || self.check())?;
-            self.check()?;
+            let reply = loop {
+                let value = self.harness.receive(deadline, || self.check())?;
+                self.check()?;
+                if runtime.is_none() || value["schema"] != "agent.progress/1" {
+                    break value;
+                }
+                self.progress.observe(&value, self.elapsed())?;
+            };
             ensure!(reply["seq"] == seq, "out of order turn");
             let invoked = self.elapsed();
-            let output: Output = serde_json::from_value(reply["output"].clone())?;
+            let output = if let (Some(ws), Some(rt)) = (&workspace, &runtime) {
+                if reply["schema"] == "workspace.handoff/1" {
+                    self.phase = "handoff";
+                    ws.handoff(&reply, &budget.plan.parent, seq)?
+                } else {
+                    rt.invoke(&reply, seq, budget.plan.limit)?
+                }
+            } else {
+                serde_json::from_value(reply["output"].clone())?
+            };
             match output {
                 Output::Submission(ref sub) if generated && sub.events.is_empty() => {
                     return Ok(json!({"output":output}));
@@ -97,10 +134,9 @@ impl Work<'_> {
             let offer = call.offer(&child, &plan, &op);
             let sha = digest(&offer)?;
             budget.reserve(&offer, tool)?;
-            self.journal.append(
-                "reserved",
-                json!({"seq":seq,"offer":offer,"revision":self.authority.revision,"maximum":plan.tariff.maximum(tool)?}),
-            )?;
+            let mut reservation = json!({"seq":seq,"offer":offer,"revision":self.authority.revision,"maximum":plan.tariff.maximum(tool)?});
+            self.progress.attach(&mut reservation);
+            self.journal.append("reserved", reservation)?;
             let reserved = self.elapsed();
             let protocol = if tool { "tool" } else { "chat" };
             self.phase = "adapter_connect";
@@ -185,6 +221,9 @@ impl Work<'_> {
             }
             generated |= !tool;
             message = json!({"seq":seq,"action":call.action,"result":result.text});
+            if runtime.is_some() {
+                message["schema"] = json!("agent.result/1");
+            }
         }
         anyhow::bail!("too many calls")
     }
@@ -207,10 +246,6 @@ pub(super) fn run(
             && scope.module_sha == hash(&crate::evidence::bytes(&dir.join("executor.wasm"))?),
         "invalid workload"
     );
-    let mut journal = Journal::delegated(
-        &plan.parent,
-        &serde_json::from_value::<PathBuf>(frame["witness"].clone())?,
-    )?;
     let chat: Adapter = serde_json::from_value(frame["chat"].clone())?;
     let tool: ToolAdapter = serde_json::from_value(frame["tool"].clone())?;
     ensure!(
@@ -226,8 +261,22 @@ pub(super) fn run(
             "environment_instance_mismatch"
         );
         plan.bind_instance(&mut binding.args)?;
-        let channel = Session::start(&binding.program, &binding.args)?;
-        let ready = channel.receive(Instant::now() + Duration::from_secs(8), || contact(input))?;
+        let mut channel = Session::start(&binding.program, &binding.args)?;
+        let until = Instant::now() + Duration::from_secs(8);
+        if let Some(rt) = &plan.runtime {
+            ensure!(
+                plan.instance_sha.is_some() && !chat.persistent && !tool.persistent,
+                "session requires fresh transport"
+            );
+            rt.pin()?;
+            channel.enable_cooperative_stop();
+            channel.send_checked(
+                &json!({"schema":"workspace.open/1","session":rt}),
+                until,
+                || contact(input),
+            )?;
+        }
+        let ready = channel.receive(until, || contact(input))?;
         let mut expected = json!({"schema":"workload.ready/1","harness":binding.runtime()?,"executor":scope.module_sha});
         if let Some(id) = &plan.instance_sha {
             expected["schema"] = json!("workload.ready/2");
@@ -236,12 +285,27 @@ pub(super) fn run(
             expected["run"] = json!(plan.run);
             expected["operation"] = json!(plan.parent);
         }
+        if let Some(rt) = &plan.runtime {
+            expected["schema"] = json!("workload.ready/3");
+            expected["session_sha"] = json!(rt.pin()?);
+        }
         ensure!(ready == expected, "wrong workload");
         channel
     } else {
-        ensure!(frame["workload"].is_null(), "unbound workload");
+        ensure!(
+            frame["workload"].is_null() && plan.runtime.is_none(),
+            "unbound workload"
+        );
         Session::private("__harness", &dir)?
     };
+    // A failed deployment check is a preparation failure. The controller
+    // retains the admission and instance hold, but no allocation exists
+    // to account for an empty journal. Never start work before activation.
+    contact(input)?;
+    let mut journal = Journal::delegated(
+        &plan.parent,
+        &serde_json::from_value::<PathBuf>(frame["witness"].clone())?,
+    )?;
     let challenge = crate::id();
     journal.append("received",json!({"allocation":plan,"settings":control::settings(plan),"owner":owner,"offer":digest(frame)?,"harness_pid":harness.id(),"supervisor_pid":std::process::id()}))?;
     let accepted = json!({"challenge":challenge});
@@ -295,6 +359,7 @@ pub(super) fn run(
         end,
         started: budget.started,
         phase: "admission",
+        progress: Progress::default(),
     };
     let mut diagnostic = None;
     let result = match work.trajectory(request, budget, channels) {
@@ -319,10 +384,29 @@ pub(super) fn run(
             json!({"failure":reason})
         }
     };
-    let local_ceased = work.harness.stop_and_wait() && budget.plan.workload_sha.is_none();
+    let mut stop_sent = None;
+    if budget.plan.runtime.is_some() && result.get("failure").is_some() {
+        // No acknowledgement can release a remote hold. Bound the attempt
+        // even when the runtime is stuck or its transport is broken.
+        stop_sent = Some(
+            work.harness
+                .send(
+                    &json!({"schema":"agent.stop/1"}),
+                    Instant::now() + Duration::from_millis(40),
+                )
+                .is_ok(),
+        );
+    }
+    let transport_ceased = work.harness.stop_and_wait();
+    let local_ceased = transport_ceased && budget.plan.workload_sha.is_none();
     drop(work.harness);
     let elapsed = budget.started.elapsed().as_micros();
     let mut finish = json!({"digest":digest(&result)?,"control":work.lease.progress(),"elapsed_us":elapsed,"local_ceased":local_ceased,"failure":result.get("failure")});
+    if budget.plan.runtime.is_some() {
+        finish["transport_ceased"] = json!(transport_ceased);
+        finish["stop_sent"] = json!(stop_sent);
+    }
+    work.progress.attach(&mut finish);
     if let Some(detail) = diagnostic {
         finish["diagnostic"] = detail;
     }

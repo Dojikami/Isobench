@@ -120,6 +120,13 @@ impl Description {
                 input: "chat/1".into(),
             });
         }
+        if pins.session_sha.is_some() {
+            operations.push(Operation {
+                name: "session".into(),
+                contract: "agent.session/1".into(),
+                input: "workspace/1".into(),
+            });
+        }
         if pins.tool.is_some() {
             operations.push(Operation {
                 name: "invoke".into(),

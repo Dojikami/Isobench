@@ -11,6 +11,7 @@ pub(super) fn variable(field: &str) -> bool {
             | "pins.tool.adapter_sha"
             | "pins.tool.destination"
             | "pins.workload_sha"
+            | "pins.session_sha"
             | "pins.environment_sha"
             | "pins.roles.executor"
     ) || field.strip_prefix("config.").is_some_and(wire::id)

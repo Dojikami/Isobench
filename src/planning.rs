@@ -99,6 +99,16 @@ impl Resolution {
             profile.method
         );
         desc.supports(operation)?;
+        if desc
+            .operations
+            .iter()
+            .any(|op| op.contract == "agent.session/1")
+        {
+            ensure!(
+                w.requires.operations.iter().any(|op| op.name == "session"),
+                "workload must declare the workspace session contract"
+            );
+        }
         if let Some(load) = &profile.load {
             ensure!(
                 desc.inference.as_ref().is_some_and(|i| i.stream)

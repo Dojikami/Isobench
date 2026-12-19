@@ -21,6 +21,9 @@ impl Definition {
             p.bound(self)?;
         }
         self.plan.validate()?;
+        if self.pins.session_sha.is_some() {
+            crate::harness::Workspace::open(&self.plan)?;
+        }
         if let Some(s) = &self.selection {
             s.verify(self)?;
         } else {
@@ -329,6 +332,12 @@ impl Record {
         // service access or a retired connection profile.
         let mut expected = self.definition.pins.clone();
         if install.pins.inference.is_none() {
+            if expected.session_sha.is_some() {
+                expected.session_sha = None;
+                expected.workload_sha = None;
+                expected.environment_sha = None;
+                expected.observer_sha = None;
+            }
             expected.inference = None;
             expected.tool = None;
         }

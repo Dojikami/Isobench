@@ -27,6 +27,7 @@ struct Profile {
     inference: Option<Adapter>,
     tool: Option<ToolAdapter>,
     workload: Option<Workload>,
+    session: Option<crate::harness::Runtime>,
     observer: Option<Observer>,
     instance: Option<Instance>,
     evaluation: Option<crate::evaluation::Link>,
@@ -218,6 +219,8 @@ pub struct Pins {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<Tool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer_sha: Option<String>,
@@ -231,6 +234,14 @@ impl Pins {
         }
         if let Some(hash) = &self.observer_sha {
             ensure!(crate::catalog::sha(hash), "invalid observer pin");
+        }
+        if let Some(hash) = &self.session_sha {
+            ensure!(
+                crate::catalog::sha(hash)
+                    && self.environment_sha.is_some()
+                    && self.method != "session",
+                "session requires a disposable environment"
+            );
         }
         if let Some(hash) = &self.environment_sha {
             ensure!(
@@ -290,6 +301,7 @@ pub struct Installation {
     pub adapter: Option<Adapter>,
     pub tool: Option<ToolAdapter>,
     pub workload: Option<Workload>,
+    pub session: Option<crate::harness::Runtime>,
     instance: Option<Instance>,
     modules: BTreeMap<Role, PathBuf>,
     reviews: Vec<Link>,
@@ -371,6 +383,11 @@ impl Installation {
                 .workload
                 .as_ref()
                 .and_then(|w| w.environment_sha.clone()),
+            session_sha: profile
+                .session
+                .as_ref()
+                .map(crate::harness::Runtime::pin)
+                .transpose()?,
             workload_sha: profile.workload.as_ref().map(Workload::pin).transpose()?,
             tool: profile.tool.as_ref().map(ToolAdapter::pin).transpose()?,
             contract: profile.contract,
@@ -380,6 +397,13 @@ impl Installation {
             checker_key: profile.checker_key,
         };
         pins.validate()?;
+        if pins.session_sha.is_some() {
+            ensure!(
+                profile.tool.as_ref().is_some_and(|t| !t.persistent)
+                    && profile.inference.as_ref().is_some_and(|a| !a.persistent),
+                "session requires fresh adapters"
+            );
+        }
         ensure!(
             profile.instance.is_none() || pins.environment_sha.is_some(),
             "environment_instance_mismatch"
@@ -390,6 +414,7 @@ impl Installation {
             adapter: profile.inference,
             tool: profile.tool,
             workload: profile.workload,
+            session: profile.session,
             instance: profile.instance,
             modules,
             reviews: profile.reviews,

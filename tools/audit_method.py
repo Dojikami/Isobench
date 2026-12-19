@@ -342,6 +342,30 @@ def repair(record, sub, journal):
     return expected, [dict(task=task["id"], verdict=verdict, detail=detail)]
 
 
+def workspace(record, work, sealed):
+    """Assess the captured file independently of the runtime and its transcript."""
+    d = record["definition"]
+    for binding in (d["pins"]["session_sha"], d["pins"]["environment_sha"], work["instance_sha"]):
+        need(re.fullmatch("[0-9a-f]{64}", binding), "missing session binding")
+    need(sealed.get("capture") is not None, "workspace requires captured artifacts")
+    task, = d["plan"]["tasks"]
+    name, = task["outputs"]
+    need(not task["needs"])
+    sub = sealed["submission"]
+    item, = sub["items"]
+    file, = item["artifacts"]
+    need(type(file["bytes"]) is list and len(file["bytes"]) <= 32768)
+    data = bytes(file["bytes"])
+    text = data.decode("utf-8")
+    expected = dict(items=[dict(task=task["id"], state="produced", inputs=[],
+                                artifacts=[dict(name=name, bytes=list(data))])],
+                    events=sub["events"])
+    reference = d["key"].get("expected") if type(d["key"]) is dict else None
+    verdict = "inconclusive" if type(reference) is not str else "pass" if text == reference else "fail"
+    detail = dict(scope="exact_utf8", sha256=hashlib.sha256(data).hexdigest())
+    return expected, [dict(task=task["id"], verdict=verdict, detail=detail)]
+
+
 def verify_manifest(folder, r, sealed):
     """Derive the complete handoff from the externally pinned record."""
     c = sealed.get("capture")
@@ -455,7 +479,11 @@ def audit(folder, seal, journal=None):
     a = assessed["assessment"]
     for start, body in [(work, p), (judge, t), (check, [t, a])]:
         need(request_hash(r, start, body) == start["request_sha"], "request mismatch")
-    if p["method"] == "repair.1":
+    if p["method"] == "workspace.1":
+        need(journal is None, "workspace audit covers the sealed handoff only")
+        expected, findings = workspace(r, work, sealed)
+        scope = "sealed_workspace_and_assessment"
+    elif p["method"] == "repair.1":
         expected, findings = repair(r, sub, journal)
         scope = "journal_actions_and_development_assessment"
     elif p["method"] == "chat.1":

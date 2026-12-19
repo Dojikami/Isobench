@@ -17,6 +17,8 @@ use wire::commands::canonical;
 pub struct Allocation {
     pub(super) parent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) runtime: Option<crate::harness::Runtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workload_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) instance_sha: Option<String>,
@@ -90,7 +92,21 @@ impl Allocation {
         })
     }
 
-    pub fn issue(db: &Connection, r: &Record, scope: &Exchange, parent: &str) -> Result<Self> {
+    pub fn issue(
+        db: &Connection,
+        r: &Record,
+        scope: &Exchange,
+        parent: &str,
+        runtime: Option<crate::harness::Runtime>,
+    ) -> Result<Self> {
+        ensure!(
+            runtime
+                .as_ref()
+                .map(crate::harness::Runtime::pin)
+                .transpose()?
+                == r.definition.pins.session_sha,
+            "session binding changed"
+        );
         let chat = r
             .definition
             .pins
@@ -100,6 +116,7 @@ impl Allocation {
         let tool = r.definition.pins.tool.clone();
         Ok(Self {
             parent: parent.into(),
+            runtime,
             workload_sha: r.definition.pins.workload_sha.clone(),
             instance_sha: db.query_row(
                 "SELECT instance_sha FROM admissions WHERE operation=?",
@@ -597,6 +614,7 @@ mod tests {
         let now = governance::now()?;
         let plan = Allocation {
             parent: crate::id(),
+            runtime: None,
             workload_sha: None,
             instance_sha: None,
             installation: crate::id(),

@@ -13,6 +13,7 @@ pub(crate) fn setup() -> (tempfile::TempDir, Store, Record) {
         admission: None,
         inference: None,
         tool: None,
+        session_sha: None,
         workload_sha: None,
         environment_sha: None,
         observer_sha: None,

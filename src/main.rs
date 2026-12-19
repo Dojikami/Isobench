@@ -4,6 +4,7 @@ mod evaluation;
 mod evidence;
 mod experiment;
 mod governance;
+mod harness;
 mod identity;
 mod inference;
 mod installation;
