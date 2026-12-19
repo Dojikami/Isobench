@@ -110,11 +110,15 @@ pub(super) fn unresolved(store: &Store, key: &str) -> Result<Vec<Value>> {
             .context("missing operation")?
             .remove("run")
             .context("missing run")?;
-        op["live"] = json!(
-            op["state"] == "running"
-                && op["reconciliation"] == "pending"
-                && run.as_str().is_some_and(|id| store.running(id))
-        );
+        // Only a resident can report liveness. Preserve the historical
+        // offline view, including installations read before upgrade.
+        if store.runtime.is_some() {
+            op["live"] = json!(
+                op["state"] == "running"
+                    && op["reconciliation"] == "pending"
+                    && run.as_str().is_some_and(|id| store.running(id))
+            );
+        }
     }
     Ok(open)
 }

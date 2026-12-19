@@ -124,7 +124,8 @@ success. A receipt records acceptance only. The driver checks sealed responses,
 verified publication, allocations and original evaluations against controller state. A pending
 operation counts as a live sibling only while the resident owns the invocation
 and the driver still has the corresponding worker. A restarted writer cannot
-infer liveness from stored state.
+infer liveness from stored state. Only a resident reports `live` on
+unresolved operations. Offline reports retain their historical fields.
 
 On failure, the driver stops refilling slots and prints partial state if the
 controller remains readable. Inspect command IDs, `experiment show` and
