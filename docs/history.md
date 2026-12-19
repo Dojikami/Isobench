@@ -35,6 +35,7 @@ A missing input stays missing.
 | milestone-13 | Version 0.13.0, schema 1300. Evaluation history, verified reports and explicit result revisions. |
 | milestone-13.1 | Version 0.13.1, schema 1300. Governed cancellation of an evaluation after handoff. No migration or retroactive result selection. |
 | milestone-14 | Version 0.14.0, schema 1400. Ordered observations, metric definitions, measurement receipts and independent result qualification. |
+| milestone-14.1 | Version 0.14.1, schema 1401. Essential evidence holds, independent qualification revisions and complete-criteria work decisions. |
 
 ## Identify the historical executable
 
@@ -52,8 +53,15 @@ positions still held by the named operation.
 
 ## Admission and accounting
 
-Version 0.14.0 reads verified schema 9, 901 through 908, 1000, 1100, 1101,
-1200 and 1300 installations. The [schema 1400 migration](../src/measurement.sql)
+Version 0.14.1 reads verified schema 9, 901 through 908, 1000, 1100, 1101,
+1200, 1300 and 1400 installations. The [schema 1401 migration](../src/measurement_revision.sql)
+applies missing holds for recorded essential conflicts and broken sources.
+It preserves each original qualification as revision one with its exact proof
+and an unknown review time. A prior measurement keeps its original verdict
+rule and proof. Replay never substitutes a newer qualification. The original
+controller binding still applies to earlier executions.
+
+The [schema 1400 migration](../src/measurement.sql)
 adds collection and measurement records and grants the new actions to the
 local owner. Older runs acquire no synthetic readings, clock boundaries
 or independent qualifications. Preserve the private `measurements` directory

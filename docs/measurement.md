@@ -84,7 +84,9 @@ isobench experiment measurements EXP
 The framed command uses `measurement.apply/1` with `experiment` and `change`.
 For ingestion the change is `batch/1` with `source` and a `data` string
 containing the exact lines. During supervised work use `ingest` or a framed
-batch, gap or closure. Schedule reductions while the controller is idle.
+batch, gap or closure. To report lost continuity during execution, submit
+the replacement `source/1` with `previous` through the framed command as an
+administrator. Schedule reductions while the controller is idle.
 
 A batch contains 1–128 records, at most 128 KiB total and 4,096 bytes per
 line including delimiters. Avoid blank lines. Sequence numbers are canonical
@@ -121,9 +123,18 @@ The receipt's `batch_sha` identifies the submitted bytes. A duplicate-only
 or lost delivery creates no new batch index.
 
 The logical quota charges whole retained batches. Optional loss records gaps.
-Essential loss also blocks affected dispatch and activation, including a
-preparation still waiting to send. Preserve uncertain effects and resolve
-them through the existing lifecycle. No command clears this evidence loss.
+A contradictory payload, a continuity break or a recorded loss on an
+essential source blocks the affected experiment. The controller commits the
+hold together with the evidence, refuses new admission and activation and
+stops active work through the existing supervisor checks. The interrupted
+source determines priority even if its successor is optional. The hold
+survives restart. Preserve any unresolved effects for reconciliation.
+
+Use the coverage record to distinguish conflicts, broken continuity and
+declared gaps. Contradictions retain both payloads when storage permits.
+Optional source failures affect dependent metrics without imposing a hold.
+A temporary hole awaiting delivery does not by itself establish loss.
+No command clears an essential evidence hold.
 Protect free space separately for the database, recovery, measurement outputs
 and checkpoints. Corrupt storage or a failure to commit can prevent even a
 gap acknowledgement. Stop and recover the installation in that case.
@@ -217,8 +228,16 @@ Supply a `work` object, for example
 ```
 
 For each planned repetition, count a task once across retries if a selected
-attempt on one target passes every criterion. Preserve failed attempts,
-unattempted tasks, gaps, verdicts and limitations. Use the controller's first
+attempt on one target passes every criterion. Never combine passes on
+different targets. Without such a pass, an ineligible required judgment
+makes the task unsupported. A missing attempt record, missing verdict or
+inconclusive verdict leaves the task inconclusive even if another criterion
+failed. Failure requires a complete failure on every eligible attempt.
+Unattempted requires affirmative evidence of no attempt. New work selections
+record `complete_criteria/1`. Replay preserves the original M14 interpretation
+for older snapshots. Compute a fresh measurement to apply the corrected rule.
+
+Use the controller's first
 work activation and last required original report receipt. Include waits,
 verification and retry delays. Missing times or different controller process
 clocks suppress the rate while keeping counts. `original` selects the original
@@ -234,7 +253,19 @@ format above. The issuer must match the reviewing actor and differ from
 the approval issuer, execution and evaluation actors. Operator approval
 alone, exploratory work and built-in diagnostic judgments are insufficient.
 Qualifications expire and bind exactly one report. Reassessment cannot
-inherit a previous report's qualification. Selecting a metric never changes
+inherit a previous report's qualification.
+
+Renew an unchanged report by submitting `qualification/1` with the same
+report and method digests, a fresh reviewed proof and a new command ID.
+The controller repeats the authority and independence checks, appends a
+revision and returns its number. Redelivery of the same command returns its
+receipt. No execution or reassessment is required. Inspect `qualifications`
+in `experiment measurements EXP` for reviewer and revision history.
+New measurements select the latest revision and check its expiry at the
+cutoff. An expired revision confers no independent credit. Replay verifies
+the retained proof against the selected revision even after expiry or renewal.
+
+Selecting a metric never changes
 the [method of record or result revisions](evaluation.md).
 
 ## Verify a calculation
