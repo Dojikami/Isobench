@@ -101,9 +101,14 @@ isobench --home HOME recovery backup SET --rpo-seconds 3600 --rto-seconds 300
 isobench --home HOME recovery verify SET --receipt RECEIPT
 ```
 
-The manifest binds the installation, generation, configuration, controller,
-schema, objectives, checkpoints, journals, assignments, current obligations,
-retention and exact file inventory. `controller.blocks` stores a consistent
+The `recovery-set/2` manifest binds the installation, generation,
+configuration, controller executable digest, schema, objectives,
+checkpoints, journals, assignments, current obligations, retention and
+exact file and directory inventories. Empty directories are significant.
+For example, every imported summary requires an empty `objects/` directory.
+Verification reconstructs the recorded directories in staging. Restore
+creates only missing directories and rejects unexpected entries. The
+report counts missing directories separately from missing files. `controller.blocks` stores a consistent
 SQLite image as ordered, indexed 4 KiB blocks. `evidence.pack` concatenates
 the manifest's sorted files, including controller archives, supervisor
 journals, witnesses, access records, imports and protected evidence.
@@ -121,6 +126,16 @@ where recorded and independent checkpoints. No archived SQL or adapter
 is executed. The final database must agree with the replay.
 
 ### Rehearse and repair
+
+Retain the exact executable that created each set. Both verification and
+restoration compare its SHA-256 with the authenticated manifest before
+staging. A different executable fails even at the same version and
+database schema. There is no override. Version 0.16.1 requires a new
+set made with that build. Preserve earlier sets and their original
+executables separately. An older controller cannot restore a version 2
+set. For an interrupted restore begun with an older release, isolate the
+installation and preserve all evidence for operator review. That release
+did not fence every historical writer.
 
 `verify` performs an isolated, read-only database rehearsal, including
 SQLite and reference checks, under exclusive original session and writer
@@ -170,15 +185,23 @@ isobench --home HOME integrity
 
 Restore repeats verification before filling absent files. It rejects
 changed survivors, missing independent pins, outstanding SQLite writes,
-unexpected journals and conflicting allocations. The `recovery.pending`
-marker blocks normal opening during installation. Retry an interrupted
-fill with the identical set and approval after inspecting survivors.
-Never remove markers or damaged files to force activation. Any conflict
-requires investigation. A successful fill reopens and checks the actual
-stores and records a protected resumption decision before clearing the
-marker. No execution starts automatically. Recheck permissions and
-obligations before issuing a fresh authorized command. Reconcile each
-outstanding operation by its original identity.
+unexpected journals and conflicting allocations. Under both exclusive
+locks, the controller appends the approved intent digest to the existing
+`writer.lock` binding and syncs it before publishing `recovery.pending`.
+This prevents earlier writers that require the exact binding, including
+0.15.0, from entering after a process exit. A successful fill rechecks
+the installed stores and records a protected resumption decision before
+removing the marker and returning the same lock file to its original
+bytes. Keep the operating account and lock files protected throughout.
+
+After inspecting survivors, retry with the exact executable, set, receipt,
+approval, policy bytes and evidence, even if the process exited between
+the lock and marker updates. A partial or conflicting lock binding
+requires investigation. Never edit or replace a lock, remove a marker
+or discard damaged files to force activation. No execution starts
+automatically. Recheck permissions and obligations before issuing a fresh
+authorized command. Reconcile each outstanding operation by its original
+identity.
 
 This procedure covers local data loss with surviving ownership. It
 cannot replace a controller, mint a generation, recover an independent

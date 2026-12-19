@@ -39,6 +39,12 @@ A missing input stays missing.
 | vertical-test-4, vertical-test-4.1 | Schema 1401. Preserve the original 0.14.1 work selection and the 0.14.2 scope-aware selection separately. |
 | milestone-15 | Version 0.15.0, schema 1401. Optional service action selection, mediation reviews and adapter transport controls. |
 | milestone-16 | Version 0.16.0, schema 1401. Versioned measurement inputs, data-only imports, suffix coverage and original-owner recovery. |
+| milestone-16.1 | Version 0.16.1, schema 1401. Recovery sets bind directories and require the recorded controller. Interrupted repairs fence earlier writers through the installation lock. |
+
+Keep the exact 0.16.0 controller and original recovery sets for historical
+inspection. Version 0.16.1 can read the same operational database. Create
+and rehearse a fresh [recovery set](recovery.md) before relying on the
+new procedure. Do not use older tools on an installation under repair.
 
 No SQL upgrade is needed from 0.15.0. Keep the earlier executable for
 its pinned work. The reader accepts original inline measurements and

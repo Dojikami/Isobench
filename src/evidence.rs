@@ -93,8 +93,17 @@ pub fn bytes(path: &Path) -> Result<Vec<u8>> {
 // Inspect the same open object we read. Avoid repeated pathname lookups
 // for each protected object during replay. Never follow a final symlink.
 pub(super) fn open_file(path: &Path, limit: u64, protected: bool) -> Result<(File, u64)> {
+    open_existing(path, limit, protected, false)
+}
+
+// Recovery must retain the original lock handle while persisting a fence.
+pub(super) fn open_writer_lock(path: &Path) -> Result<File> {
+    Ok(open_existing(path, 4096, false, true)?.0)
+}
+
+fn open_existing(path: &Path, limit: u64, protected: bool, write: bool) -> Result<(File, u64)> {
     let mut options = File::options();
-    options.read(true);
+    options.read(true).write(write);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

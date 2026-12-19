@@ -24,9 +24,18 @@ pub(super) struct Item {
 }
 pub(super) type Inventory = BTreeMap<String, Item>;
 
-fn walk(base: &Path, rel: &str, paths: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+#[derive(Default)]
+struct Paths {
+    files: BTreeMap<String, PathBuf>,
+    directories: BTreeSet<String>,
+}
+
+fn walk(base: &Path, rel: &str, paths: &mut Paths) -> Result<()> {
     let dir = base.join(rel);
     preservation::directory(&dir, false)?;
+    if !rel.is_empty() {
+        paths.directories.insert(rel.to_owned());
+    }
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         ensure!(!evidence::staging(&entry)?, "pending publication");
@@ -48,23 +57,23 @@ fn walk(base: &Path, rel: &str, paths: &mut BTreeMap<String, PathBuf>) -> Result
             walk(base, &path, paths)?;
         } else {
             ensure!(entry.file_type()?.is_file(), "unexpected recovery link");
-            paths.insert(path, entry.path());
+            paths.files.insert(path, entry.path());
         }
     }
     Ok(())
 }
-fn paths(home: &Path, guard: Option<&Path>) -> Result<BTreeMap<String, PathBuf>> {
-    let mut paths = BTreeMap::new();
+fn paths(home: &Path, guard: Option<&Path>) -> Result<Paths> {
+    let mut paths = Paths::default();
     for name in LOCATIONS {
         if fs::symlink_metadata(home.join(name)).is_ok() || home.join(name).try_exists()? {
             walk(home, name, &mut paths)?;
         }
     }
     if let Some(guard) = guard {
-        let mut independent = BTreeMap::new();
+        let mut independent = Paths::default();
         walk(guard, "", &mut independent)?;
-        for (name, path) in independent {
-            paths.insert(format!("checkpoints/{name}"), path);
+        for (name, path) in independent.files {
+            paths.files.insert(format!("checkpoints/{name}"), path);
         }
     }
     Ok(paths)
@@ -85,10 +94,11 @@ fn load(path: &Path) -> Result<(Item, Vec<u8>)> {
         data,
     ))
 }
-pub(super) fn write(s: &Store, path: &Path) -> Result<Inventory> {
+pub(super) fn write(s: &Store, path: &Path) -> Result<(Inventory, BTreeSet<String>)> {
     let mut out = BufWriter::new(File::create_new(path)?);
     let mut inventory = Inventory::new();
-    for (name, path) in paths(&s.root, Some(s.history.guard()))? {
+    let paths = paths(&s.root, Some(s.history.guard()))?;
+    for (name, path) in paths.files {
         let (item, bytes) = load(&path)?;
         out.write_all(&bytes)?;
         inventory.insert(name, item);
@@ -96,8 +106,23 @@ pub(super) fn write(s: &Store, path: &Path) -> Result<Inventory> {
     out.flush()?;
     out.get_ref().sync_all()?;
     verify(path, &inventory, None)?;
-    Ok(inventory)
+    Ok((inventory, paths.directories))
 }
+// A directory can carry format semantics even if it contributes no bytes.
+// Parents precede children in the authenticated, sorted directory inventory.
+pub(super) fn stage_directories(root: &Path, directories: &BTreeSet<String>) -> Result<()> {
+    for name in directories {
+        ensure!(
+            LOCATIONS.contains(&name.split('/').next().unwrap())
+                && name.matches('/').count() < 7
+                && name.split('/').all(|k| wire::id(k) && !k.ends_with('.')),
+            "invalid recovery directory"
+        );
+        fs::create_dir(root.join(name))?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify(path: &Path, items: &Inventory, stage: Option<(&Path, &Path)>) -> Result<()> {
     let (file, size) = evidence::open_file(path, u64::MAX, false)?;
     preservation::single(&file)?;
@@ -127,7 +152,6 @@ pub(super) fn verify(path: &Path, items: &Inventory, stage: Option<(&Path, &Path
                 let dest = root.join(name);
                 // Private scratch has no authority or durability. Activation
                 // reads it back and uses normal durable publication below.
-                fs::create_dir_all(dest.parent().context("missing parent")?)?;
                 let mut file = File::create_new(&dest)?;
                 file.write_all(&bytes)?;
                 if item.protected {
@@ -181,52 +205,55 @@ impl Drop for Scratch<'_> {
         }
     }
 }
-fn install(path: &Path, bytes: &[u8], protected: bool) -> Result<()> {
-    let parent = path.parent().context("no parent")?;
-    if !parent.try_exists()? {
-        install_dir(parent)?;
-    }
-    if protected {
-        evidence::protected(path, bytes)
-    } else {
-        evidence::publish_large(path, bytes)
-    }
+pub(super) struct Missing {
+    pub files: Vec<String>,
+    pub directories: Vec<String>,
 }
-fn install_dir(path: &Path) -> Result<()> {
-    if !path.try_exists()? {
-        install_dir(path.parent().context("no parent")?)?;
-    }
-    preservation::directory(path, true)
-}
+
 pub(super) fn compare(
     home: &Path,
     guard: &Path,
     items: &Inventory,
-    missing: bool,
-) -> Result<Vec<String>> {
-    let mut absent = Vec::new();
+    directories: &BTreeSet<String>,
+    allow_missing: bool,
+) -> Result<Missing> {
     let surviving = paths(home, None)?;
-    for name in surviving.keys() {
+    ensure!(
+        surviving.directories.is_subset(directories),
+        "intervening recovery directory"
+    );
+    let mut absent = Missing {
+        files: Vec::new(),
+        directories: directories
+            .difference(&surviving.directories)
+            .cloned()
+            .collect(),
+    };
+    ensure!(
+        allow_missing || absent.directories.is_empty(),
+        "missing restored directory"
+    );
+    for name in surviving.files.keys() {
         ensure!(items.contains_key(name), "intervening evidence or journal");
     }
     for (name, item) in items {
         if name.starts_with("checkpoints/") {
             continue;
         }
-        if let Some(path) = surviving.get(name) {
+        if let Some(path) = surviving.files.get(name) {
             ensure!(load(path)?.0 == *item, "surviving object changed");
         } else {
-            ensure!(missing, "missing restored object");
-            absent.push(name.clone());
+            ensure!(allow_missing, "missing restored object");
+            absent.files.push(name.clone());
         }
     }
     // Access requests made after the backup remain in the independent
     // store. No intervening allocation witness may be omitted.
     let dir = guard.join("allocations");
     if dir.try_exists()? {
-        let mut live = BTreeMap::new();
+        let mut live = Paths::default();
         walk(&dir, "", &mut live)?;
-        for key in live.keys() {
+        for key in live.files.keys() {
             ensure!(
                 items.contains_key(&format!("checkpoints/allocations/{key}")),
                 "intervening allocation"
@@ -235,11 +262,20 @@ pub(super) fn compare(
     }
     Ok(absent)
 }
-pub(super) fn fill(stage: &Path, home: &Path, items: &Inventory, absent: &[String]) -> Result<()> {
-    for name in absent {
+pub(super) fn fill(stage: &Path, home: &Path, items: &Inventory, absent: &Missing) -> Result<()> {
+    for name in &absent.directories {
+        preservation::directory(&stage.join(name), false)?;
+        preservation::directory(&home.join(name), true)?;
+    }
+    for name in &absent.files {
         let (item, bytes) = load(&stage.join(name))?;
         ensure!(item == items[name], "staging changed");
-        install(&home.join(name), &bytes, item.protected)?;
+        let dest = home.join(name);
+        if item.protected {
+            evidence::protected(&dest, &bytes)?;
+        } else {
+            evidence::publish_large(&dest, &bytes)?;
+        }
     }
     Ok(())
 }

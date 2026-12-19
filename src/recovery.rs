@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -85,6 +86,8 @@ struct Set {
     image: image::Image,
     coverage: Value,
     inventory: pack::Inventory,
+    #[serde(default)] // Read the controller pin of legacy sets before refusing them.
+    directories: BTreeSet<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -286,10 +289,10 @@ impl Action {
             let coverage = coverage(&s)?;
             preservation::directory(&dir, true)?;
             let image = image::create(&s, &dir, base.as_deref(), base_sha)?;
-            let inventory = pack::write(&s, &dir.join("evidence.pack"))?;
+            let (inventory, directories) = pack::write(&s, &dir.join("evidence.pack"))?;
             let checkpoint = s.history.status();
             let set = Set {
-                schema: "recovery-set/1".into(),
+                schema: "recovery-set/2".into(),
                 encoding: "canonical-json/1".into(),
                 id: id(),
                 created: governance::now()?,
@@ -303,7 +306,7 @@ impl Action {
                     "original host, session, writer lock, volume keys, pinned methods, service receipts and current external resource evidence".into()
                 ],
                 database_schema: storage::version(&s.db)?,
-                rpo_seconds, rto_seconds, image, coverage, inventory,
+                rpo_seconds, rto_seconds, image, coverage, inventory, directories,
             };
             let bytes = canonical(&serde_json::to_value(&set)?)?;
             ensure!(bytes.len() <= MANIFEST_LIMIT as usize, "manifest limit");
@@ -339,22 +342,25 @@ impl Action {
             } => (dir, receipt, base, Some((approve, policy, evidence))),
             _ => unreachable!(),
         };
-        let lock = |name: &str| -> Result<File> {
-            let file = evidence::open_file(&home.join(name), 4096, false)?.0;
+        let lock = |file: File| -> Result<File> {
             preservation::single(&file)?;
             storage::publication_lock(&file, false)?;
             Ok(file)
         };
-        let _session = lock("session.lock")?;
-        let gate = lock("writer.lock")?;
+        let _session = lock(evidence::open_file(&home.join("session.lock"), 4096, false)?.0)?;
+        let mut gate = lock(evidence::open_writer_lock(&home.join("writer.lock"))?)?;
         let mut lock_bytes = Vec::new();
-        std::io::Read::read_to_end(&mut &gate, &mut lock_bytes)?;
+        gate.read_to_end(&mut lock_bytes)?;
         let owner = protected(&guard.join("owner.json"))?;
         let binding: Value = wire::decode(&owner)?;
+        let normal = canonical(&binding)?;
+        let suffix = lock_bytes
+            .strip_prefix(normal.as_slice())
+            .context("wrong installation")?;
         ensure!(
             binding["location"] == path_sha(&home)?
                 && binding["owner"] == Caller::current()?.id()
-                && canonical(&binding)? == lock_bytes,
+                && normal.len() + 64 <= 4096,
             "wrong installation"
         );
         preservation::parents(&dir)?;
@@ -376,7 +382,12 @@ impl Action {
         );
         let set: Set = wire::decode(&bytes)?;
         ensure!(
-            set.schema == "recovery-set/1"
+            set.controller == crate::build()?,
+            "recovery controller mismatch"
+        );
+        ensure!(
+            set.schema == "recovery-set/2"
+                && !set.directories.is_empty()
                 && set.encoding == "canonical-json/1"
                 && set.id == context["set"]
                 && set.configuration == hash(&owner)
@@ -430,6 +441,22 @@ impl Action {
         } else {
             None
         };
+        let intent = approval
+            .as_ref()
+            .map(|a| canonical(&json!({"receipt":key,"approval":a})))
+            .transpose()?;
+        let stamp = intent.as_deref().map(hash);
+        ensure!(
+            suffix.is_empty() || stamp.as_deref().map(str::as_bytes) == Some(suffix),
+            "different recovery pending"
+        );
+        let marked = pending.try_exists()?;
+        if marked {
+            ensure!(
+                intent.as_deref() == Some(evidence::bytes(&pending)?.as_slice()),
+                "different recovery pending"
+            );
+        }
         // Establish current authority outside the lost database before
         // materializing any data. The old root and protected store must survive.
         let through = set.image.through;
@@ -452,6 +479,7 @@ impl Action {
         let cleanup = pack::Scratch(&root, &set.inventory);
         set.image
             .restore(&dir, base.as_deref(), &root.join("controller.sqlite"))?;
+        pack::stage_directories(&root, &set.directories)?;
         pack::verify(
             &dir.join("evidence.pack"),
             &set.inventory,
@@ -464,7 +492,7 @@ impl Action {
         );
         authorize_at_home(&s, &home, &dir)?;
         ensure!(coverage(&s)? == set.coverage, "coverage mismatch");
-        let missing = pack::compare(&home, &guard, &set.inventory, true)?;
+        let missing = pack::compare(&home, &guard, &set.inventory, &set.directories, true)?;
         let db = home.join("controller.sqlite");
         let lost = !db.try_exists()?;
         for name in [
@@ -496,17 +524,19 @@ impl Action {
         let mut response = json!({"schema":"recovery-report/1","set":set.id,"checkpoint":set.checkpoint,
             "from":set.image.from,"through":through,"positions":set.coverage["positions"],"positions_sha":set.coverage["positions_sha"],
             "journals":set.coverage["journals"].as_array().unwrap().len(),"inventory":pack::summary(&set.inventory),
-            "absent_files":missing.len(),"lost_database":lost,"dispatch":false,"lost_decisions":0,
+            "absent_files":missing.files.len(),"absent_directories":missing.directories.len(),"lost_database":lost,"dispatch":false,"lost_decisions":0,
             "rpo_seconds":set.rpo_seconds,"rto_seconds":set.rto_seconds,"rpo_met":true,
             "age_seconds":governance::now()?.saturating_sub(set.created),"retention":"retain_all"});
-        if let Some(approval) = approval {
-            let intent = canonical(&json!({"receipt":key,"approval":approval}))?;
-            if pending.try_exists()? {
-                ensure!(
-                    evidence::bytes(&pending)? == intent,
-                    "different recovery pending"
-                );
-            } else {
+        if let (Some(approval), Some(intent), Some(stamp)) = (approval, intent, stamp) {
+            // All retained controllers require EXACT owner bytes on this same
+            // stable lock. Fence before publishing the marker or filling data.
+            // A crash on either side of marker publication/removal leaves
+            // only the identical approved intent eligible to finish.
+            if suffix.is_empty() {
+                gate.write_all(stamp.as_bytes())?;
+            }
+            gate.sync_all()?;
+            if !marked {
                 evidence::publish(&pending, &intent)?;
             }
             challenge(
@@ -526,15 +556,26 @@ impl Action {
                     && coverage(&final_store)? == set.coverage,
                 "installed data mismatch"
             );
-            pack::compare(&home, &guard, &set.inventory, false)?;
+            pack::compare(&home, &guard, &set.inventory, &set.directories, false)?;
             response["resumption"] = json!(challenge(
                 &final_store,
                 json!({"schema":"resumption/1","set":set.id,
                 "approval":approval,"positions_sha":set.coverage["positions_sha"]})
             )?);
+            // Do not clear a conflicting fence or shorten the owner binding.
+            gate.rewind()?;
+            let mut fenced = Vec::new();
+            gate.read_to_end(&mut fenced)?;
+            ensure!(
+                fenced.strip_prefix(normal.as_slice()) == Some(stamp.as_bytes())
+                    && evidence::bytes(&pending)? == intent,
+                "recovery fence changed"
+            );
             fs::remove_file(&pending)?;
             #[cfg(unix)]
             File::open(&home)?.sync_all()?;
+            gate.set_len(normal.len() as u64)?;
+            gate.sync_all()?;
         } else {
             response["verification"] = json!(challenge(
                 &s,

@@ -37,6 +37,14 @@ def review(cli, args, **changes):
     return ["recovery", "restore", *args, "--evidence", evidence, "--approve", check["verification"], "--policy", policy]
 
 
+def intent(restore, receipt):
+    doc = json.loads(restore[-1].read_bytes())
+    approval = {k: doc[k] for k in ("verification", "external_evidence_sha", "reason", "holds")}
+    approval["review_sha"] = sha(restore[-1])
+    return json.dumps(dict(receipt=receipt, approval=approval),
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
 def lose(home, *names):
     retained = home.parent / "survivors"
     retained.mkdir(exist_ok=True)
@@ -81,15 +89,11 @@ class Installation(unittest.TestCase):
         self.resume()
         args = backup(self.cli, self.base / "copy")
         restore = review(self.cli, args)
-        doc = json.loads(restore[-1].read_bytes())
-        approval = {k: doc[k] for k in ("verification", "external_evidence_sha", "reason", "holds")}
-        approval["review_sha"] = sha(restore[-1])
         marker = self.home / "recovery.pending"
         marker.write_bytes(b"other intent")
         self.cli("integrity", error="recovery pending")
         self.cli(*restore, error="different recovery pending")
-        marker.write_bytes(json.dumps(dict(receipt=args[-1], approval=approval),
-                                      sort_keys=True, separators=(",", ":")).encode())
+        marker.write_bytes(intent(restore, args[-1]))
         lose(self.home, "published")
         self.cli(*restore)
         self.assertFalse(marker.exists())
@@ -209,6 +213,93 @@ class Installation(unittest.TestCase):
         (dest / "objects" / "unlisted").touch()
         target.cli(*show, error="inventory mismatch")
 
+    def test_empty_portable_objects_are_authenticated_and_restored(self):
+        self.start()
+        self.resume()
+        dst = life.Lifecycle("test_missing_targets_do_not_initialize")
+        self.addCleanup(dst.doCleanups)
+        dst.setUp()
+        dst.start()
+        dst.resume()
+        checkpoint = dst.cli("integrity")
+        package = self.base / "summary"
+        to = checkpoint["installation"]
+        issued = self.cli("portable", "export", self.run_id, package, "--recipient", to, "--summary")
+        selection = [package, "--expect", issued["manifest_sha"], "--sender", issued["sender"]]
+        offline = self.cli("portable", "inspect", *selection, "--recipient", to)
+        self.assertEqual(offline["coverage"], "stage_only")
+        imported = dst.cli("portable", "import", *selection, "--origin", self.guard,
+                           "--release", issued["release"])
+        name = imported["namespace"]
+        inspect = ["portable", "show", name, "--receipt", imported["receipt"]]
+        self.assertEqual(dst.cli(*inspect), offline)
+        path = f"imports/{name}/objects"
+        objects = dst.home / path
+        self.assertEqual(list(objects.iterdir()), [])
+        request = backup(dst.cli, dst.base / "set")
+        manifest = request[0] / "recovery.json"
+        original = manifest.read_bytes()
+        doc = json.loads(original)
+        self.assertIn(path, doc["directories"])
+        doc["directories"].remove(path)
+        manifest.chmod(0o600)
+        manifest.write_bytes(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode())
+        manifest.chmod(0o400)
+        dst.cli("recovery", "verify", *request, error="untrusted recovery set")
+        manifest.chmod(0o600)
+        manifest.write_bytes(original)
+        manifest.chmod(0o400)
+        (objects / "extra").mkdir()
+        dst.cli("recovery", "verify", *request, error="intervening recovery directory")
+        (objects / "extra").rename(dst.base / "unexpected")
+        objects.rename(dst.base / "empty")
+        dst.cli(*inspect, error="inventory mismatch")
+        restore = review(dst.cli, request)
+        self.assertFalse(objects.exists())
+        repaired = dst.cli(*restore)
+        self.assertEqual((repaired["absent_files"], repaired["absent_directories"]), (0, 1))
+        self.assertEqual(dst.cli(*inspect), offline)
+        lose(dst.home, "imports", "controller.sqlite", "records", "recovery")
+        result = dst.cli(*review(dst.cli, request))
+        self.assertTrue(result["lost_database"])
+        self.assertFalse(result["dispatch"])
+        self.assertFalse(offline["authority"])
+        self.assertEqual(result["checkpoint"], checkpoint)
+        self.assertEqual(list(objects.iterdir()), [])
+        self.assertEqual(dst.cli(*inspect), offline)
+        dst.cli(*inspect[:-1], issued["release"], error="Error")
+        dst.cli("show", self.run_id, error="Error")
+        (objects / "unlisted").touch()
+        dst.cli(*inspect, error="inventory mismatch")
+
+    def test_restore_fence_survives_marker_boundaries(self):
+        self.start()
+        self.resume()
+        request = backup(self.cli, self.base / "set")
+        restore = review(self.cli, request)
+        gate = self.home / "writer.lock"
+        binding = gate.read_bytes()
+        inode = gate.stat().st_ino
+        stamp = hashlib.sha256(intent(restore, request[-1])).hexdigest().encode()
+        # Model exit after fence sync but before marker publication, or
+        # after marker removal and before the final lock truncation.
+        gate.write_bytes(binding + stamp[:16])
+        self.cli(*restore, error="different recovery pending")
+        self.assertEqual(gate.read_bytes(), binding + stamp[:16])
+        gate.write_bytes(binding + stamp)
+        self.cli("integrity", error="installation lock mismatch")
+        self.cli("recovery", "verify", *request, error="different recovery pending")
+        policy = restore[-1]
+        raw = policy.read_bytes()
+        policy.write_bytes(raw + b" ")
+        self.cli(*restore, error="different recovery pending")
+        self.assertEqual(gate.read_bytes(), binding + stamp)
+        policy.write_bytes(raw)
+        self.cli(*restore)
+        self.assertEqual(gate.read_bytes(), binding)
+        self.assertEqual(gate.stat().st_ino, inode)
+        self.cli("integrity")
+
     def test_unknown_record_is_opaque_and_summary_is_distinct(self):
         self.start()
         self.resume()
@@ -321,6 +412,29 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
     source = "ISOBENCH_M15"
     version = "isobench 0.15.0"
 
+    def test_legacy_writer_cannot_admit_work_during_recovery(self):
+        self.cmd[0] = str(service.BIN)
+        request = backup(self.cli, self.root / "set")
+        resume = review(self.cli, request)
+        gate = self.home / "writer.lock"
+        normal = gate.read_bytes()
+        marker = self.home / "recovery.pending"
+        raw = intent(resume, request[-1])
+        gate.write_bytes(normal + hashlib.sha256(raw).hexdigest().encode())
+        marker.write_bytes(raw)
+        self.cmd[0] = self.original
+        self.cli("integrity", error="installation lock mismatch")
+        self.cli("experiment", "start", self.example / "preview.json",
+                 "--key", self.example / "key.json", error="installation lock mismatch")
+        self.cli("integrity", "--finish-publication", error="installation lock mismatch")
+        self.cmd[0] = str(service.BIN)
+        self.cli(*resume)
+        self.assertEqual(gate.read_bytes(), normal)
+        self.assertFalse(marker.exists())
+        self.cmd[0] = self.original
+        self.start()
+        self.assertEqual(self.server.requests, [])
+
     def test_mediation_and_original_action_cut(self):
         self.start()
         self.cli(*self.run_agent)
@@ -365,3 +479,29 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
         for field in ("agent_calls", "charges", "reservations", "operations", "balances"):
             self.assertEqual(before[field], after[field])
         self.assertEqual(len(self.server.requests), 3)
+
+
+class PreviousRecovery(test_upgrade.Upgrade, service.ServiceFixture):
+    source = "ISOBENCH_M16"
+    version = "isobench 0.16.0"
+
+    def test_recovery_set_controller_is_pinned_in_both_directions(self):
+        self.start()
+        before = self.show()
+        old = backup(self.cli, self.root / "old")
+        approval = review(self.cli, old)
+        self.cmd[0] = str(service.BIN)
+        self.cli("recovery", "verify", *old, error="controller mismatch")
+        fresh = backup(self.cli, self.root / "new")
+        resume = review(self.cli, fresh)
+        lose(self.home, "controller.sqlite")
+        self.cli(*approval, error="controller mismatch")
+        self.cmd[0] = self.original
+        self.cli("recovery", "verify", *fresh, error="Error")
+        self.cli(*resume, error="Error")
+        self.assertFalse((self.home / "controller.sqlite").exists())
+        self.assertFalse((self.home / "recovery.pending").exists())
+        self.cmd[0] = str(service.BIN)
+        self.cli(*resume)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.show(), before)
