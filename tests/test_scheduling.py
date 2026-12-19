@@ -6,6 +6,7 @@ import runpy
 import struct
 import subprocess
 import time
+from threading import Event
 from unittest.mock import patch
 
 from test_admission import Reviewed, limit, priced
@@ -151,6 +152,45 @@ class Scheduling(Fixture):
         view = self.show()
         self.assertEqual(view["publications"][0]["state"], "conflict")
         self.assertEqual(view["runs"][1]["state"], "pending")
+
+    def test_publication_conflict_blocks_direct_refill_but_allows_sibling_finish(self):
+        self.shared(2, 3)
+        destination = self.home / "published" / self.ids[0] / "submission.json"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b"unrelated")
+        # Hold an accepted sibling across the other run's failed publication.
+        gate = Event()
+        self.server.gates = {1: gate}
+        sibling = self.background(*self.step(1))
+        try:
+            self.assertTrue(self.server.post.wait(8))
+            self.cli(*self.step(1), error="load_step_unavailable")
+            self.cli(*self.step(0))
+            state = self.show()
+            self.assertEqual(state["publications"][0]["state"], "conflict")
+            self.assertEqual(state["capture_gaps"][0]["reason"], "publication_failed")
+            self.assertEqual(state["runs"][1]["state"], "running")
+        finally:
+            gate.set()
+        _, err = sibling.communicate(timeout=15)
+        self.assertEqual(sibling.returncode, 0, err)
+        self.cli(*self.step(1, "finish"))
+        self.cli(*self.step(2, "finish"), error="load_step_unavailable")
+        before = self.show()
+        self.assertEqual(before["runs"][1]["outcome"], "assessed")
+        self.assertEqual(before["runs"][2]["state"], "pending")
+        paths = self.server.paths.copy()
+        refusal = subprocess.run([*self.cmd, *self.step(2)], env=self.env, capture_output=True,
+                                 text=True, timeout=15)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.server.paths, paths)
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertIn("load_interrupted", refusal.stderr)
+        self.assertEqual(destination.read_bytes(), b"unrelated")
+        after = self.show()
+        for key in ("runs", "publications", "capture_gaps", "operations", "inference_calls",
+                    "inference_budget", "charges", "balances", "reservations"):
+            self.assertEqual(after[key], before[key], key)
 
     def test_exhausted_budget_stops_next_offer(self):
         self.binding["admission"] = priced(tokens=limit(64), service_ms=limit(15000, 5000),

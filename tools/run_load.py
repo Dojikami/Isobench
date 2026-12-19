@@ -99,9 +99,14 @@ def run(command, experiment, expected):
                 finishes.add(run_id)
             check(set())
     except (ValueError, RuntimeError, subprocess.CalledProcessError):
-        state = query("show")
-        print(json.dumps(dict(partial=state["runs"], unresolved=state["unresolved_operations"],
-                              calls=state["inference_calls"])), flush=True)
+        # A lost resident can also prevent inspection. Keep the original failure.
+        try:
+            state = query("show")
+            report = dict(partial=state["runs"], unresolved=state["unresolved_operations"],
+                          calls=state["inference_calls"])
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
+            report = dict(partial=None, inspection="unavailable")
+        print(json.dumps(report), flush=True)
         raise
     return len(finishes)
 

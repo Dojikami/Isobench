@@ -519,13 +519,17 @@ fn check_load(store: &Store, e: &ExperimentId, target: &LoadStep) -> Result<()> 
         .load()?
         .context("missing load")?;
     if matches!(target, LoadStep::Offer(_)) {
+        // Execution can be completed before publication fails. Pending publication
+        // alone still belongs to a healthy sibling and must not stop new offers.
         ensure!(
             query::unresolved(store, e.as_str())?
                 .iter()
                 .all(|op| op["live"] == true)
                 && !store.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM executions WHERE experiment=?
-                  AND (predecessor IS NOT NULL OR state NOT IN ('pending','running','completed')))",
+                    "SELECT EXISTS(SELECT 1 FROM executions x WHERE x.experiment=?
+                     AND (x.predecessor IS NOT NULL OR x.state NOT IN ('pending','running','completed')
+                          OR EXISTS(SELECT 1 FROM publications WHERE run=x.id AND state='conflict')
+                          OR EXISTS(SELECT 1 FROM capture_gaps WHERE run=x.id)))",
                     [e.as_str()],
                     |r| r.get::<_, bool>(0)
                 )?,

@@ -83,13 +83,13 @@ class Corrected(Fixture):
         self.binding["evaluation"] = dict(file=str(file), approval=approval)
         self.profile.write_text(json.dumps(self.binding))
 
-    def review(self, ev):
+    def review(self, ev, **changes):
         change = dict(schema="qualification/1", evaluation=ev["id"], report_sha=ev["report_sha"],
-                      method_sha=ev["method_sha"], proof=proof("auditor"))
+                      method_sha=ev["method_sha"], proof=proof("auditor") | changes)
         self.cli("--on-behalf-of", "auditor", "experiment", "measure", self.e, self.save(change))
 
-    def original(self):
-        self.begin(eligibility="independent")
+    def original(self, eligibility="independent"):
+        self.begin(eligibility=eligibility)
         self.cli(*self.resume)
         self.window("ram", self.times())
 
@@ -104,9 +104,9 @@ class Corrected(Fixture):
         self.review(ev)
         return ev
 
-    def definition(self, rev=1, perspective="original", **kw):
+    def definition(self, rev=1, perspective="original", eligibility="independent", **kw):
         metric = super().definition(rev, **kw)
-        metric["work"].update(eligibility="independent", perspective=perspective)
+        metric["work"].update(eligibility=eligibility, perspective=perspective)
         return metric
 
     def commission(self, ev):
@@ -114,6 +114,59 @@ class Corrected(Fixture):
         return self.action("reassess", self.run_id, "--previous", ev["id"], "--target", ev["target"],
                            "--kind", "correction", "--funding", "review",
                            "--reason", "correct synthetic scoring")["references"]["evaluation"]
+
+    def test_proof_renewal_shortens_validity_without_rewriting_replay(self):
+        ev = self.original()
+        old = self.compute()
+        first = self.cut
+        self.assertEqual(self.query()["expires"], self.until)
+        command = [*self.cmd, "experiment", "measurement", self.e, first, "--replay"]
+        before = subprocess.check_output(command, env=self.env, timeout=45)
+        expires = int(time.time()) + 7
+        self.review(ev, expires=expires, limitations="short window")
+        with self.subTest(stage="superseded"):
+            self.query(error="qualification_changed")
+        fresh = self.compute(2)
+        selected, = fresh["input"]["data"]["results"]
+        self.assertEqual(selected["qualification"]["revision"], 2)
+        self.assertEqual(self.query()["expires"], expires)
+        time.sleep(max(0, expires - time.time()) + .1)
+        self.query(error="stale or unavailable")
+        self.assertFalse(self.compute(3)["output"]["covered"])
+        self.cut = first
+        self.assertGreater(old["output"]["expires"], time.time())
+        self.assertEqual(subprocess.check_output(command, env=self.env, timeout=45), before)
+        self.assertEqual(self.action("measurement", first, "--replay"), old)
+        self.assertEqual(len(self.server.requests), 1)
+        self.query(error="qualification_changed")
+
+    def test_proof_renewal_extension_and_changed_conditions_require_fresh_cut(self):
+        ev = self.original()
+        self.review(ev, expires=self.until - 100)
+        self.compute()
+        self.assertEqual(self.query()["expires"], self.until - 100)
+        self.review(ev, expires=self.until - 50)
+        with self.subTest(stage="extension"):
+            self.query(error="qualification_changed")
+        self.compute(2)
+        self.assertEqual(self.query()["expires"], self.until - 50)
+        self.review(ev, expires=self.until - 50, conditions="changed conditions")
+        with self.subTest(stage="conditions"):
+            self.query(error="qualification_changed")
+        fresh = self.compute(3)
+        result, = fresh["input"]["data"]["results"]
+        self.assertEqual(result["qualification"]["conditions"], "changed conditions")
+        self.assertEqual(self.query()["expires"], self.until - 50)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_diagnostic_cut_does_not_depend_on_proof_renewal(self):
+        ev = self.original(eligibility="diagnostic")
+        old = self.compute(eligibility="diagnostic")
+        before = self.query()
+        self.review(ev, expires=self.until - 100)
+        self.assertEqual(self.query(), before)
+        self.assertEqual(self.action("measurement", self.cut, "--replay"), old)
+        self.assertEqual(len(self.server.requests), 1)
 
     def test_commission_supersession_and_qualified_correction(self):
         ev = self.original()
@@ -139,6 +192,8 @@ class Corrected(Fixture):
         self.assertTrue(result["eligible"])
         self.assertEqual(self.query()["point"]["status"], "qualified")
         self.assertEqual(fresh["output"]["expires"], self.until)
+        self.review(ev, limitations="renewal of the unselected original")
+        self.assertEqual(self.query()["point"], fresh["output"]["points"][0])
         old_links = self.action("impact", "method", ev["method_sha"])["measurements"]
         self.assertIn(old_id, old_links)
         self.assertNotIn(self.cut, old_links)
@@ -174,9 +229,7 @@ class Corrected(Fixture):
         self.action("evaluate", revised)
         report = self.show()["evaluations"][-1]
         expires = int(time.time()) + 5
-        change = dict(schema="qualification/1", evaluation=revised, report_sha=report["report_sha"],
-                      method_sha=report["method_sha"], proof=proof("auditor") | dict(expires=expires))
-        self.cli("--on-behalf-of", "auditor", "experiment", "measure", self.e, self.save(change))
+        self.review(report, expires=expires)
         old = self.compute(perspective="retrospective")
         self.assertEqual(self.query()["expires"], expires)
         time.sleep(max(0, expires - time.time()) + .1)

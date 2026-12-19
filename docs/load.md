@@ -127,8 +127,15 @@ and the driver still has the corresponding worker. A restarted writer cannot
 infer liveness from stored state. Only a resident reports `live` on
 unresolved operations. Offline reports retain their historical fields.
 
+After a publication conflict or a recorded capture gap, the controller
+rejects new load offers for the experiment with `load_interrupted`.
+Pending publication alone does not block offers. An accepted sibling can
+still finish its work.
+
 On failure, the driver stops refilling slots and prints partial state if the
-controller remains readable. Inspect command IDs, `experiment show` and
+controller remains readable. If inspection fails, it reports `partial: null`
+and `inspection: unavailable` and retains the original command error.
+Inspect command IDs, `experiment show` and
 `experiment obligations`. The driver cannot renew an expired grant, settle
 a hold or retry a POST. Already accepted commands can finish after an error
 or client loss. Cancel the experiment explicitly to stop further execution.
@@ -237,6 +244,13 @@ history, changed source coverage, essential capture loss, expiry,
 superseding judgments and known defects in a selected method invalidate
 current use. Commissioning a correction is enough to flag that method
 wherever it was used. The scope of an unrelated review stays private.
+
+For an independent range, a newer proof revision for any selected
+evaluation makes the whole cut stale (`qualification_changed`), even if
+the renewal extends validity or only changes conditions. Compute a fresh
+cut with a higher metric revision to use the new proof. This requires no
+new inference request. Renewals for unselected evaluations and diagnostic
+profiles do not trigger this check. Replay keeps the original proof.
 
 Review the affected records with `experiment impact`. After a corrected
 evaluation is complete, obtain independent qualification for the exact

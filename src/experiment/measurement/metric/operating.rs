@@ -73,17 +73,35 @@ pub(crate) fn range(
 ) -> Result<Value> {
     let result = super::read(s, e, id, true, None)?;
     let output = &result["output"];
+    let data = &result["input"]["data"];
     let now = governance::now()?;
     ensure!(
         output["schema"] == CURRENT
             && array(&result["coverage_changed_since_cutoff"])?.is_empty()
-            && limitations(s, e, &result["input"]["data"])?.is_empty()
+            && limitations(s, e, data)?.is_empty()
             && result["input"]["computed_at"]
                 .as_i64()
                 .is_some_and(|t| t <= now)
             && output["expires"].as_i64().is_some_and(|t| now < t),
         "stale or unavailable operating range"
     );
+    // Replay verifies the pinned proof. Only current use also requires that
+    // each proof contributing to this independent cut is still the latest.
+    if data["points"][0]["load"]["eligibility"] == "independent" {
+        let mut newer = s.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM evaluation_qualifications WHERE evaluation=? AND revision>?)",
+        )?;
+        for row in array(&data["results"])? {
+            if let Some(revision) = row["qualification"]["revision"].as_i64() {
+                let superseded: bool =
+                    newer.query_row(params![text(&row["evaluation"])?, revision], |r| r.get(0))?;
+                ensure!(
+                    !superseded,
+                    "stale or unavailable operating range: qualification_changed"
+                );
+            }
+        }
+    }
     let point = array(&output["points"])?
         .iter()
         .find(|p| {
