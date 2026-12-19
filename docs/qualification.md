@@ -70,3 +70,48 @@ parallel execution of a particular pair of requests.
   Wall time outside a service exchange includes process startup, transport,
   supervision and storage. It cannot be attributed entirely to controller
   CPU time. Keep optional instrumentation and deliberate delays visible.
+
+## Qualify a preserved run through measurement and retirement
+
+Use a private experiment with a single disposable position. Choose a task
+whose intermediate tool results and final submission can be checked
+independently. Establish whether the assessment covers development examples
+or held-out inputs. Record the counting unit and the approved evidence for
+each metric before dispatch.
+
+1. Pin the [deployment and observer](agents.md#disposable-instances). Rehearse
+   both a completed export and a rejected handoff with no published submission.
+   An observer that requires a successful assessment cannot attest every
+   cessation. A replacement observer cannot resolve an existing assignment.
+2. Bind a fresh instance and run one executor step. Preserve the command ID.
+   Interrupt the writer while publication is pending. After restart compare
+   the receipt, operation, seal, attempted boundaries and service journals
+   before resuming. Verify that each selected object matches its own source.
+3. Check the [protected export](preservation.md#protect-and-verify-a-copy)
+   against the controller digest and the independently collected service
+   journals. Join the instance receipt to the admission, supervisor allocation,
+   record and manifest. Remove one object, substitute a manifest and withhold a
+   journal response in separate test copies. Keep the originals intact.
+4. Request [attended retirement](preservation.md#authorize-attended-retirement).
+   Check the decision against the exact run, instance and record. Confirm
+   that authorization alone leaves the reservations held. After external
+   disposal, verify ownership, cessation, credential removal and inventory.
+   Reconcile twice with one command ID. Only the held positions of that
+   execution should gain the observer report as their release reference.
+5. [Reassess](evaluation.md#issue-a-separate-evaluation) after disposal.
+   Compare the input digest and attempt targets. Require fresh assessment
+   and checker operations, unchanged workload and service call counts,
+   immutable prior reports and linked revisions. Check a repeat before
+   and after its own qualification. Renew a proof after expiry and replay
+   the earlier measurements at their original cutoffs.
+6. Retry under the same plan on a fresh instance. Count a passing task
+   once across both runs. Compare [measurements](measurement.md) with an
+   independent reduction of the preserved bytes. Delay one sequence past
+   closure, repeat one delivery, then contradict a separate optional copy.
+   Check the incomplete, complete and invalid results and replay each.
+   Withhold a rate across unrelated process clocks.
+
+The [discovery failure regression](../tests/test_instances.py) uses a
+simulated guest and a loopback service. It checks that a consumed inspection
+survives a prevented generation, rejected handoff, restart and retry. Physical
+retirement and the trustworthiness of the observer require deployment checks.

@@ -9,7 +9,7 @@ class Instances(Resident, AgentFixture):
     guest = test_delegation.Delegated.guest
     pin_observer = test_delegation.Delegated.pin_observer
 
-    def setup_instances(self, mismatch=False):
+    def setup_instances(self, mismatch=False, repetitions=2):
         self.guest()
         environment = "d"*64
         self.binding["workload"]["environment_sha"] = environment
@@ -30,11 +30,80 @@ class Instances(Resident, AgentFixture):
                 "print(*sys.argv[-3:],file=f); f.close(); "
                 "sys.argv=sys.argv[2:-3]; runpy.run_path(sys.argv[0],run_name='__main__')"
             ), str(self.routes)]
-        self.start(2)
+        self.start(repetitions)
 
     def bind(self, run, key):
         self.binding["instance"] = dict(run=run, instance_sha=key)
         self.profile.write_text(json.dumps(self.binding))
+
+    def test_discovery_failure_retirement_and_measured_retry(self):
+        from test_measurement import work
+
+        self.binding["preservation"] = dict(boundary="tool_then_submission", selection="all")
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        model = self.server.model
+        self.server.model = "unavailable"
+        self.cli(*self.run_agent)
+        self.cli(*self.resume)
+        self.assertEqual(self.server.paths, ["/v1/models"])
+        before = self.show()
+        self.assertEqual(before["runs"][0]["outcome"], "inconclusive")
+        self.assertEqual(before["capture_gaps"][0]["boundary"], "submission")
+        self.assertEqual(before["tool_budget"]["consumed"], 1)
+        self.assertEqual(before["inference_calls"][0]["allocation"], "returned")
+        self.assertEqual(before["publications"], [])
+        self.cli("export", self.run_id, self.root / "partial", "--include-protected",
+                 error="submission not published")
+        permit = self.cli("authorize-retirement", self.run_id, "--instance-sha", "1"*64,
+                          "--reject", "execution_failed")
+        self.assertIsNone(permit["receipt"])
+        parent = before["operations"][0]
+        reconcile = ["experiment", "reconcile", self.e, parent["id"]]
+        retry = ["experiment", "retry", self.e, self.run_id]
+        self.report.write_text(json.dumps({"schema": "execution.unknown/1"}))
+        self.stop()
+        self.serve()
+        self.cli(*reconcile, error="execution_evidence_unavailable")
+        self.cli(*retry, error="retry_unavailable")
+        self.assertEqual(self.show()["reservations"], before["reservations"])
+        fact = dict(schema="execution.ceased/1", operation=parent["id"], assignment=parent["assignment"],
+                    request_sha=parent["request_sha"], ownership=1, run=self.run_id, terminal="failed",
+                    source_sha="7"*64, instance_sha="1"*64)
+        self.report.write_text(json.dumps(fact))
+        self.cli(*reconcile)
+        closed = self.show()
+        self.assertTrue(all(r["released_by"] for r in closed["reservations"]))
+        for field in ("runs", "attempts", "capture_gaps", "charges", "balances"):
+            self.assertEqual(closed[field], before[field])
+
+        def measure(schema, **fields):
+            path = self.root / "measure.json"
+            path.write_text(json.dumps(dict(schema=schema+"/1", **fields)))
+            return self.cli("experiment", "measure", self.e, path)["references"]
+
+        def replay(key):
+            result = self.cli("experiment", "measurement", self.e, key, "--replay")
+            group, = result["output"]["groups"]
+            return group
+
+        measure("metric", metric=work(criteria=["repair.1"]))
+        first = measure("compute", name="credit", revision=1)["measurement"]
+        original = replay(first)
+        self.assertEqual(original["tasks"], {"latest": "inconclusive"})
+        self.server.model = model
+        run = self.cli(*retry)["references"]["run"]
+        self.bind(run, "1"*64)
+        self.cli(*self.run_agent, error="environment_instance_used")
+        self.bind(run, "2"*64)
+        self.cli(*self.run_agent)
+        self.cli(*self.resume)
+        latest = replay(measure("compute", name="credit", revision=1)["measurement"])
+        self.assertEqual((latest["count"], latest["status"], latest["rate"]), ("1", "diagnostic", None))
+        self.assertEqual(replay(first), original)
+        self.assertEqual(self.show()["capture_gaps"], before["capture_gaps"])
+        self.assertEqual(len(self.server.requests), 2)
+        self.cli("integrity")
 
     def test_successive_environments_and_retry(self):
         self.setup_instances()

@@ -118,6 +118,20 @@ class Evaluations(unittest.TestCase):
         review(second, False, report_sha=first["report_sha"])
         review(second, True)
         self.assertEqual(compute()[1]["count"], "2")
+        # A separately qualified passing retry supplies another target for
+        # each task, while both runs share one planned repetition.
+        retry = self.action("retry", self.run)["references"]["run"]
+        self.action("resume")
+        after = self.show()
+        third, = [ev for ev in after["evaluations"] if ev["source_run"] == retry]
+        self.assertNotEqual(third["target"], second["target"])
+        review(third, True)
+        latest, group = compute()
+        self.assertEqual(group["count"], "2")
+        rows = self.action("measurement", latest, "--replay")["input"]["data"]["results"]
+        self.assertEqual({r["evaluation"] for r in rows}, {second["id"], third["id"]})
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(r["eligible"] and r["verdict"] == "pass" for r in rows))
         self.assertEqual(self.action("measurement", key, "--replay")["output"]["groups"], [approved])
 
     def test_renew_expired_qualification_keeps_measurement_cutoffs(self):
