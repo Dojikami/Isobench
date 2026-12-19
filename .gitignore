@@ -3,3 +3,5 @@
 .isobench/
 __pycache__/
 *.pyc
+.isobench-*/
+.control-*/

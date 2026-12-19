@@ -13,6 +13,7 @@ use std::{
 };
 use wire::{commands::canonical, hash};
 
+mod replay;
 mod rows;
 mod watch;
 use rows::{Dirty, Index, snapshot};
@@ -28,6 +29,9 @@ pub enum Access<'a> {
     Snapshot,
     /// Isolated data and archive, original identity and external checkpoints.
     Staged(&'a Path),
+    /// Verify an older copy against the start of a longer staged history.
+    /// Only the completed target may be used to inspect or approve recovery.
+    Prefix(&'a Path),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,7 +58,7 @@ struct Binding {
     location: String,
     checkpoint_store: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Change {
     key: String,
@@ -84,6 +88,7 @@ struct Entry {
     changes: Vec<Change>,
 }
 pub struct History {
+    pub(crate) live: Option<crate::storage::Live>,
     actor: String,
     checks: std::cell::RefCell<Vec<String>>,
     dirty: Arc<Mutex<Dirty>>,
@@ -103,6 +108,9 @@ fn fingerprint(v: &Value) -> Result<String> {
 
 impl History {
     pub fn check_session(&mut self, db: &Connection) -> Result<()> {
+        if let Some(live) = &self.live {
+            live.validate(None)?;
+        }
         if let Some((version, watch)) = &mut self.watch {
             ensure!(
                 *version
@@ -201,6 +209,9 @@ impl History {
         self.seq + 1
     }
     pub fn access(&self, decision: &Value) -> Result<String> {
+        if let Some(live) = &self.live {
+            live.validate(None)?;
+        }
         let bytes = canonical(&json!({"schema":"access/1","nonce":id(),
             "source":self.owner(),"destination":self.binding.installation,
             "generation":self.binding.generation,"head":self.head,"decision":decision}))?;
@@ -247,22 +258,6 @@ impl History {
             })
             .collect()
     }
-    fn verify_lock(&self, mut file: &fs::File, fresh: bool) -> Result<()> {
-        use std::io::{Read, Seek, Write};
-        let expected = canonical(&serde_json::to_value(&self.binding)?)?;
-        if fresh {
-            file.write_all(&expected)?;
-            file.sync_all()?;
-            file.rewind()?;
-        }
-        let mut bytes = vec![];
-        file.take(4096).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes == expected,
-            "outcome_unknown: installation lock mismatch"
-        );
-        Ok(())
-    }
     pub fn owner(&self) -> &str {
         &self.binding.owner
     }
@@ -274,26 +269,22 @@ impl History {
         "generation":self.binding.generation,"sequence":seq.to_string(),"digest":digest})
     }
 
-    pub fn open(db: &Connection, root: &Path, access: Access<'_>) -> Result<Self> {
-        let fresh = matches!(access, Access::Initialize(_) | Access::Resident(_, true));
-        let caller = Caller::current()?;
-        let home = if let Access::Staged(home) = access {
-            home
-        } else {
-            root
-        };
-        let location = hash(home.to_str().context("non UTF-8 home")?.as_bytes());
-        let guard = std::env::var_os("ISOBENCH_CHECKPOINTS")
+    pub(crate) fn checkpoints(root: &Path) -> PathBuf {
+        std::env::var_os("ISOBENCH_CHECKPOINTS")
             .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("checkpoints"));
-        let archive = root.join("recovery");
+            .unwrap_or_else(|| root.join("checkpoints"))
+    }
+    fn binding(home: &Path, guard: &Path, fresh: bool) -> Result<Binding> {
+        let caller = Caller::current()?;
+        let location = hash(home.to_str().context("non UTF-8 home")?.as_bytes());
         let binding_file = guard.join("owner.json");
         if fresh {
+            let archive = home.join("recovery");
             ensure!(
                 !archive.exists() && !binding_file.exists(),
                 "outcome_unknown: existing installation"
             );
-            fs::create_dir_all(&guard)?;
+            fs::create_dir_all(guard)?;
             fs::create_dir(&archive)?;
             let b = Binding {
                 schema: "owner/3".into(),
@@ -310,34 +301,18 @@ impl History {
                 ),
             };
             ensure!(
-                fs::symlink_metadata(&guard)?.is_dir() && fs::read_dir(&guard)?.next().is_none(),
+                fs::symlink_metadata(guard)?.is_dir() && fs::read_dir(guard)?.next().is_none(),
                 "checkpoint directory must be empty"
             );
             evidence::protected(&binding_file, &canonical(&serde_json::to_value(b)?)?)?;
             fs::create_dir(guard.join("access"))?;
         }
-        ensure!(
-            fs::symlink_metadata(&guard)?.is_dir() && fs::symlink_metadata(&archive)?.is_dir(),
-            "invalid integrity store"
-        );
-        ensure!(
-            binding_file.metadata()?.permissions().readonly(),
-            "unprotected owner record"
-        );
-        if fresh || matches!(access, Access::Resident(..)) {
-            fs::create_dir_all(guard.join("allocations"))?;
-        }
-        let watch = if matches!(access, Access::Resident(..)) {
-            Some((
-                db.pragma_query_value(None, "data_version", |row| row.get(0))?,
-                watch::Watch::new(&archive, &guard)?,
-            ))
-        } else {
-            None
-        };
-        let binding: Binding = wire::decode(&evidence::bytes(&binding_file)?)?;
+        crate::preservation::parents(&binding_file)?;
+        let raw = evidence::read_file(&binding_file, 4096, true)?;
+        let binding: Binding = wire::decode(&raw)?;
         ensure!(
             binding.schema == "owner/3"
+                && canonical(&serde_json::to_value(&binding)?)? == raw
                 && fs::symlink_metadata(guard.join("access"))?.is_dir()
                 && binding.owner == caller.id()
                 && binding.location == location
@@ -352,8 +327,39 @@ impl History {
                 && binding.generation == "1",
             "owner or installation mismatch"
         );
+        Ok(binding)
+    }
+    pub(crate) fn owner_bytes(home: &Path, guard: &Path, fresh: bool) -> Result<Vec<u8>> {
+        canonical(&serde_json::to_value(Self::binding(home, guard, fresh)?)?)
+    }
+    pub fn open(db: &Connection, root: &Path, access: Access<'_>) -> Result<Self> {
+        let fresh = matches!(access, Access::Initialize(_) | Access::Resident(_, true));
+        let home = if let Access::Staged(home) | Access::Prefix(home) = access {
+            home
+        } else {
+            root
+        };
+        let guard = Self::checkpoints(root);
+        let archive = root.join("recovery");
+        ensure!(
+            fs::symlink_metadata(&archive)?.is_dir(),
+            "invalid integrity store"
+        );
+        let binding = Self::binding(home, &guard, false)?;
+        if fresh || matches!(access, Access::Resident(..)) {
+            fs::create_dir_all(guard.join("allocations"))?;
+        }
+        let watch = if matches!(access, Access::Resident(..)) {
+            Some((
+                db.pragma_query_value(None, "data_version", |row| row.get(0))?,
+                watch::Watch::new(&archive, &guard)?,
+            ))
+        } else {
+            None
+        };
         let head = hash(&canonical(&serde_json::to_value(&binding)?)?);
         let mut h = Self {
+            live: None,
             actor: "local".into(),
             checks: Default::default(),
             dirty: Default::default(),
@@ -372,8 +378,13 @@ impl History {
             | Access::Verify(f)
             | Access::Inspect(f)
             | Access::Abandon(f, _)
-            | Access::Finish(f) => h.verify_lock(f, fresh)?,
-            Access::Snapshot | Access::Staged(_) => (),
+            | Access::Finish(f) => crate::storage::locks::verify_gate(
+                root,
+                &h.guard,
+                &canonical(&serde_json::to_value(&h.binding)?)?,
+                f,
+            )?,
+            Access::Snapshot | Access::Staged(_) | Access::Prefix(_) => (),
         }
         // Hook notifications are hints. Re-read final rows inside the
         // transaction, including after a statement or savepoint rollback.
@@ -426,27 +437,8 @@ impl History {
             let bytes: Vec<u8> = r.get(1)?;
             let sha: String = r.get(2)?;
             ensure!(seq == h.seq + 1 && hash(&bytes) == sha, "history gap");
-            let entry: Entry = serde_json::from_slice(&bytes)?;
-            ensure!(
-                matches!(
-                    entry.schema.as_str(),
-                    "recovery/2" | "recovery/3" | "recovery/4"
-                ) && entry.sequence == seq.to_string()
-                    && entry.previous == h.head
-                    && entry.installation == h.binding.installation
-                    && entry.generation == h.binding.generation
-                    && entry.caller == h.owner()
-                    && wire::id(&entry.actor),
-                "audit mismatch"
-            );
-            h.verify_checks(&entry, &mut verified)?;
-            if entry.abandoned.is_some() {
-                ensure!(
-                    canonical(&serde_json::to_value(&entry)?)? == bytes,
-                    "noncanonical abandonment"
-                );
-            }
-            let staged = matches!(access, Access::Staged(_));
+            let entry = h.decode_entry(seq, &bytes, &mut verified)?;
+            let staged = matches!(access, Access::Staged(_) | Access::Prefix(_));
             let mut changes = entry.changes;
             for c in &mut changes {
                 ensure!(
@@ -524,6 +516,11 @@ impl History {
             };
             ensure!(matches, "authority reference mismatch");
         }
+        if matches!(access, Access::Prefix(_)) {
+            // Supervisor files and store inventories cover the target, not
+            // necessarily this prefix. Check them on the final staged open.
+            return Ok(h);
+        }
         crate::inference::supervisor::verify_all(db, root, &h.witnesses())?;
         // Check for extra objects (including a later intent or checkpoint) before
         // writing anything. A valid prefix alone cannot authorize a repair.
@@ -547,6 +544,34 @@ impl History {
         }
         h.inventory(None)?;
         Ok(h)
+    }
+    fn decode_entry(
+        &self,
+        seq: i64,
+        bytes: &[u8],
+        verified: &mut BTreeMap<String, String>,
+    ) -> Result<Entry> {
+        let entry: Entry = serde_json::from_slice(bytes)?;
+        ensure!(
+            matches!(
+                entry.schema.as_str(),
+                "recovery/2" | "recovery/3" | "recovery/4"
+            ) && entry.sequence == seq.to_string()
+                && entry.previous == self.head
+                && entry.installation == self.binding.installation
+                && entry.generation == self.binding.generation
+                && entry.caller == self.owner()
+                && wire::id(&entry.actor),
+            "audit mismatch"
+        );
+        self.verify_checks(&entry, verified)?;
+        if entry.abandoned.is_some() {
+            ensure!(
+                canonical(&serde_json::to_value(&entry)?)? == bytes,
+                "noncanonical abandonment"
+            );
+        }
+        Ok(entry)
     }
     fn verify_checks(&self, entry: &Entry, verified: &mut BTreeMap<String, String>) -> Result<()> {
         if let Some(ref digest) = entry.abandoned {
@@ -670,7 +695,7 @@ impl History {
                 let name = item.file_name();
                 let name = name.to_str().context("invalid inventory")?;
                 if external
-                    && (matches!(name, "access" | "owner.json")
+                    && (matches!(name, "access" | "owner.json" | "control")
                         || (name == "allocations" && item.file_type()?.is_dir()))
                 {
                     continue;
@@ -695,7 +720,9 @@ impl History {
     }
 
     fn guard_count(&self) -> Result<usize> {
-        Ok(count(&self.guard)? - usize::from(self.witnesses().is_dir()))
+        Ok(count(&self.guard)?
+            - usize::from(self.witnesses().is_dir())
+            - usize::from(self.guard.join("control").try_exists()?))
     }
     fn inventory(&self, pending: Option<Publication>) -> Result<()> {
         let n = self.seq as usize;
@@ -812,14 +839,8 @@ impl History {
         // A create-only pin in the independent store authenticates the exact
         // candidate. Neither this intent nor the local marker proves commit.
         let expected = canonical(&self.checkpoint_for(seq, abandoned.unwrap_or(&sha)))?;
-        let gate = fs::File::options().read(true).write(true).open(
-            self.archive
-                .parent()
-                .context("missing installation")?
-                .join("writer.lock"),
-        )?;
-        crate::storage::publication_lock(&gate, false)?;
-        self.verify_lock(&gate, false)?;
+        let live = self.live.as_ref().context("no writer ownership")?;
+        let _gate = live.publish()?;
         let finish = || -> Result<()> {
             let pin = self.intent(seq);
             if abandoned.is_none() {

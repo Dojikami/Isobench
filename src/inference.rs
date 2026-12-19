@@ -181,14 +181,14 @@ pub fn supervisor_lock(store: &Store) -> Result<Option<File>> {
     if store.runtime.is_some() {
         return Ok(None);
     }
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(store.root.join("inference.lock"))?;
-    file.try_lock().context("inference_in_progress")?;
-    Ok(Some(file))
+    Ok(Some(
+        store
+            .history
+            .live
+            .as_ref()
+            .context("no writer ownership")?
+            .supervisor()?,
+    ))
 }
 
 pub(crate) fn allowed(store: &Store, op: &str, active: bool) -> Result<bool> {

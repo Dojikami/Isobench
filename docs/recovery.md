@@ -108,6 +108,52 @@ with `readable=false` and opaque coverage. Unknown envelopes fail closed.
 
 ## Protect an installation
 
+### Transition to external locks
+
+Use the original account on the original host. Keep the home, its parent
+and the independent checkpoint store private and stable. The controller
+creates a sibling directory named `.isobench-` followed by the SHA-256 of
+the canonical home path in UTF-8, lowercased before hashing on Windows.
+Protect this directory separately from the home. Preserve the actual
+files in place, including their filesystem identities. Restoring a copy
+of the directory cannot re-establish ownership.
+
+1. Complete older repairs, pinned operations and incomplete publication
+   using their original releases. Quiesce every writer, resident service
+   and offline invocation. Preserve and verify the previous set with
+   its original executable and dependencies. Inspect current integrity
+   and outstanding obligations before changing the writer.
+2. On schema 1401, the first writer using this release transitions the
+   locks automatically. Use `governance init` on the existing installation
+   with the **original** home and checkpoint store. Confirm the paths and
+   existing database first because that command can also create a new
+   installation. On earlier schemas use the [upgrade procedure](history.md).
+   Read-only inspection alone leaves the old protocol intact.
+3. The controller excludes old writers through the original session and
+   publication locks, including the service gate when present. It publishes
+   a new sibling with three lock files and `binding.json`. The `control/1`
+   binding pins the owner record and file identities. An immutable copy
+   at `ISOBENCH_CHECKPOINTS/control` makes old checkpoint inventories
+   ineligible even if an older home returns. The local writer binding also
+   gains a permanent suffix. A retry can finish a transition interrupted
+   after sibling creation, independent publication or the complete suffix.
+   Keep partial, missing or conflicting bindings offline for investigation.
+4. Check the checkpoint again. Create and rehearse a new recovery set
+   before relying on the new release. Keep old binaries and verified
+   sets separately. Once transitioned, earlier controllers cannot resume
+   operation here. Never remove the control record to allow a downgrade.
+
+The external `session.lock` excludes other writers. `writer.lock` gates
+publication and reader snapshots. `inference.lock` preserves exclusion
+across service waits when the one-shot writer releases its session to
+allow control changes. Recovery acquires all three. File identity uses
+volume and file index on Windows, device, inode and creation time on
+Unix. Require stable identities, private local storage and OS locking.
+Linux requires `statx` with birth time. Unsupported filesystems fail closed.
+The default in-home checkpoint directory cannot support whole-home recovery.
+
+### Create a set
+
 1. At creation, configure an external, independently protected checkpoint
    store as described in [installation verification](experiments.md#verify-the-installation).
    Retain original account, lock files, paths, volume keys, approved
@@ -139,14 +185,14 @@ isobench --home HOME recovery backup SET --rpo-seconds 3600 --rto-seconds 300
 isobench --home HOME recovery verify SET --receipt RECEIPT
 ```
 
-The `recovery-set/2` manifest binds the installation, generation,
+The `recovery-set/3` manifest binds the installation, generation,
 configuration, controller executable digest, schema, objectives,
 checkpoints, journals, assignments, current obligations, retention and
 exact file and directory inventories. Empty directories are significant.
 For example, every imported summary requires an empty `objects/` directory.
 Verification reconstructs the recorded directories in staging. Restore
 creates only missing directories and rejects unexpected entries. The
-report counts missing directories separately from missing files. `controller.blocks` stores a consistent
+report counts missing directories separately from missing files. For a full backup, `controller.blocks` stores a consistent
 SQLite image as ordered, indexed 4 KiB blocks. `evidence.pack` concatenates
 the manifest's sorted files, including controller archives, supervisor
 journals, witnesses, access records, imports and protected evidence.
@@ -163,6 +209,48 @@ change in order, including predecessor, row fingerprints, state roots
 where recorded and independent checkpoints. No archived SQL or adapter
 is executed. The final database must agree with the replay.
 
+### Advance a snapshot with the recovery log
+
+Take a verified snapshot at sequence N. Record the returned checkpoint,
+retain the file independently and record the SHA-256 of its main file.
+After subsequent decisions, quiesce the writer and inspect the later
+checkpoint M with `integrity`. Confirm M against the independent store.
+Use its `digest` as `TARGET`. Review current access and obligations at M.
+
+```sh
+isobench --home HOME integrity --snapshot BASE
+# After subsequent work, select and verify the latest confirmed point.
+isobench --home HOME integrity
+isobench --home HOME recovery backup SET --rpo-seconds 0 --rto-seconds 300 --base BASE --base-sha SHA --replay-to TARGET
+isobench --home HOME recovery verify SET --receipt RECEIPT --base BASE
+```
+
+Supply the same `--base BASE` to restore. The manifest binds the base
+digest, size, sequence and anchor, the target checkpoint, row order
+and the complete archive inventory. There is no `controller.blocks` in
+this mode. Retain BASE separately from both the home and set. Never
+substitute a copy of a live database or discard SQLite sidecars.
+
+Backup first exercises the advancement on a private copy. Verification
+and restoration each repeat it using the packed archives and surviving
+independent pins. The verifier authenticates the schema and all prefix
+rows at N, then applies exactly N+1 through M in order. It requires the
+committed checkpoint and corresponding intent, predecessor, installation,
+generation, original authority references and before values for each
+change. An authorized abandonment advances history without applying the
+abandoned candidate. The controller binds typed values to local statements
+and rechecks the actual changes and state root before committing each
+transaction. No archive supplies executable SQL. The final staged open
+independently checks the complete history, database, row ordering, journals
+and evidence against the selected target. A failed replay has no authority.
+
+Use a current schema 1401 snapshot in WAL mode and a contiguous
+`recovery/4` suffix. Earlier formats may occur in the verified prefix.
+Take a new base after any migration. This procedure requires a protected
+set through the current confirmed head. A stale set, a later intent,
+a history gap or conflicting survivor blocks restoration. It cannot
+recover a newer point from loose logs alone or authorize rollback.
+
 ### Rehearse and repair
 
 Retain the exact executable that created each set. Both verification and
@@ -174,19 +262,26 @@ separately. For an interrupted restore begun with an older release,
 isolate the installation and preserve all evidence for operator review.
 The current executable cannot take over that repair.
 
-`verify` performs an isolated, read-only database rehearsal, including
-SQLite and reference checks, under exclusive original session and writer
-locks. No supervisor starts and no request is delivered. The independent
+`verify` performs an isolated rehearsal under the external locks. Only
+private staging receives replayed database writes. The final validation
+uses a read-only connection for SQLite and reference checks. No supervisor starts and no request is delivered. The independent
 store records access and successful verification. The report identifies
 the verified checkpoint, journal and file coverage, absent objects, open
-charges, unresolved operations, held capacity, elapsed time and a
+charges, outstanding manual obligations, unresolved operations, held
+capacity, elapsed time and a
 `verification` receipt. Keep reports and failure diagnostics externally.
 Only an exact current checkpoint is eligible. Successful verification
 therefore covers zero lost confirmed controller decisions even for a
 nonzero RPO. Backup age is reported separately. A newer intent blocks
 recovery, even within the requested loss window. The RTO result measures
-that operation only. Include human review, dependency recovery and
-restart time when planning actual downtime.
+that operation only. Record the selected range, actual replay count,
+`image_ms` (included in `isolated_ms`), `repair_ms` on repair, and total
+`elapsed_ms`. Zero uncovered time applies to confirmed controller
+decisions through the protected head. External effects can remain
+unknown. Measure service recovery separately from the failure to the
+first authorized use of the required capability, including operator
+review and dependency recovery. The controller leaves
+`service_recovery_ms` unset because it cannot observe this interval.
 
 For loss under **unchanged ownership**, preserve surviving stores first.
 Exclude all concurrent work. Rehearse again. Compare the returned
@@ -203,7 +298,7 @@ a separate UTF-8 JSON policy with these fields.
 | `schema`, `scope` | `resumption/1` and `same_host_retain_all` |
 | `verification`, `positions_sha` | Exact values from the rehearsal |
 | `external_evidence_sha` | SHA-256 of the nonempty operator inventory |
-| `holds` | Array of retained hold reference digests |
+| `holds` | Array of hold reference digests. Include all `retained_holds` from verification and any subsequent holds. |
 | `removals` | Empty array required. Any outstanding removal blocks access restoration. |
 | `reason` | Nonempty operator rationale, up to 1,024 bytes |
 
@@ -213,7 +308,8 @@ and digest but cannot establish physical occupancy or external facts.
 If additional effects cannot be bounded, new restrictions are missing,
 authority is uncertain or removal decisions conflict, **keep the
 installation offline**. Preserve the preceding verified set and all
-original records. There is no automated retirement or disposition.
+original records. Follow the [disposition and retention policy](disposition.md)
+for permanently unresolved positions and retained evidence.
 
 ```sh
 isobench --home HOME recovery restore SET --receipt RECEIPT --approve VERIFICATION --policy POLICY --evidence INVENTORY
@@ -222,18 +318,19 @@ isobench --home HOME integrity
 
 Restore repeats verification before filling absent files. It rejects
 changed survivors, missing independent pins, outstanding SQLite writes,
-unexpected journals and conflicting allocations. Under both exclusive
-locks, the controller appends the approved intent digest to the existing
-`writer.lock` binding and syncs it before publishing `recovery.pending`.
-This prevents earlier writers that require the exact binding, including
-0.15.0, from entering after a process exit. A successful fill rechecks
-the installed stores and records a protected resumption decision before
-removing the marker and returning the same lock file to its original
-bytes. Keep the operating account and lock files protected throughout.
+unexpected journals and conflicting allocations. The controller syncs
+the approved intent digest on the external publication lock first.
+If the home or its local locks were lost, reviewed repair can recreate
+them under this fence at the original path. Verification alone leaves
+them absent. Repair mirrors the fence on the local writer lock before
+publishing `recovery.pending`. It rechecks the installed stores and
+current permissions, records the protected resumption decision, removes
+the marker and then clears the local and external intent suffixes in
+that order. Both locks retain the permanent version binding.
 
-During repair, a crash can leave an unpublished file, including a
-read-only copy. The controller recognizes only regular single-link
-staging files named `.stage-` followed by 16 ASCII letters or digits.
+During replay or repair, a crash can leave private scratch directories
+and unpublished files, including read-only copies. The controller recognizes
+only regular single-link staging files named `.stage-` followed by 16 ASCII letters or digits.
 These have no authority and are left untouched. Portable directories
 retain exact inventories, so repair stages their files outside those
 directories. Backups exclude publisher scratch. Keep the installation
@@ -241,7 +338,8 @@ private and allow space for retained scratch after interruption.
 
 After inspecting survivors, retry with the exact executable, set, receipt,
 approval, policy bytes and evidence, even if the process exited between
-the lock and marker updates. A partial or conflicting lock binding
+any of the lock and marker updates. Replay restarts on a new copy of
+the same snapshot. A partial or conflicting lock binding
 requires investigation. Never edit or replace a lock, remove a marker
 or discard damaged files to force activation. No execution starts
 automatically. Recheck permissions and obligations before issuing a fresh

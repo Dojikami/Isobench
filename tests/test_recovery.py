@@ -211,7 +211,7 @@ class Installation(unittest.TestCase):
         p = subprocess.Popen([*self.cmd[:3], "serve"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             self.assertTrue(json.loads(p.stdout.readline())["ready"])
-            self.cli("recovery", "verify", *args, error="publication busy")
+            self.cli("recovery", "verify", *args, error="another writer")
         finally:
             p.kill()
             p.communicate(timeout=10)
@@ -667,6 +667,9 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
         self.assertEqual(gate.read_bytes(), normal)
         self.assertFalse(marker.exists())
         self.cmd[0] = self.original
+        self.cli("experiment", "start", self.example / "preview.json",
+                 "--key", self.example / "key.json", error="installation lock mismatch")
+        self.cmd[0] = str(service.BIN)
         self.start()
         self.assertEqual(self.server.requests, [])
 

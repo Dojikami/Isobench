@@ -17,7 +17,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -27,6 +26,8 @@ use wire::{
 };
 mod image;
 mod pack;
+#[cfg(test)]
+mod tests;
 const MANIFEST_LIMIT: u64 = 128 * 1024 * 1024;
 #[derive(clap::Subcommand, Serialize, Deserialize)]
 pub enum Action {
@@ -41,6 +42,9 @@ pub enum Action {
         base: Option<PathBuf>,
         #[arg(long, requires = "base")]
         base_sha: Option<String>,
+        /// Replay committed changes from --base through this current checkpoint digest.
+        #[arg(long, requires = "base")]
+        replay_to: Option<String>,
     },
     /// Reconstruct and check all stores with dispatch disabled.
     Verify {
@@ -80,6 +84,8 @@ struct Set {
     configuration: String,
     key_reference: String,
     retention: String,
+    #[serde(default)]
+    retained_holds: BTreeSet<String>,
     dependencies: Vec<String>,
     rpo_seconds: u64,
     rto_seconds: u64,
@@ -146,8 +152,13 @@ fn external(home: &Path) -> Result<PathBuf> {
 fn experiment(value: String) -> Result<ExperimentId> {
     ExperimentId::try_from(value).map_err(anyhow::Error::msg)
 }
-fn coverage(s: &Store) -> Result<Value> {
-    let db = &s.db;
+fn check_database(db: &Connection) -> Result<()> {
+    // Logical row fingerprints do not cover persistent header settings.
+    // Activation must leave a database the writer can actually reopen.
+    ensure!(
+        db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))? == "wal",
+        "unsupported recovery journal mode"
+    );
     ensure!(
         db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok"
             && !db.query_row(
@@ -157,6 +168,11 @@ fn coverage(s: &Store) -> Result<Value> {
             )?,
         "invalid database"
     );
+    Ok(())
+}
+fn coverage(s: &Store) -> Result<(Value, BTreeSet<String>)> {
+    let db = &s.db;
+    check_database(db)?;
     let count = |sql: &str| -> Result<i64> { Ok(db.query_row(sql, [], |r| r.get(0))?) };
     ensure!(
         count("SELECT count(*) FROM runs WHERE busy")? == 0
@@ -211,7 +227,36 @@ fn coverage(s: &Store) -> Result<Value> {
     }
     ensure!(logs == seen, "unaccounted supervisor journal");
     crate::inference::supervisor::check_coverage(s)?;
-    crate::portable::verify_imports(s)?;
+    // Access records can advance independently of the SQLite checkpoint.
+    // An earlier set must not erase a later hold. Include approved intents
+    // as well as completed reviews so an interrupted retry stays restricted.
+    let mut retained = BTreeSet::new();
+    let entries = s.history.access_ids()?.into_iter().map(|key| {
+        let entry = s.history.read_access(&key)?;
+        let d = &entry["decision"];
+        let c = &d["context"];
+        if d["allowed"] == true
+            && matches!(
+                c["schema"].as_str(),
+                Some("resume-intent/1" | "resumption/1")
+            )
+        {
+            ensure!(
+                d["actor"] == "local" && d["action"] == "administer",
+                "invalid hold authority"
+            );
+            for hold in c["approval"]["holds"]
+                .as_array()
+                .context("missing hold references")?
+            {
+                let pin = hold.as_str().context("invalid hold reference")?;
+                ensure!(crate::catalog::sha(pin), "invalid hold digest");
+                retained.insert(pin.to_owned());
+            }
+        }
+        Ok(entry)
+    });
+    crate::portable::verify_imports(s, entries)?;
     let rows = |sql: &str| query::rows(db, sql, "");
     let journals = rows(
         "SELECT s.operation,s.seq,s.head,s.processed,s.recoverable,o.assignment,o.state,o.reconciliation FROM supervisor_checkpoints s JOIN operations o ON o.id=s.operation WHERE ?='' ORDER BY s.operation",
@@ -222,17 +267,23 @@ fn coverage(s: &Store) -> Result<Value> {
     let charges = rows(
         "SELECT operation,unit,part,maximum,verified FROM charges WHERE final IS NULL AND ?='' ORDER BY operation,unit,part",
     )?;
+    let obligations = rows(
+        "SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
+        CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation
+        JOIN activities a ON a.id=o.activity WHERE ?='' AND b.evidence IS NULL ORDER BY b.rowid",
+    )?;
     let unresolved = rows(
         "SELECT id,assignment,state,reconciliation FROM operations WHERE reconciliation='unresolved' AND ?='' ORDER BY id",
     )?;
-    let positions = json!({"held":holds,"open_charges":charges,"unresolved":unresolved,
+    let positions = json!({"held":holds,"open_charges":charges,"open_obligations":obligations,"unresolved":unresolved,
         "revocations":count("SELECT count(*) FROM revocations")?,"effects":count("SELECT count(*) FROM effect_evidence")?,
         "policies":count("SELECT count(*) FROM policies")?,"checkpoint":s.history.status()});
-    Ok(
+    Ok((
         json!({"journals":journals,"positions_sha":hash(&canonical(&positions)?),"positions":positions,
         "runs":runs.len(),"reports":count("SELECT count(*) FROM evaluations WHERE report_sha IS NOT NULL")?,
         "measurements":count("SELECT count(*) FROM measurements")?,"observations":count("SELECT count(*) FROM observations")?}),
-    )
+        retained,
+    ))
 }
 fn authorize(s: &Store, dir: &Path) -> Result<()> {
     s.permit_backup(dir)?;
@@ -266,9 +317,7 @@ fn challenge(s: &Store, context: Value) -> Result<String> {
 impl Action {
     pub fn run(self, home: &Path) -> Result<Value> {
         let start = Instant::now();
-        preservation::parents(home)?;
-        preservation::directory(home, false)?;
-        let home = home.canonicalize()?;
+        let home = storage::home_path(home)?;
         let guard = external(&home)?;
         if let Self::Backup {
             dir,
@@ -276,6 +325,7 @@ impl Action {
             rto_seconds,
             base,
             base_sha,
+            replay_to,
         } = self
         {
             ensure!(rto_seconds > 0, "invalid recovery objective");
@@ -283,13 +333,13 @@ impl Action {
             authorize(&s, &dir)?;
             preservation::parents(&dir)?;
             ensure!(!dir.try_exists()?, "backup destination exists");
-            let coverage = coverage(&s)?;
+            let (coverage, retained_holds) = coverage(&s)?;
             preservation::directory(&dir, true)?;
-            let image = image::create(&s, &dir, base.as_deref(), base_sha)?;
+            let image = image::create(&s, &dir, base.as_deref(), base_sha, replay_to)?;
             let (inventory, directories) = pack::write(&s, &dir.join("evidence.pack"))?;
             let checkpoint = s.history.status();
             let set = Set {
-                schema: "recovery-set/2".into(),
+                schema: "recovery-set/3".into(),
                 encoding: "canonical-json/1".into(),
                 id: id(),
                 created: governance::now()?,
@@ -298,9 +348,10 @@ impl Action {
                 configuration: pack::file_sha(&guard.join("owner.json"))?,
                 key_reference: "private_local_volume".into(),
                 retention: "retain_all".into(),
+                retained_holds,
                 dependencies: vec![
                     "independent owner, access records, intents, checkpoints and allocation witnesses".into(),
-                    "original host, session, writer lock, volume keys, pinned methods, service receipts and current external resource evidence".into()
+                    "original host, external control directory and binding, volume keys, pinned methods, service receipts and current external resource evidence".into()
                 ],
                 database_schema: storage::version(&s.db)?,
                 rpo_seconds, rto_seconds, image, coverage, inventory, directories,
@@ -309,8 +360,14 @@ impl Action {
             ensure!(bytes.len() <= MANIFEST_LIMIT as usize, "manifest limit");
             let sha = hash(&bytes);
             let scratch = tempfile::tempdir_in(&dir)?;
-            set.image
-                .restore(&dir, base.as_deref(), &scratch.path().join("copy"))?;
+            set.image.restore(
+                &dir,
+                base.as_deref(),
+                &scratch.path().join("copy"),
+                &home,
+                &home,
+                &checkpoint,
+            )?;
             scratch.close()?;
             evidence::protected(&dir.join("recovery.json"), &bytes)?;
             ensure!(
@@ -323,7 +380,7 @@ impl Action {
             )?;
             return Ok(
                 json!({"schema":"backup/1","set":set.id,"receipt":receipt,"manifest_sha":sha,
-                "checkpoint":checkpoint,"from":set.image.from,"through":set.image.through,"inventory":pack::summary(&set.inventory),
+                "checkpoint":checkpoint,"replay":set.image.replay,"from":set.image.from,"through":set.image.through,"inventory":pack::summary(&set.inventory),
                 "elapsed_ms":start.elapsed().as_millis(),"restoration_verified":false}),
             );
         }
@@ -339,25 +396,12 @@ impl Action {
             } => (dir, receipt, base, Some((approve, policy, evidence))),
             _ => unreachable!(),
         };
-        let lock = |file: File| -> Result<File> {
-            preservation::single(&file)?;
-            storage::publication_lock(&file, false)?;
-            Ok(file)
-        };
-        let _session = lock(evidence::open_file(&home.join("session.lock"), 4096, false)?.0)?;
-        let mut gate = lock(evidence::open_writer_lock(&home.join("writer.lock"))?)?;
-        let mut lock_bytes = Vec::new();
-        gate.read_to_end(&mut lock_bytes)?;
         let owner = protected(&guard.join("owner.json"))?;
         let binding: Value = wire::decode(&owner)?;
-        let normal = canonical(&binding)?;
-        let suffix = lock_bytes
-            .strip_prefix(normal.as_slice())
-            .context("wrong installation")?;
         ensure!(
             binding["location"] == path_sha(&home)?
                 && binding["owner"] == Caller::current()?.id()
-                && normal.len() + 64 <= 4096,
+                && binding["generation"] == "1",
             "wrong installation"
         );
         preservation::parents(&dir)?;
@@ -383,7 +427,7 @@ impl Action {
             "recovery controller mismatch"
         );
         ensure!(
-            set.schema == "recovery-set/2"
+            set.schema == "recovery-set/3"
                 && !set.directories.is_empty()
                 && set.encoding == "canonical-json/1"
                 && set.id == context["set"]
@@ -393,6 +437,7 @@ impl Action {
                 && set.key_reference == "private_local_volume",
             "untrusted configuration"
         );
+        let mut locks = storage::RecoveryLocks::acquire(&home, &guard, &owner)?;
         let pending = home.join("recovery.pending");
         let approval = if let Some((approve, policy, evidence)) = request {
             let verified = receipt(&guard, &approve)?;
@@ -402,6 +447,7 @@ impl Action {
                     && v["actor"] == "local"
                     && v["context"]["schema"] == "verified-set/1"
                     && v["context"]["receipt"] == key
+                    && v["context"]["positions_sha"] == set.coverage["positions_sha"]
                     && verified["head"] == proof["head"],
                 "unverified recovery point"
             );
@@ -443,10 +489,7 @@ impl Action {
             .map(|a| canonical(&json!({"receipt":key,"approval":a})))
             .transpose()?;
         let stamp = intent.as_deref().map(hash);
-        ensure!(
-            suffix.is_empty() || stamp.as_deref().map(str::as_bytes) == Some(suffix),
-            "different recovery pending"
-        );
+        locks.check(stamp.as_deref())?;
         let marked = pending.try_exists()?;
         if marked {
             ensure!(
@@ -455,7 +498,7 @@ impl Action {
             );
         }
         // Establish current authority outside the lost database before
-        // materializing any data. The old root and protected store must survive.
+        // materializing any data. Independent ownership must survive.
         let through = set.image.through;
         ensure!(
             through > 0
@@ -474,21 +517,40 @@ impl Action {
         let root = scratch.path().canonicalize()?;
         #[cfg(windows)]
         let cleanup = pack::Scratch(&root, &set.inventory);
-        set.image
-            .restore(&dir, base.as_deref(), &root.join("controller.sqlite"))?;
         pack::stage_directories(&root, &set.directories)?;
         pack::verify(
             &dir.join("evidence.pack"),
             &set.inventory,
             Some((&root, &guard)),
         )?;
-        let s = stage(&home, &root, &gate)?;
+        let replay_start = Instant::now();
+        set.image.restore(
+            &dir,
+            base.as_deref(),
+            &root.join("controller.sqlite"),
+            &home,
+            &root,
+            &set.checkpoint,
+        )?;
+        let image_ms = replay_start.elapsed().as_millis();
+        let s = stage(&home, &root, locks.gate())?;
         ensure!(
-            s.history.status() == set.checkpoint && storage::version(&s.db)? == set.database_schema,
+            s.history.status() == set.checkpoint
+                && storage::version(&s.db)? == set.database_schema
+                && matches_order(&s.history, &set.image),
             "checkpoint mismatch"
         );
         authorize_at_home(&s, &home, &dir)?;
-        ensure!(coverage(&s)? == set.coverage, "coverage mismatch");
+        let (covered, mut retained) = coverage(&s)?;
+        ensure!(
+            covered == set.coverage && set.retained_holds.is_subset(&retained),
+            "coverage mismatch"
+        );
+        if let Some(review) = &approval {
+            let proposed: BTreeSet<String> = serde_json::from_value(review["holds"].clone())?;
+            ensure!(retained.is_subset(&proposed), "missing retained hold");
+            retained = proposed;
+        }
         let missing = pack::compare(&home, &guard, &set.inventory, &set.directories, true)?;
         let db = home.join("controller.sqlite");
         let lost = !db.try_exists()?;
@@ -513,26 +575,33 @@ impl Action {
             std::io::copy(&mut &f, &mut File::create_new(&path)?)?;
             let current =
                 Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            current.execute_batch("PRAGMA trusted_schema=OFF")?;
             ensure!(
-                History::open(&current, &root, Access::Staged(&home))?.status() == set.checkpoint,
+                storage::current(&current)?,
+                "surviving database schema mismatch"
+            );
+            check_database(&current)?;
+            let survivor = History::open(&current, &root, Access::Staged(&home))?;
+            ensure!(
+                survivor.status() == set.checkpoint && survivor.order() == s.history.order(),
                 "surviving database mismatch"
             );
         }
+        locks.check(stamp.as_deref())?;
+        let isolated_ms = start.elapsed().as_millis();
+        let repair_start = Instant::now();
         let mut response = json!({"schema":"recovery-report/1","set":set.id,"checkpoint":set.checkpoint,
             "from":set.image.from,"through":through,"positions":set.coverage["positions"],"positions_sha":set.coverage["positions_sha"],
             "journals":set.coverage["journals"].as_array().unwrap().len(),"inventory":pack::summary(&set.inventory),
             "absent_files":missing.files.len(),"absent_directories":missing.directories.len(),"lost_database":lost,"dispatch":false,"lost_decisions":0,
+            "replayed":if set.image.replay.is_some() { through - set.image.from } else {0},
+            "retained_holds":retained,"replay":set.image.replay,"image_ms":image_ms,"isolated_ms":isolated_ms,
+            "uncovered_confirmed_seconds":0,"service_recovery_ms":null,
             "rpo_seconds":set.rpo_seconds,"rto_seconds":set.rto_seconds,"rpo_met":true,
             "age_seconds":governance::now()?.saturating_sub(set.created),"retention":"retain_all"});
         if let (Some(approval), Some(intent), Some(stamp)) = (approval, intent, stamp) {
-            // All retained controllers require EXACT owner bytes on this same
-            // stable lock. Fence before publishing the marker or filling data.
-            // A crash on either side of marker publication/removal leaves
-            // only the identical approved intent eligible to finish.
-            if suffix.is_empty() {
-                gate.write_all(stamp.as_bytes())?;
-            }
-            gate.sync_all()?;
+            // Fence the independent store before recreating any local locks.
+            locks.fence(&stamp)?;
             if !marked {
                 evidence::publish(&pending, &intent)?;
             }
@@ -540,39 +609,52 @@ impl Action {
                 &s,
                 json!({"schema":"resume-intent/1","set":set.id,"approval":approval}),
             )?;
+            #[cfg(test)]
+            crate::integrity::interrupt("after_marker");
             pack::fill(&root, &home, &set.inventory, &missing)?;
             if lost {
                 let mut tmp = tempfile::NamedTempFile::new_in(&home)?;
                 std::io::copy(&mut File::open(root.join("controller.sqlite"))?, &mut tmp)?;
                 tmp.as_file().sync_all()?;
+                #[cfg(test)]
+                crate::integrity::interrupt("before_database");
                 tmp.persist_noclobber(&db)?;
             }
-            let final_store = stage(&home, &home, &gate)?;
+            #[cfg(unix)]
+            File::open(&home)?.sync_all()?;
+            locks.check(Some(&stamp))?;
+            #[cfg(test)]
+            crate::integrity::interrupt("after_database");
+            let final_store = stage(&home, &home, locks.gate())?;
+            let (installed, installed_holds) = coverage(&final_store)?;
             ensure!(
                 final_store.history.status() == set.checkpoint
-                    && coverage(&final_store)? == set.coverage,
+                    && final_store.history.order() == s.history.order()
+                    && installed == set.coverage
+                    && installed_holds == retained,
                 "installed data mismatch"
             );
             pack::compare(&home, &guard, &set.inventory, &set.directories, false)?;
+            authorize_at_home(&final_store, &home, &dir)?;
             response["resumption"] = json!(challenge(
                 &final_store,
                 json!({"schema":"resumption/1","set":set.id,
                 "approval":approval,"positions_sha":set.coverage["positions_sha"]})
             )?);
-            // Do not clear a conflicting fence or shorten the owner binding.
-            gate.rewind()?;
-            let mut fenced = Vec::new();
-            gate.read_to_end(&mut fenced)?;
+            locks.check(Some(&stamp))?;
             ensure!(
-                fenced.strip_prefix(normal.as_slice()) == Some(stamp.as_bytes())
-                    && evidence::bytes(&pending)? == intent,
+                evidence::bytes(&pending)? == intent,
                 "recovery fence changed"
             );
+            #[cfg(test)]
+            crate::integrity::interrupt("after_resumption");
             fs::remove_file(&pending)?;
             #[cfg(unix)]
             File::open(&home)?.sync_all()?;
-            gate.set_len(normal.len() as u64)?;
-            gate.sync_all()?;
+            #[cfg(test)]
+            crate::integrity::interrupt("after_marker_removal");
+            locks.clear(&stamp)?;
+            response["repair_ms"] = json!(repair_start.elapsed().as_millis());
         } else {
             response["verification"] = json!(challenge(
                 &s,
@@ -589,6 +671,12 @@ impl Action {
         response["rto_met"] = json!(elapsed <= std::time::Duration::from_secs(set.rto_seconds));
         Ok(response)
     }
+}
+fn matches_order(history: &History, image: &image::Image) -> bool {
+    image
+        .replay
+        .as_ref()
+        .is_none_or(|log| history.order() == log.order)
 }
 fn authorize_at_home(s: &Store, home: &Path, dir: &Path) -> Result<()> {
     ensure!(

@@ -442,15 +442,18 @@ fn finish_import(
 
 // Import receipts are deliberately outside the operational database. Match
 // both directions, including receipts issued after an older recovery cut.
-pub(crate) fn verify_imports(s: &Store) -> Result<()> {
+pub(crate) fn verify_imports(
+    s: &Store,
+    entries: impl Iterator<Item = Result<Value>>,
+) -> Result<()> {
     let root = s.root.join("imports");
     let mut namespaces = BTreeSet::new();
     let checkpoint = s.history.status();
     let recipient = checkpoint["installation"]
         .as_str()
         .context("installation")?;
-    for key in s.history.access_ids()? {
-        let entry = s.history.read_access(&key)?;
+    for entry in entries {
+        let entry = entry?;
         let d = &entry["decision"];
         let c = &d["context"];
         if c["schema"] == "import/1" && d["allowed"] == true {

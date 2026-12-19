@@ -14,6 +14,9 @@ use std::{
 };
 use wire::digest;
 
+pub(crate) mod locks;
+pub(crate) use locks::{Live, RecoveryLocks, home_path};
+
 const SCHEMA: i64 = 1401;
 
 // Preserve historical row contents and identities. Replace the v901
@@ -201,6 +204,19 @@ enum Write<'a> {
     Abandon(&'a str),
 }
 
+// Run before an irreversible lock transition, and again inside the
+// upgrade transaction. A busy installation still needs the old writer.
+fn require_idle_for_upgrade(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE busy)", [], |r| r
+            .get::<_, bool>(
+            0
+        ))?,
+        "reconcile with the pinned controller first"
+    );
+    Ok(())
+}
+
 /// One command borrows the resident writer or opens its own offline store.
 /// Never carry representation or uncommitted audit links across requests.
 #[derive(Default)]
@@ -277,13 +293,13 @@ impl Store {
     }
     fn reader(root: &Path, inspect: bool) -> Result<Self> {
         use rusqlite::OpenFlags;
+        let root = home_path(root)?;
         ensure!(
             fs::symlink_metadata(root.join("writer.lock"))?.is_file()
                 && fs::symlink_metadata(root.join("controller.sqlite"))?.is_file(),
             "invalid installation"
         );
-        let lock = File::open(root.join("writer.lock")).context("catalog not initialized")?;
-        publication_lock(&lock, true)?;
+        let lock = locks::reader(&root).context("catalog not initialized")?;
         ensure!(
             !root.join("recovery.pending").try_exists()?,
             "recovery pending"
@@ -306,7 +322,6 @@ impl Store {
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN")?;
         ensure!(version(&db)? != 0, "incompatible catalog");
-        let root = root.canonicalize()?;
         let history = History::open(
             &db,
             &root,
@@ -373,23 +388,7 @@ impl Store {
             exists == root.join("writer.lock").try_exists()?,
             "outcome_unknown: installation lock or database missing"
         );
-        if exists {
-            ensure!(
-                fs::symlink_metadata(&path)?.is_file()
-                    && fs::symlink_metadata(root.join("writer.lock"))?.is_file(),
-                "invalid installation paths"
-            );
-        }
-        let session = root.join("session.lock");
-        if exists && !session.try_exists()? {
-            let db =
-                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            ensure!(
-                version(&db)? == 9 && maintenance,
-                "incompatible schema or missing writer lock, schema 9 requires integrity --upgrade"
-            );
-        }
-        let (db, lock, writer) = {
+        if !exists {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -397,36 +396,22 @@ impl Store {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder.create(root)?;
-            let writer = File::options()
-                .create(!exists || maintenance)
-                .truncate(false)
-                .write(true)
-                .read(true)
-                .open(&session)?;
-            writer
-                .try_lock()
-                .context("another writer holds this installation")?;
+            let absolute = std::path::absolute(root)?;
+            builder.create(absolute.parent().context("missing parent")?)?;
+        }
+        let root = home_path(root)?;
+        let path = root.join("controller.sqlite");
+        if exists {
             ensure!(
-                !root.join("recovery.pending").try_exists()?,
-                "recovery pending"
+                fs::symlink_metadata(&path)?.is_file(),
+                "invalid installation paths"
             );
-            let lock = File::options()
-                .read(true)
-                .create_new(!exists)
-                .truncate(false)
-                .write(true)
-                .open(root.join("writer.lock"))?;
-            if maintenance || !exists {
-                publication_lock(&lock, false)?;
-            }
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
-            let db = if exists {
-                Connection::open_with_flags(path, flags)?
-            } else {
-                Connection::open(path)?
-            };
-            (db, lock, writer)
+        }
+        let activation = locks::writer(&root, !exists, mode, maintenance)?;
+        let db = if exists {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        } else {
+            Connection::open(path)?
         };
         db.busy_timeout(Duration::from_secs(3))?;
         let version = version(&db)?;
@@ -461,24 +446,23 @@ impl Store {
         if version == 0 {
             db.execute_batch(include_str!("schema.sql"))?;
         }
-        let root = root.canonicalize()?;
         let mut db = db;
+        let lock = &activation.gate;
         let access = if mode == Write::Resident {
-            Access::Resident(&lock, version == 0)
+            Access::Resident(lock, version == 0)
         } else if version == 0 {
-            Access::Initialize(&lock)
+            Access::Initialize(lock)
         } else if let Write::Abandon(digest) = mode {
-            Access::Abandon(&lock, digest)
+            Access::Abandon(lock, digest)
         } else if mode == Write::Finish {
-            Access::Finish(&lock)
+            Access::Finish(lock)
         } else {
-            Access::Verify(&lock)
+            Access::Verify(lock)
         };
         let mut history =
             History::open(&db, &root, access).context("outcome_unknown: integrity check failed")?;
-        if !exists || maintenance {
-            lock.unlock()?;
-        }
+        let (live, writer) = activation.live()?;
+        history.live = Some(live);
         if version == 0 {
             let tx = db.transaction_with_behavior(Immediate)?;
             migrate(&tx)?;
@@ -488,13 +472,7 @@ impl Store {
             fs::create_dir_all(history.witnesses())?;
             let tx = db.transaction_with_behavior(Immediate)?;
             crate::governance::authorize(&tx, &history, "administer", "*")?;
-            ensure!(
-                !tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE busy)", [], |r| r
-                    .get::<_, bool>(
-                    0
-                ))?,
-                "reconcile with the pinned controller first"
-            );
+            require_idle_for_upgrade(&tx)?;
             migrate(&tx)?;
             history.commit(tx, &format!("schema.upgrade {version} {SCHEMA}"))?;
         } else if let Write::Abandon(digest) = mode {

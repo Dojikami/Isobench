@@ -41,6 +41,12 @@ A missing input stays missing.
 | milestone-16 | Version 0.16.0, schema 1401. Versioned measurement inputs, data-only imports, suffix coverage and original-owner recovery. |
 | milestone-16.1 | Version 0.16.1, schema 1401. Recovery sets bind directories and require the recorded controller. Interrupted repairs fence earlier writers through the installation lock. |
 | vertical-test-5.1 | Version 0.16.2, schema 1401. Publication retry, receipted import completion, scoped measurement access and conservative adapter lifecycle checks. |
+| milestone-16-completion | Version 0.16.3, schema 1401. Authenticated log advancement, external installation locks and governed retention policy. |
+
+The first writer with 0.16.3 transitions ownership files even where
+no SQL upgrade is required. Follow the [transition procedure](recovery.md#transition-to-external-locks)
+before writing. Keep each earlier build with its own sets and dependencies.
+A migrated installation permanently excludes the older writer protocol.
 
 No SQL upgrade is needed from 0.16.1. Preserve its controller, service
 scripts and recovery sets. Complete pending work with its original pins.

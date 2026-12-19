@@ -26,6 +26,19 @@ pub(super) struct Index {
 // SHA-256(key) order. Two prefix levels bound rehashing to affected
 // buckets and their ancestors. Internal entries have fixed widths.
 impl Index {
+    // Historical logical roots intentionally omit physical rowids. Several
+    // projections use insertion order, so pin the target ordering separately.
+    pub(super) fn order(&self) -> String {
+        let mut h = Sha256::new_with_prefix(b"row-order/1");
+        for ((table, id), key) in &self.keys {
+            if table != "sqlite_schema" {
+                h.update(id.to_be_bytes());
+                h.update(Sha256::digest(key));
+            }
+        }
+        format!("{:x}", h.finalize())
+    }
+
     pub fn rebuild(&mut self) {
         self.buckets.clear();
         self.leaves.clear();

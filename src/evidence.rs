@@ -145,17 +145,28 @@ pub fn bytes(path: &Path) -> Result<Vec<u8>> {
 // Inspect the same open object we read. Avoid repeated pathname lookups
 // for each protected object during replay. Never follow a final symlink.
 pub(super) fn open_file(path: &Path, limit: u64, protected: bool) -> Result<(File, u64)> {
-    open_existing(path, limit, protected, false)
+    open_existing(path, limit, protected, None)
 }
 
 // Recovery must retain the original lock handle while persisting a fence.
 pub(super) fn open_writer_lock(path: &Path) -> Result<File> {
-    Ok(open_existing(path, 4096, false, true)?.0)
+    lock_file(path, true)
 }
 
-fn open_existing(path: &Path, limit: u64, protected: bool, write: bool) -> Result<(File, u64)> {
+pub(super) fn lock_file(path: &Path, writable: bool) -> Result<File> {
+    let file = open_existing(path, 4096, false, Some(writable))?.0;
+    crate::preservation::single(&file)?;
+    Ok(file)
+}
+
+fn open_existing(
+    path: &Path,
+    limit: u64,
+    protected: bool,
+    lock: Option<bool>,
+) -> Result<(File, u64)> {
     let mut options = File::options();
-    options.read(true).write(write);
+    options.read(true).write(lock.unwrap_or(false));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -164,8 +175,13 @@ fn open_existing(path: &Path, limit: u64, protected: bool, write: bool) -> Resul
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if lock.is_some() {
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
     }
     let file = options
         .open(path)

@@ -177,7 +177,9 @@ the writer.
 
 ## State and failure handling
 
-The controller serializes writers with `session.lock`. The separate
+The [external installation locks](recovery.md#transition-to-external-locks)
+survive data directory loss. The controller serializes writers with
+`session.lock` in the protected sibling directory. The separate
 `writer.lock` binds the installation and gates publication. The controller
 writes schema 1401 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
