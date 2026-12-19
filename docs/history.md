@@ -38,6 +38,15 @@ A missing input stays missing.
 | milestone-14.1 | Version 0.14.1, schema 1401. Essential evidence holds, independent qualification revisions and complete-criteria work decisions. |
 | vertical-test-4, vertical-test-4.1 | Schema 1401. Preserve the original 0.14.1 work selection and the 0.14.2 scope-aware selection separately. |
 | milestone-15 | Version 0.15.0, schema 1401. Optional service action selection, mediation reviews and adapter transport controls. |
+| milestone-16 | Version 0.16.0, schema 1401. Versioned measurement inputs, data-only imports, suffix coverage and original-owner recovery. |
+
+No SQL upgrade is needed from 0.15.0. Keep the earlier executable for
+its pinned work. The reader accepts original inline measurements and
+older journal acknowledgements with no suffix. Use the new reader for
+shared cuts and suffix acknowledgements. Do not downgrade a store with
+new evidence. The [installation procedure](recovery.md) keeps old
+snapshots, records, manifests and disagreements intact. A new backup
+never supersedes historical operational qualification.
 
 No database migration is required from 0.14.2. Keep the original executable,
 launch dependencies, checkpoint store, observer and service journals for

@@ -13,8 +13,90 @@ struct Prefix {
     sequence: u32,
     head: String,
     delegated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix: Option<Suffix>,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+struct Suffix {
+    sequence: u32,
+    head: String,
+    event: String,
+}
+
+pub(super) fn verify_suffix(
+    raw: &str,
+    root: &Path,
+    dir: &Path,
+    op: &str,
+    cursor: &Checkpoint,
+) -> Result<()> {
+    let ack: Ack = serde_json::from_str(raw)?;
+    ensure!(
+        ack.prefix.operation == op
+            && ack.prefix.sequence == cursor.seq
+            && ack.prefix.head == cursor.head
+            && !ack.prefix.delegated
+            && ack.prefix.verify(root, dir)?,
+        "processed journal changed"
+    );
+    Ok(())
 }
 impl Prefix {
+    // The original admission cursor is never a claim about a later effect.
+    // Only a complete canonical continuation can receive its own coverage.
+    fn suffix(&self, root: &Path, witness: &Path) -> Result<Option<Suffix>> {
+        if self.delegated || self.sequence != 2 {
+            return Ok(None);
+        }
+        let (bytes, _) = self.files(root, witness)?;
+        let mut rest = bytes.as_slice();
+        let mut head = hash(self.operation.as_bytes());
+        let mut result = None;
+        for seq in 1..=4 {
+            if rest.is_empty() && seq > 2 {
+                break;
+            }
+            let mut size = [0; 4];
+            rest.read_exact(&mut size)?;
+            let len = u32::from_be_bytes(size) as usize;
+            ensure!(
+                len > 0 && len <= 256 * 1024 && rest.len() >= len,
+                "journal gap"
+            );
+            let (raw, tail) = rest.split_at(len);
+            let v = journal::entry(raw, &self.operation, seq, &head)?;
+            let event = v["event"].as_str().context("missing journal event")?;
+            head = hash(raw);
+            ensure!(
+                canonical(&v)? == raw
+                    && match seq {
+                        1 => event == "received",
+                        2 => event == "accepted" && head == self.head,
+                        3 => event == "dispatch_intent",
+                        4 => match event {
+                            "stop" => v["data"] == json!({"cessation":"unconfirmed"}),
+                            "observed" => v["data"]["digest"]
+                                .as_str()
+                                .is_some_and(crate::catalog::sha),
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                "invalid journal suffix"
+            );
+            if seq > 2 {
+                result = Some(Suffix {
+                    sequence: seq,
+                    head: head.clone(),
+                    event: event.into(),
+                })
+            }
+            rest = tail;
+        }
+        ensure!(rest.is_empty(), "uncovered journal suffix");
+        Ok(result)
+    }
     fn files(&self, root: &Path, witness: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         ensure!(crate::valid_id(&self.operation), "invalid journal id");
         let name = format!("{}.log", self.operation);
@@ -28,12 +110,25 @@ impl Prefix {
     }
     fn verify(&self, root: &Path, witness: &Path) -> Result<bool> {
         let (log, pins) = self.files(root, witness)?;
-        if let Some(b) = &pins {
-            ensure!(
-                b.len() == self.sequence as usize * 64 + 1 && b.last() == Some(&b'!'),
-                "missing stop fence"
-            );
+        if self.delegated {
+            ensure!(self.suffix.is_none(), "invalid delegated suffix");
+            let segment = journal::read_segment(
+                root,
+                witness,
+                &self.operation,
+                &Checkpoint {
+                    seq: self.sequence,
+                    head: self.head.clone(),
+                },
+                false,
+                true,
+            )?;
+            return Ok(segment.entries[0]["data"].get("owner").is_some());
         }
+        ensure!(
+            self.suffix == self.suffix(root, witness)?,
+            "changed journal suffix"
+        );
         let mut file = File::open(
             root.join("supervisor")
                 .join(format!("{}.log", self.operation)),
@@ -41,13 +136,13 @@ impl Prefix {
         let entries = journal::prefix(
             &mut file,
             &self.operation,
-            self.sequence,
-            &self.head,
+            self.suffix.as_ref().map_or(self.sequence, |s| s.sequence),
+            self.suffix.as_ref().map_or(&self.head, |s| &s.head),
             pins.as_deref(),
         )?;
         ensure!(
             file.read(&mut [0])? == 0
-                && self.head == hash(&canonical(entries.last().context("empty journal")?)?),
+                && self.head == hash(&canonical(&entries[self.sequence as usize - 1])?),
             "journal gap"
         );
         ensure!(
@@ -147,6 +242,47 @@ pub(super) fn accept(frame: Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_coverage(s: &Store) -> Result<()> {
+    let guard = s.history.witnesses();
+    let mut stmt=s.db.prepare("SELECT operation,seq,head,revision IS NOT NULL,processed,recoverable FROM supervisor_checkpoints")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut prefix = Prefix {
+            operation: row.get(0)?,
+            sequence: row.get(1)?,
+            head: row.get(2)?,
+            delegated: row.get(3)?,
+            suffix: None,
+        };
+        prefix.suffix = prefix.suffix(&s.root, &guard)?;
+        ensure!(
+            prefix.verify(&s.root, &guard)?,
+            "unowned supervisor journal"
+        );
+        let read = |index| -> Result<Option<Ack>> {
+            Ok(row
+                .get::<_, Option<String>>(index)?
+                .map(|v| serde_json::from_str(&v))
+                .transpose()?)
+        };
+        let prior = read(4)?;
+        for (ack, parent) in [(prior.as_ref(), None), (read(5)?.as_ref(), prior.as_ref())] {
+            if let Some(ack) = ack {
+                ack.check(parent)?;
+                let pin = s
+                    .history
+                    .guard()
+                    .join(format!("{:020}.json", seq(&ack.checkpoint)?));
+                ensure!(
+                    ack.prefix == prefix
+                        && evidence::read_file(&pin, 4096, true)? == canonical(&ack.checkpoint)?,
+                    "invalid recovery acknowledgement"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 pub fn acknowledge(store: &mut Store, backup: Option<&Path>) -> Result<Value> {
     store.permit("administer", "*")?;
     store.permit("integrity", "*")?;
@@ -164,23 +300,25 @@ pub fn acknowledge(store: &mut Store, backup: Option<&Path>) -> Result<Value> {
     let mut withheld = 0;
     {
         let mut stmt = store.db.prepare(
-            "SELECT operation,seq,head,revision IS NOT NULL,processed,recoverable
-            FROM supervisor_checkpoints ORDER BY rowid",
+            "SELECT s.operation,s.seq,s.head,s.revision IS NOT NULL,s.processed,s.recoverable,o.state
+            FROM supervisor_checkpoints s JOIN operations o ON o.id=s.operation ORDER BY s.rowid",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let prefix = Prefix {
+            let mut prefix = Prefix {
                 operation: row.get(0)?,
                 sequence: row.get(1)?,
                 head: row.get(2)?,
                 delegated: row.get(3)?,
+                suffix: None,
             };
             let processed: Option<String> = row.get(4)?;
             let covered: Option<String> = row.get(5)?;
             if covered.is_some() || (backup.is_none() && processed.is_some()) {
                 continue;
             }
-            if prefix.sequence <= 2 || !prefix.verify(&store.root, &guard).unwrap_or(false) {
+            prefix.suffix = prefix.suffix(&store.root, &guard)?;
+            if row.get::<_, String>(6)? == "running" || !prefix.verify(&store.root, &guard)? {
                 withheld += 1;
                 continue;
             }

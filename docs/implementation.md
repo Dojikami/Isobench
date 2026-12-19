@@ -475,14 +475,15 @@ journals and witnesses to a new private sibling directory and verifies the
 copies. It records `recoverable_through` with a coverage reference and the
 prior acknowledgement digest. Inspect `supervisor_checkpoints` in
 `experiment show`. A withheld prefix can indicate an older journal,
-an acceptance without a confirmed result or a torn publication.
+an unowned assignment or a torn publication.
 Keep these files for investigation. Acknowledgements never prune files,
 resolve outstanding effects or authorize new execution.
 
 The directory contains sensitive journal material. Protect it as carefully
 as the original. The verified journal copy shares the installation's local
 failure boundary. Keep full verified snapshots and protected records
-separately for disaster recovery. Independent restore remains unqualified.
+separately for disaster recovery. Use [installation recovery](recovery.md)
+to rehearse and repair missing data under the original owner.
 
 ### Resolving late effects
 
@@ -601,7 +602,9 @@ decision. Use a new run for a fresh execution.
 | Role boundary | Host import refusal, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. Guest file, network and environment stubs do not exercise OS containment. |
 | Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
 | Evaluation | [Reassessment, drift, unavailable evidence and conflict](../tests/test_evaluation.py), [report publication recovery](../src/experiment/execution.rs), scoped report access and closed-source replay | Operator-selected local methods. Agreement cannot establish implementation independence. |
-| Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, backup restore, remote takeover or hostile storage qualification |
+| [Portable records](recovery.md) | Release and recipient checks, data-only import, supported references, opaque revisions and scoped summaries | Private local exchange with independently selected sender and receipt |
+| [Installation recovery](../tests/test_recovery.py) | Isolated full and incremental restoration, unchanged ownership, interruptions, conflicting survivors, revoked access and held commitments | Requires intact locks and independent guard, explicit operator reconciliation, no automated retirement |
+| Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, remote takeover or hostile storage qualification |
 | Calculation | Offline methods, direct and interactive paths, classification policies, chat response verification and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 
 These are local checks. Every run reports deployment qualification as
@@ -624,7 +627,10 @@ ablation and program records.
 The [schema 1401 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000, 1100, 1101, 1200, 1300 and 1400.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
-not promote that suffix. Current acknowledgement withholds processing
-and recovery coverage for such a prefix. Retain both journal and witness.
+not promote that suffix. Acknowledgement checks the exact continuation
+and binds its sequence, head and event separately from the admission
+cursor. Delegated interruptions retain their witnessed boundary.
+Preserve both journal and witness. A valid stop entry alone cannot
+release capacity, settle costs or prove the service stopped.
 The older command paths, service adapters and their original regression suites
 are preserved at the tagged checkpoints.

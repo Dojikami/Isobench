@@ -3,7 +3,7 @@ use super::*;
 use crate::evidence;
 use std::{fs, io::Read};
 
-fn directory(path: &Path, create: bool) -> Result<()> {
+pub(crate) fn directory(path: &Path, create: bool) -> Result<()> {
     if create && !path.try_exists()? {
         let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
@@ -43,6 +43,13 @@ pub(crate) fn parents(path: &Path) -> Result<()> {
 }
 fn exact(path: &Path, bytes: &[u8]) -> Result<()> {
     let (file, len) = evidence::open_file(path, bytes.len() as u64, true)?;
+    single(&file)?;
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(len + 1).read_to_end(&mut data)?;
+    ensure!(data == bytes, "publication conflict");
+    Ok(())
+}
+pub(crate) fn single(file: &std::fs::File) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -62,9 +69,6 @@ fn exact(path: &Path, bytes: &[u8]) -> Result<()> {
             "linked evidence"
         );
     }
-    let mut data = Vec::with_capacity(len as usize);
-    file.take(len + 1).read_to_end(&mut data)?;
-    ensure!(data == bytes, "publication conflict");
     Ok(())
 }
 fn put(path: &Path, data: &[u8]) -> Result<()> {
@@ -86,9 +90,14 @@ pub(crate) fn measurement_file(root: &Path, sha: &str, create: Option<&[u8]>) ->
         put(&path, data)?;
         data.to_vec()
     } else {
-        let data = evidence::read_file(&path, wire::LIMIT, true)?;
-        ensure!(wire::hash(&data) == sha, "measurement evidence changed");
-        exact(&path, &data)?;
+        let (file, len) = evidence::open_file(&path, wire::LIMIT, true)?;
+        single(&file)?;
+        let mut data = Vec::with_capacity(len as usize);
+        file.take(len + 1).read_to_end(&mut data)?;
+        ensure!(
+            data.len() as u64 == len && wire::hash(&data) == sha,
+            "measurement evidence changed"
+        );
         data
     };
     Ok(bytes)

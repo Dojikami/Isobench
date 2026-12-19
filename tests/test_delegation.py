@@ -341,6 +341,12 @@ class Delegated(test_runtime.Resident, test_runtime.AgentFixture):
         self.assertEqual(witness.read_bytes(),proof[:-13]+b"!")
         self.cli("integrity")
         self.stop()
+        self.cmd = self.offline
+        for flag in [("--acknowledge-journals",), ("--journal-backup", self.root / "coverage")]:
+            self.assertEqual(self.cli("integrity", *flag)["count"], 1)
+        self.assertEqual((self.root / "coverage" / "allocations" / name).read_bytes(), proof[:-13]+b"!")
+        self.assertEqual((self.root / "coverage" / "supervisor" / name).read_bytes(), snapshot)
+        self.assertEqual(self.show()["inference_budget"], view["inference_budget"])
         # Alter the quarantined portion only, retaining both file lengths.
         changed = bytearray(snapshot)
         pos = changed.rindex(b'"discovery_us":') + len(b'"discovery_us":')

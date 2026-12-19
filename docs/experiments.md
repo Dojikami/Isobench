@@ -184,6 +184,8 @@ a consistent SQLite backup beside the private home. The
 [copy restrictions](governance.md#delegation-and-policy) apply. Keep the
 returned checkpoint, original controller, role files and evidence separately.
 A database snapshot alone cannot restore the installation.
+Use [installation recovery](recovery.md#protect-an-installation) for
+a consistent set, verification and reviewed repair of missing data.
 
 Each decision includes the caller, sequence, preceding digest, decision and
 ordered row changes, including before and after digests and recovery values.

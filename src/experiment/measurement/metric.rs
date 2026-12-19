@@ -258,8 +258,15 @@ pub(super) fn compute(
         "cutoff":s.history.status(),"computed_at":at,"controller":crate::build()?,"data":data});
     let inputs = digest(&input)?;
     let output = reduce(s, e, &m, &input, profile)?;
-    let bytes =
-        serde_json::to_vec(&json!({"schema":"measurement/1","input":input,"output":output}))?;
+    // Share the exact selected facts, never the cut, definition or decision.
+    // The logical input digest still covers the fully expanded value.
+    let mut metadata = input;
+    let data = metadata.as_object_mut().unwrap().remove("data").unwrap();
+    let bytes = commands::canonical(&data)?;
+    let data_sha = hash(&bytes);
+    measurement_file(&s.root, &data_sha, Some(&bytes))?;
+    let bytes = commands::canonical(&json!({"schema":"measurement/2","input":metadata,
+        "data_sha":data_sha,"output":output}))?;
     let artifact = hash(&bytes);
     measurement_file(&s.root, &artifact, Some(&bytes))?;
     Ok(Calculation {
@@ -288,7 +295,9 @@ pub(super) fn read(
     if replay {
         s.permit("administer", e.as_str())?;
     }
-    let mut result: Value = wire::decode(&measurement_file(&s.root, &artifact, None)?)?;
+    let mut result = super::expand(&measurement_file(&s.root, &artifact, None)?, |sha| {
+        measurement_file(&s.root, sha, None)
+    })?;
     let input = &result["input"];
     ensure!(
         digest(input)? == inputs

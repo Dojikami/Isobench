@@ -126,7 +126,7 @@ fn lock(path: &Path, write: bool) -> Result<File> {
     crate::storage::publication_lock(&f, !write)?;
     Ok(f)
 }
-fn entry(raw: &[u8], op: &str, seq: u32, previous: &str) -> Result<Value> {
+pub(super) fn entry(raw: &[u8], op: &str, seq: u32, previous: &str) -> Result<Value> {
     let item: Value = wire::decode(raw)?;
     ensure!(
         item["schema"] == "supervision/1"
@@ -239,7 +239,7 @@ pub(crate) fn segment(
 ) -> Result<Segment> {
     read_segment(root, dir, op, anchor, stop, false)
 }
-fn read_segment(
+pub(super) fn read_segment(
     root: &Path,
     dir: &Path,
     op: &str,
@@ -327,6 +327,16 @@ fn verify_heads(db: &Connection, root: &Path, dir: &Path, only: Option<&str>) ->
             read_segment(root, dir, &op, &anchor, false, row.get(4)?)?;
         } else {
             verify(root, &op, anchor.seq, &anchor.head)?;
+            if schema >= 1101 && anchor.seq == 2 {
+                let ack: Option<String> = db.query_row(
+                    "SELECT processed FROM supervisor_checkpoints WHERE operation=?",
+                    [&op],
+                    |r| r.get(0),
+                )?;
+                if let Some(raw) = ack {
+                    super::acknowledgements::verify_suffix(&raw, root, dir, &op, &anchor)?;
+                }
+            }
         }
     }
     Ok(())

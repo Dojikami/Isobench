@@ -419,7 +419,7 @@ pub(super) fn finalize(
     Ok(true)
 }
 
-pub(super) fn read(store: &Store, e: &ExperimentId, id: &str) -> Result<Value> {
+pub(crate) fn read(store: &Store, e: &ExperimentId, id: &str) -> Result<Value> {
     let (run,review,sha):(String,bool,String)=store.db.query_row(
         "SELECT source_run,predecessor IS NOT NULL,report_sha FROM evaluations WHERE id=? AND experiment=? AND report_sha IS NOT NULL",
         params![id,e.as_str()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;

@@ -222,6 +222,18 @@ pub(super) struct Event {
     unit: Option<String>,
     value: Option<String>,
 }
+pub(crate) fn portable_event(raw: &[u8], pin: &Value, registration: &Value) -> Result<()> {
+    let ev: Event = wire::decode(raw)?;
+    ensure!(
+        ev.schema == "observation/1"
+            && pin["sha"] == digest(&ev)?
+            && pin["seq"] == ev.seq
+            && registration["id"] == ev.source
+            && registration["clock"] == ev.clock,
+        "portable observation mismatch"
+    );
+    Ok(())
+}
 impl Event {
     fn validate(&self, db: &Connection, e: &str, src: &Source) -> Result<i64> {
         let n = seq(&self.seq)?;

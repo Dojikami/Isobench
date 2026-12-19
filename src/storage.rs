@@ -228,7 +228,7 @@ pub struct Store {
     pub(crate) root: PathBuf,
     pub(super) history: crate::integrity::History,
     pub(crate) db: Connection,
-    _lock: File,
+    pub(crate) _lock: File,
     pub runtime: Option<crate::runtime::Runtime>,
 }
 impl Store {
@@ -284,6 +284,10 @@ impl Store {
         );
         let lock = File::open(root.join("writer.lock")).context("catalog not initialized")?;
         publication_lock(&lock, true)?;
+        ensure!(
+            !root.join("recovery.pending").try_exists()?,
+            "recovery pending"
+        );
         for name in ["controller.sqlite-wal", "controller.sqlite-journal"] {
             let path = root.join(name);
             if path.try_exists()? {
@@ -403,6 +407,10 @@ impl Store {
             writer
                 .try_lock()
                 .context("another writer holds this installation")?;
+            ensure!(
+                !root.join("recovery.pending").try_exists()?,
+                "recovery pending"
+            );
             let lock = File::options()
                 .read(true)
                 .create_new(!exists)

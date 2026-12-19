@@ -145,6 +145,8 @@ An export includes protected inputs. Keep its expected digest separately.
 | `resume RUN` and `cancel RUN` | Resume with the original build and bindings or cancel pending work. Only one writer operates at a time. A missing result after dispatch becomes an interrupted operation. |
 | `report RUN` | Obtain an optional method view. A reader failure leaves authoritative results intact. |
 | `check DIRECTORY --expect SEAL` | Check integrity without loading code. Add a locally trusted `--profile` to recheck an assessment. Code from the export is never executed. |
+| [`portable`](docs/recovery.md#exchange-a-result) | Export an authorized revision or stage summary. Check a release offline and admit it under a fresh, data-only namespace. |
+| [`recovery`](docs/recovery.md#protect-an-installation) | Back up and rehearse a quiescent installation. Repair missing data under the surviving original owner after an explicit review. |
 
 Pass `--home` or set `ISOBENCH_HOME` for stateful commands. Execution, planning,
 resumption and method reports need `--profile`. Inspect the returned JSON even

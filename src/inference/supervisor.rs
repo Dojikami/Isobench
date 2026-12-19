@@ -214,6 +214,7 @@ impl Budget {
 
 mod acknowledgements;
 pub use acknowledgements::acknowledge;
+pub(crate) use acknowledgements::check_coverage;
 mod control;
 pub(crate) use control::{Link, Owner};
 mod journal;

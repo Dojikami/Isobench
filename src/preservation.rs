@@ -13,7 +13,20 @@ use std::{collections::BTreeSet, path::Path};
 use wire::{Submission, digest, hash};
 
 mod files;
-pub(crate) use files::{measurement_file, parents, report};
+pub(crate) use files::{directory, measurement_file, parents, report, single};
+
+pub(crate) fn objects(r: &Record) -> Result<Vec<(String, Vec<u8>)>> {
+    let Some((_, b)) = sealed(r)? else {
+        return Ok(vec![]);
+    };
+    let mut objects = Vec::new();
+    for bytes in b.files {
+        objects.push((hash(bytes), bytes.to_vec()));
+    }
+    let bytes = serde_json::to_vec(&b.manifest)?;
+    objects.push((hash(&bytes), bytes));
+    Ok(objects)
+}
 
 pub(crate) fn manifest(r: &Record) -> Result<Option<Value>> {
     Ok(sealed(r)?.map(|(_, b)| b.manifest))

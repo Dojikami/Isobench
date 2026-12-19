@@ -186,6 +186,26 @@ mod platform {
             }
         }
     }
+
+    #[test]
+    fn lost_directory_events_invalidate_the_session() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut dir = Directory::new(root.path())?;
+        // Withhold draining until the 64 KiB notification queue overflows.
+        for i in 0..2048 {
+            let path = root.path().join(format!(".stage-{i:016x}"));
+            File::create_new(&path)?;
+            std::fs::remove_file(path)?;
+        }
+        for _ in 0..100 {
+            if let Err(e) = dir.drain(|_| Ok(())) {
+                ensure!(e.to_string().contains("watch overflow"), "{e}");
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        anyhow::bail!("overflow was not detected")
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 //! One durable decision per local command. Redelivery returns the original
 //! references. An accepted resume is never a second request for execution.
-mod assessment;
+pub(crate) mod assessment;
 mod decision;
 pub mod execution;
 pub(crate) mod measurement;

@@ -26,6 +26,8 @@ pub enum Access<'a> {
     Finish(&'a fs::File),
     Abandon(&'a fs::File, &'a str),
     Snapshot,
+    /// Isolated data and archive, original identity and external checkpoints.
+    Staged(&'a Path),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -183,6 +185,9 @@ impl History {
     pub(crate) fn witnesses(&self) -> PathBuf {
         self.guard.join("allocations")
     }
+    pub(crate) fn guard(&self) -> &Path {
+        &self.guard
+    }
     pub fn actor(&self) -> &str {
         &self.actor
     }
@@ -272,7 +277,12 @@ impl History {
     pub fn open(db: &Connection, root: &Path, access: Access<'_>) -> Result<Self> {
         let fresh = matches!(access, Access::Initialize(_) | Access::Resident(_, true));
         let caller = Caller::current()?;
-        let location = hash(root.to_str().context("non UTF-8 home")?.as_bytes());
+        let home = if let Access::Staged(home) = access {
+            home
+        } else {
+            root
+        };
+        let location = hash(home.to_str().context("non UTF-8 home")?.as_bytes());
         let guard = std::env::var_os("ISOBENCH_CHECKPOINTS")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join("checkpoints"));
@@ -363,7 +373,7 @@ impl History {
             | Access::Inspect(f)
             | Access::Abandon(f, _)
             | Access::Finish(f) => h.verify_lock(f, fresh)?,
-            Access::Snapshot => (),
+            Access::Snapshot | Access::Staged(_) => (),
         }
         // Hook notifications are hints. Re-read final rows inside the
         // transaction, including after a statement or savepoint rollback.
@@ -436,22 +446,29 @@ impl History {
                     "noncanonical abandonment"
                 );
             }
-            for c in entry.changes {
+            let staged = matches!(access, Access::Staged(_));
+            let mut changes = entry.changes;
+            for c in &mut changes {
                 ensure!(
                     h.index.rows.get(&c.key) == c.before.as_ref()
                         && c.row.as_ref().map(fingerprint).transpose()? == c.after,
                     "invalid recovery delta"
                 );
-                if let Some(after) = c.after {
-                    h.index.rows.insert(c.key, after);
+                if staged {
+                    continue;
+                }
+                if let Some(after) = c.after.take() {
+                    h.index.rows.insert(std::mem::take(&mut c.key), after);
                 } else {
                     h.index.rows.remove(&c.key);
                 }
             }
-            if seq == last {
+            if staged {
+                h.index.apply(&changes);
+            } else if seq == last {
                 h.index.rebuild();
             }
-            if seq == last
+            if (staged || seq == last)
                 && let Some(state) = entry.state
             {
                 let actual = if entry.schema == "recovery/4" {

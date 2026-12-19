@@ -311,9 +311,19 @@ requires evaluation authority. A new calculation takes a new snapshot.
 Retain the protected `measurements` files, controller store, original
 publications and reports, recovery history and approved code together.
 Limits include eight sources per metric, 4,096 indexed payloads and
-16 MiB of raw input per source for a reduction, and 4 MiB per output
-artifact including its input snapshot. A selection exceeding these limits
-fails without publishing a partial measurement.
+16 MiB of raw input per source for a reduction and 4 MiB per stored
+measurement object. An oversized selection cannot commit a measurement.
+
+Version 0.16.0 keeps reading inline `measurement/1` artifacts unchanged.
+New `measurement/2` artifacts pin selected data by `data_sha`.
+Identical selections can share one protected data file. The result still
+records its own cutoff, computation time, controller, output and definition
+pin. Both new objects use `canonical-json/1` with UTF-16 key ordering,
+interoperable integers and strings for exact measured values. Readers
+reconstruct the full input before checking its original logical digest.
+A damaged shared file affects every dependent result. Keep it even if
+newer calculations select different data. [Portable selections](recovery.md)
+carry both objects and referenced evidence.
 
 ### Add a reduction
 

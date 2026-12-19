@@ -11,6 +11,43 @@ use std::{
 };
 use wire::{digest, hash};
 
+pub(crate) fn portable_metric(raw: &[u8]) -> Result<Value> {
+    let metric: metric::Metric = wire::decode(raw)?;
+    ensure!(serde_json::to_vec(&metric)? == raw, "metric encoding");
+    Ok(serde_json::to_value(metric)?)
+}
+
+/// Read legacy inline cuts in place. External inputs are immutable, versioned
+/// JSON values, never instructions for selecting the current observation set.
+pub(crate) fn expand(raw: &[u8], get: impl FnOnce(&str) -> Result<Vec<u8>>) -> Result<Value> {
+    let mut v: Value = wire::decode(raw)?;
+    ensure!(
+        v["input"].is_object() && v["output"].is_object(),
+        "invalid measurement"
+    );
+    match v["schema"].as_str() {
+        Some("measurement/1") => {
+            ensure!(v["input"]["data"].is_object(), "missing measurement data")
+        }
+        Some("measurement/2") => {
+            ensure!(
+                commands::canonical(&v)? == raw && v["input"].get("data").is_none(),
+                "noncanonical measurement"
+            );
+            let sha = v["data_sha"].as_str().context("missing data pin")?;
+            let bytes = get(sha)?;
+            let data: Value = wire::decode(&bytes)?;
+            ensure!(
+                data.is_object() && hash(&bytes) == sha && commands::canonical(&data)? == bytes,
+                "invalid measurement data"
+            );
+            v["input"]["data"] = data;
+        }
+        _ => bail!("unsupported measurement revision"),
+    }
+    Ok(v)
+}
+
 // These are ordered serde_json bytes, not canonical JSON. Changing a
 // fingerprint requires a new version and a reader for the original format.
 #[cfg(test)]
@@ -59,6 +96,7 @@ fn legacy_bytes_and_fingerprints() -> Result<()> {
 mod decimal;
 mod metric;
 mod stream;
+pub(crate) use stream::portable_event;
 mod work;
 use decimal::Format;
 use metric::Metric;
@@ -361,7 +399,7 @@ pub(super) fn summary(s: &Store, e: &ExperimentId) -> Result<Value> {
         "qualifications":rows("SELECT q.evaluation,q.report_sha,q.reviewer,q.revision,q.reviewed_at FROM evaluation_qualifications q JOIN evaluations v ON v.id=q.evaluation WHERE v.experiment=? ORDER BY q.rowid")?}),
     )
 }
-pub(super) fn read(
+pub(crate) fn read(
     s: &Store,
     e: &ExperimentId,
     id: &str,

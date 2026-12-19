@@ -9,9 +9,11 @@ mod inference;
 mod installation;
 mod integrity;
 mod planning;
+mod portable;
 mod preservation;
 mod provision;
 mod record;
+mod recovery;
 mod runtime;
 mod storage;
 #[cfg(test)]
@@ -62,6 +64,16 @@ struct Inputs {
 }
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 enum Command {
+    /// Exchange sealed data without transferring authority.
+    Portable {
+        #[command(subcommand)]
+        action: portable::Action,
+    },
+    /// Protect, stage and recover the original installation offline.
+    Recovery {
+        #[command(subcommand)]
+        action: recovery::Action,
+    },
     /// Hold the installation lock and serve authenticated local commands.
     Serve,
     /// Stop an idle local controller.
@@ -426,6 +438,17 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
         bail!("local_operator_only")
     }
     match cli.action {
+        Command::Portable { action } => {
+            ensure!(session.resident.is_none(), "requires offline controller");
+            action.run(cli.home.as_deref(), actor)
+        }
+        Command::Recovery { action } => {
+            ensure!(
+                actor.is_none() && session.resident.is_none(),
+                "requires offline owner"
+            );
+            action.run(cli.home.as_deref().context("supply --home")?)
+        }
         Command::Serve | Command::Shutdown => bail!("controller command required"),
         Command::Governance { action } => action.run(
             cli.home.as_deref().context("supply --home")?,
