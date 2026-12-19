@@ -168,10 +168,16 @@ pub fn apply(
         Action::Resume {
             experiment: e,
             steps,
+            load,
         } => {
             active(tx, e)?;
             ensure!((1..=256).contains(steps), "invalid_steps");
-            Ok(json!({"experiment":e,"accepted_steps":steps}))
+            let mut refs = json!({"experiment":e,"accepted_steps":steps});
+            if let Some(target) = load {
+                ensure!(target.steps() == *steps, "invalid_steps");
+                refs["load"] = json!(target);
+            }
+            Ok(refs)
         }
         Action::CancelEvaluation {
             experiment: e,

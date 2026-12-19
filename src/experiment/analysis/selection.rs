@@ -501,15 +501,46 @@ pub(super) fn limitations(
     cut: &Value,
     v: &Value,
 ) -> Result<BTreeSet<&'static str>> {
-    let mut issues = BTreeSet::new();
     let data = &cut["input"]["data"];
     let current = runs(db, e)?;
+    let mut issues = selection_issues(
+        db,
+        e,
+        data,
+        &current,
+        v["metric"]["work"]["eligibility"] == "independent",
+    )?;
     if array(&v["runs"])? != current {
         issues.insert("execution_history_changed");
     }
     if !array(&cut["coverage_changed_since_cutoff"])?.is_empty() {
         issues.insert("source_coverage_changed");
     }
+    if !data["reports"].is_object() && v["partial_run_coverage"] == true {
+        issues.insert("partial_run_coverage");
+    }
+    Ok(issues)
+}
+
+// The same known defects and superseding judgments govern analysis and
+// current range use. A replay of a historical measurement never calls this.
+pub(in crate::experiment) fn work_limitations(
+    db: &Connection,
+    e: &str,
+    data: &Value,
+    independent: bool,
+) -> Result<BTreeSet<&'static str>> {
+    selection_issues(db, e, data, &runs(db, e)?, independent)
+}
+
+fn selection_issues(
+    db: &Connection,
+    e: &str,
+    data: &Value,
+    current: &[Value],
+    independent: bool,
+) -> Result<BTreeSet<&'static str>> {
+    let mut issues = BTreeSet::new();
     if db.query_row("SELECT EXISTS(SELECT 1 FROM collection_profiles WHERE experiment=? AND blocked IS NOT NULL)",[e],|r|r.get::<_,bool>(0))?{
         issues.insert("essential_capture_unavailable");
     }
@@ -554,7 +585,7 @@ pub(super) fn limitations(
             }
             // A diagnostic cut can illustrate what changed. Only selection
             // under the independent rule checks the revised qualifications.
-            if v["metric"]["work"]["eligibility"] != "independent" {
+            if !independent {
                 let corrected = review.policy.method()?;
                 if reports.values().any(|r| r["method_sha"] == corrected) {
                     issues.insert("correction_requires_independent_review");
@@ -570,9 +601,6 @@ pub(super) fn limitations(
                     .any(|o| o["id"] == r["operation"] && o["state"] != "running")
         }) {
             issues.insert("observation_cut_precedes_execution");
-        }
-        if v["partial_run_coverage"] == true {
-            issues.insert("partial_run_coverage");
         }
     }
     Ok(issues)

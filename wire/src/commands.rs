@@ -66,6 +66,30 @@ pub struct Command {
     pub request: Action,
 }
 
+/// Narrow a normal resume to one original direct-load coordinate.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadStep {
+    Offer(RunId),
+    Finish(RunId),
+}
+impl LoadStep {
+    // Only an omitted selector allows an untargeted resume. An explicit
+    // null must never broaden a finish request to include execution.
+    fn selected<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(d).map(Some)
+    }
+
+    pub fn steps(&self) -> u16 {
+        match self {
+            // Publish the sealed submission to close the workload's
+            // activity budget before offering another coordinate.
+            Self::Offer(_) => 2,
+            Self::Finish(_) => 3,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
 pub enum Action {
@@ -98,6 +122,12 @@ pub enum Action {
     Resume {
         experiment: ExperimentId,
         steps: u16,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "LoadStep::selected"
+        )]
+        load: Option<LoadStep>,
     },
     #[serde(rename = "evaluation.request/1")]
     Reassess {

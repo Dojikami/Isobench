@@ -212,7 +212,9 @@ def phase(timings, prefix, total, elapsed_ns):
     from decimal import Decimal
     tokens = timings.get(prefix + "_n")
     ms = timings.get(prefix + "_ms")
-    if not (bounded_count(tokens) and 0 < tokens <= total and type(ms) in (int, Decimal) and ms > 0):
+    require(tokens is None or bounded_count(tokens))
+    require(ms is None or (type(ms) in (int, Decimal) and ms >= 0))
+    if not tokens or tokens > total or not ms:
         return None
     _, digits, exponent = Decimal(ms).as_tuple()
     if not -6 <= exponent <= 0 or len(digits) > 16:
@@ -224,7 +226,11 @@ def phase(timings, prefix, total, elapsed_ns):
 
 
 def streaming(data, offer, timing, models_sha):
-    from decimal import Decimal
+    from decimal import Decimal, InvalidOperation
+
+    def nonfinite(_):
+        raise ValueError("non-finite stream number")
+
     fields = ("clock", "resolution_ns", "start_ns", "sent_ns", "end_ns")
     stream = dict(schema="chat.stream/1", models_sha=models_sha, timing_sha=sha(encode(timing)),
                   **{k: timing[k] for k in fields}, chunks=[])
@@ -255,7 +261,11 @@ def streaming(data, offer, timing, models_sha):
         # No tool calls, attribution changes, alternate choices, post-finish
         # deltas or repeated usage. Empty role and reasoning frames do not
         # define a first text token.
-        event = json.loads(payload.decode("utf-8"), object_pairs_hook=unique, parse_float=Decimal)
+        try:
+            event = json.loads(payload.decode("utf-8"), object_pairs_hook=unique,
+                               parse_float=Decimal, parse_constant=nonfinite)
+        except InvalidOperation as error:
+            raise ValueError("invalid stream number") from error
         if provider is None:
             provider = event["id"]
         require(isinstance(provider, str) and event["id"] == provider
@@ -264,8 +274,8 @@ def streaming(data, offer, timing, models_sha):
             choice, = event["choices"]
             delta = choice["delta"]
             require(finish is None and type(choice["index"]) is int and choice["index"] == 0
-                    and delta.get("role", "assistant") == "assistant"
-                    and not delta.get("tool_calls") and not delta.get("function_call"))
+                    and delta.get("role") in (None, "assistant")
+                    and delta.get("tool_calls") in (None, []) and delta.get("function_call") is None)
             content = delta.get("content")
             if content is not None:
                 require(type(content) is str)
@@ -281,7 +291,7 @@ def streaming(data, offer, timing, models_sha):
             require(finish is not None and usage is None)
             usage = event["usage"]
         if event.get("timings") is not None and finish is not None:
-            require(timings is None)
+            require(timings is None and isinstance(event["timings"], dict))
             timings = event["timings"]
     require(done and finish and not data[pos:].strip(b"\r\n"))
     if isinstance(timings, dict) and isinstance(usage, dict):
@@ -570,6 +580,7 @@ def run(address, port, destination, model, journal, *options):
     clock = os.urandom(16).hex()
     if "--clock" in options:
         i = options.index("--clock")
+        require(i + 1 < len(options))
         clock = options[i+1]
         require(re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}", clock) and not clock.startswith("--"))
         options = options[:i] + options[i+2:]

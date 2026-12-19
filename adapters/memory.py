@@ -49,9 +49,9 @@ def collect(directory, sources, resource, clock, period_ns, window):
     directory.mkdir(mode=0o700)
     resolution = math.ceil(time.get_clock_info("monotonic").resolution * 1e9)
     deadline = time.monotonic_ns()
-    peak_cost = 0
     total = None
     for number, source in enumerate(sources):
+        peak_cost = 0
         with (directory / f"{number}.jsonl").open("xb") as readings, (
                 directory / f"{number}.times").open("x", encoding="ascii") as times:
             for seq in range(1, window + 1):

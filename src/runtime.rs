@@ -43,6 +43,7 @@ pub struct Runtime {
 pub type Writer<'a> = RefCell<&'a mut Store>;
 pub struct Resume {
     pub evaluation: Option<wire::commands::EvaluationId>,
+    pub load: Option<wire::commands::LoadStep>,
     pub actor: String,
     pub experiment: wire::commands::ExperimentId,
     pub installation: crate::Installation,
@@ -72,6 +73,7 @@ impl Resume {
             &install,
             self.steps,
             self.evaluation.as_ref().map(|id| id.as_str()),
+            self.load.as_ref(),
         )
         .await
         .map_err(experiment::resume_error)
@@ -320,6 +322,7 @@ impl Store {
                     cli.action,
                     Command::Experiment {
                         action: experiment::Cli::Resume { .. }
+                            | experiment::Cli::LoadStep { .. }
                             | experiment::Cli::Evaluate { .. }
                             | experiment::Cli::Ingest { .. }
                             | experiment::Cli::CancelEvaluation { .. }

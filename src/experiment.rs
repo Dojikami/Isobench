@@ -17,7 +17,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, pa
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use wire::commands::{
-    self, Action, Command, CommandId, EvaluationId, ExperimentId, ObligationId, OperationId, RunId,
+    self, Action, Command, CommandId, EvaluationId, ExperimentId, LoadStep, ObligationId,
+    OperationId, RunId,
 };
 
 fn fresh<T: TryFrom<String, Error = &'static str>>() -> T {
@@ -120,6 +121,20 @@ pub enum Cli {
         experiment: ExperimentId,
         #[arg(long, default_value_t = 32)]
         steps: u16,
+    },
+    /// Resume one original load coordinate on its resident writer.
+    LoadStep {
+        experiment: ExperimentId,
+        /// Offer a single pending request and publish its sealed submission.
+        #[arg(
+            long,
+            conflicts_with = "finish_load",
+            required_unless_present = "finish_load"
+        )]
+        offer_load: Option<RunId>,
+        /// Publish and assess an executed request without starting another.
+        #[arg(long)]
+        finish_load: Option<RunId>,
     },
     /// Commission a new evaluation against a sealed source and its last evaluation.
     Reassess {
@@ -377,7 +392,27 @@ impl Cli {
                 evaluation,
                 steps,
             },
-            Self::Resume { experiment, steps } => Action::Resume { experiment, steps },
+            Self::Resume { experiment, steps } => Action::Resume {
+                experiment,
+                steps,
+                load: None,
+            },
+            Self::LoadStep {
+                experiment,
+                offer_load,
+                finish_load,
+            } => {
+                let load = match (offer_load, finish_load) {
+                    (Some(id), None) => LoadStep::Offer(id),
+                    (None, Some(id)) => LoadStep::Finish(id),
+                    _ => bail!("select one load step"),
+                };
+                Action::Resume {
+                    experiment,
+                    steps: load.steps(),
+                    load: Some(load),
+                }
+            }
             Self::Retry { experiment, run } => Action::Retry { experiment, run },
             Self::Conclude {
                 experiment,
@@ -588,9 +623,13 @@ fn accept(
             &load()?,
             None,
         )?),
-        Action::Resume { experiment, .. } => {
+        Action::Resume {
+            experiment,
+            load: target,
+            ..
+        } => {
             decision::active(&store.db, experiment)?;
-            execution::permit_next(store, experiment, load)?;
+            execution::permit_next(store, experiment, load, target.as_ref())?;
             None
         }
         Action::Reconcile {
@@ -763,17 +802,22 @@ fn deliver(
         }
     };
     let resume = match cmd.request {
-        Action::Resume { experiment, steps } => Some((experiment, steps, None)),
+        Action::Resume {
+            experiment,
+            steps,
+            load,
+        } => Some((experiment, steps, None, load)),
         Action::Evaluate {
             experiment,
             evaluation,
             steps,
-        } => Some((experiment, steps, Some(evaluation))),
+        } => Some((experiment, steps, Some(evaluation), None)),
         _ => None,
     };
-    if new && let Some((experiment, steps, evaluation)) = resume {
+    if new && let Some((experiment, steps, evaluation, load)) = resume {
         let launch = crate::runtime::Resume {
             evaluation,
+            load,
             actor: store.history.actor().into(),
             experiment,
             steps,

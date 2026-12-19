@@ -244,7 +244,7 @@ pub(super) fn compute(
     let mut data = if let Some(w) = &m.work
         && m.inference.is_none()
     {
-        work::snapshot(s, e, w, at)?
+        work::snapshot(s, e, w, at, false)?
     } else {
         // Resolve identities from the controller, never from the collector.
         let rows = |sql| query::rows(&s.db, sql, key);

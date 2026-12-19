@@ -168,7 +168,10 @@ class Operating(Fixture):
         result = self.compute()["output"]
         self.assertFalse(result["covered"])
         self.assertEqual(result["points"][0]["reliability"],
-                         dict(planned=2, positions=2, issued=2, sealed_responses=1))
+                         dict(planned=2, positions=2, offers=2, dispatched=1, prevented=0,
+                              uncertain_dispatch=1, sealed_responses=1, quality_passes=1))
+        self.assertEqual([r["dispatch"] for r in result["points"][0]["requests"]],
+                         ["confirmed", "uncertain"])
         self.assertIn("missing_stream", result["points"][0]["gaps"])
         self.assertEqual(self.show()["inference_budget"]["committed"], 1)
         self.assertEqual(len(self.server.requests), 2)
@@ -212,7 +215,10 @@ class Operating(Fixture):
         self.assertEqual(self.server.paths, ["/v1/models"])
         self.assertEqual(len(self.show()["inference_calls"]), 1)
         self.assertEqual(self.show()["inference_budget"]["consumed"], 0)
-        self.assertEqual(self.compute()["output"]["points"][0]["reliability"]["planned"], 3)
+        point, = self.compute()["output"]["points"]
+        self.assertEqual(point["reliability"], dict(planned=3, positions=3, offers=1, dispatched=0,
+                         prevented=1, uncertain_dispatch=0, sealed_responses=0, quality_passes=0))
+        self.assertEqual([r["dispatch"] for r in point["requests"]], ["prevented", "no_offer", "no_offer"])
 
     def test_shared_direct_scheduling(self):
         self.binding["admission"] = dict(location="fixture", inference=dict(positions=2, sharing="fixture"))

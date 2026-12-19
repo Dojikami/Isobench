@@ -11,7 +11,7 @@ pub(super) struct Rule {
 }
 impl Rule {
     pub(super) fn matches_load(&self, load: &crate::catalog::Load) -> bool {
-        self.perspective == "original"
+        matches!(self.perspective.as_str(), "original" | "retrospective")
             && self.eligibility == load.eligibility
             && self.criteria.as_slice() == [load.criterion.as_str()]
     }
@@ -31,7 +31,13 @@ impl Rule {
         self.rate.validate()
     }
 }
-pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Result<Value> {
+pub(super) fn snapshot(
+    s: &Store,
+    e: &ExperimentId,
+    rule: &Rule,
+    at: i64,
+    inference: bool,
+) -> Result<Value> {
     let key = e.as_str();
     let rows = |sql| query::rows(&s.db, sql, key);
     let runs=rows("SELECT x.id AS run,x.planned,x.state,x.predecessor,x.activity,p.revision,p.combination,p.repetition,
@@ -76,8 +82,12 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
                 };
                 applicability.insert((id.clone(), text(&a["target"])?.to_owned()), applies);
             }
-            reports.insert(id.clone(),json!({"method_sha":report["method_sha"],"qualification":report["qualification"],
-                "scope":report["approval"]["scope"],"limitations":report["approval"]["limitations"],"report_sha":row["report_sha"]}));
+            let mut selected_report = json!({"method_sha":report["method_sha"],"qualification":report["qualification"],
+                "scope":report["approval"]["scope"],"limitations":report["approval"]["limitations"],"report_sha":row["report_sha"]});
+            if inference && report["qualification"] == "operator_evidence" {
+                selected_report["approval_expires"] = report["approval"]["expires"].clone();
+            }
+            reports.insert(id.clone(), selected_report);
         }
         row["applicable"] = json!(
             applicability

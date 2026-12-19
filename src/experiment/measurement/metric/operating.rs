@@ -2,7 +2,18 @@
 //! exact offered shape. Neither a neighbouring point nor a retry can fill it.
 use super::*;
 mod hardware;
-use crate::experiment::execution;
+use crate::experiment::{analysis, execution};
+
+const CURRENT: &str = "operating-range/2";
+
+fn limitations(s: &Store, e: &ExperimentId, data: &Value) -> Result<BTreeSet<&'static str>> {
+    analysis::work_limitations(
+        &s.db,
+        e.as_str(),
+        data,
+        data["points"][0]["load"]["eligibility"] == "independent",
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +75,9 @@ pub(crate) fn range(
     let output = &result["output"];
     let now = governance::now()?;
     ensure!(
-        output["schema"] == "operating-range/1"
+        output["schema"] == CURRENT
             && array(&result["coverage_changed_since_cutoff"])?.is_empty()
+            && limitations(s, e, &result["input"]["data"])?.is_empty()
             && result["input"]["computed_at"]
                 .as_i64()
                 .is_some_and(|t| t <= now)
@@ -154,6 +166,10 @@ impl Rule {
         for id in &m.sources {
             let source = stream::source(&s.db, key, id)?;
             ensure!(
+                source.priority == "essential",
+                "essential hardware source required"
+            );
+            ensure!(
                 source.resource.as_ref() == Some(&load.resource)
                     && source
                         .kinds
@@ -173,8 +189,13 @@ impl Rule {
         at: i64,
         data: &mut Value,
     ) -> Result<()> {
-        let mut quality =
-            work::snapshot(s, e, m.work.as_ref().context("missing quality rule")?, at)?;
+        let mut quality = work::snapshot(
+            s,
+            e,
+            m.work.as_ref().context("missing quality rule")?,
+            at,
+            true,
+        )?;
         for run in quality["runs"].as_array_mut().context("runs")? {
             run["capture"] = capture(s, run)?;
         }
@@ -183,6 +204,10 @@ impl Rule {
             .unwrap()
             .append(quality.as_object_mut().unwrap());
         data["points"] = json!(points(s, e)?);
+        // Preserve the selection decision at this cutoff, including known
+        // defects on methods used elsewhere, without recording their origin.
+        data["operating_rule"] = json!(CURRENT);
+        data["qualification_gaps"] = json!(limitations(s, e, data)?);
         data["calls"]=json!(query::rows(&s.db,"SELECT i.*,o.run,o.actor,a.configuration
             FROM inference_calls i JOIN operations o ON i.operation=o.id JOIN admissions a ON a.operation=o.id
             WHERE i.experiment=? ORDER BY i.ordinal",e.as_str())?);
@@ -217,6 +242,25 @@ impl Rule {
     ) -> Result<Value> {
         let data = &input["data"];
         verify(s, e, data)?;
+        let current = match data.get("operating_rule") {
+            None => false, // M18 cuts predate freshness and dispatch accounting.
+            Some(v) if v == CURRENT => true,
+            _ => bail!("unknown operating rule"),
+        };
+        let mut shared_gaps = BTreeSet::new();
+        if current {
+            for gap in array(&data["qualification_gaps"])? {
+                shared_gaps.insert(text(gap)?);
+            }
+            // A load varies request limits within a single deployment.
+            let discovery: BTreeSet<_> = array(&data["runs"])?
+                .iter()
+                .filter_map(|r| r["capture"]["observation"]["stream"]["models_sha"].as_str())
+                .collect();
+            if discovery.len() > 1 {
+                shared_gaps.insert("discovery_changed");
+            }
+        }
         let format = Format {
             unit: "tasks".into(),
             precision: 18,
@@ -225,6 +269,21 @@ impl Rule {
         };
         let quality = work::reduce(data, m.work.as_ref().context("missing work")?, &format)?;
         let mut expires = m.qualification.expires;
+        if current {
+            for report in data["reports"]
+                .as_object()
+                .context("missing reports")?
+                .values()
+            {
+                if report["qualification"] == "operator_evidence" {
+                    expires = expires.min(
+                        report["approval_expires"]
+                            .as_i64()
+                            .context("missing approval expiry")?,
+                    );
+                }
+            }
+        }
         for point in array(&data["points"])? {
             if let Some(t) = point["controls_expire"].as_i64() {
                 expires = expires.min(t);
@@ -243,12 +302,15 @@ impl Rule {
         let mut results = vec![];
         for point in array(&data["points"])? {
             let load = &point["load"];
-            let mut gaps = BTreeSet::new();
+            let mut gaps = shared_gaps.clone();
             let mut limits = BTreeSet::new();
             let mut requests = vec![];
             let mut intervals = vec![];
             let mut successes = 0usize;
             let mut attempts = 0usize;
+            let mut dispatched = 0usize;
+            let mut prevented = 0usize;
+            let mut passes = 0usize;
             let mut prompt = BTreeSet::new();
             let mut completion = BTreeSet::new();
             let mut providers = BTreeSet::new();
@@ -270,11 +332,37 @@ impl Rule {
                 }
                 let passed = array(&quality["groups"])?
                     .iter()
-                    .any(|g| g["planned"] == run["planned"] && g["count"] == "1");
+                    .any(|g| g["planned"] == run["planned"] && g["count"] == "1")
+                    && (!current
+                        || array(&data["results"])?.iter().any(|r| {
+                            r["run"] == run["run"]
+                                && r["applicable"] == true
+                                && r["eligible"] == true
+                                && r["verdict"] == "pass"
+                        }));
                 if !passed {
                     gaps.insert("quality_not_established");
                 }
                 request["quality_pass"] = json!(passed);
+                passes += usize::from(passed);
+                if current {
+                    // Only a verified response proves dispatch. A reservation
+                    // or an activation without settlement remains uncertain.
+                    request["dispatch"] = json!(match call {
+                        None => "no_offer",
+                        Some(c)
+                            if c["allocation"] == "consumed" && c["response_sha"].is_string() =>
+                        {
+                            dispatched += 1;
+                            "confirmed"
+                        }
+                        Some(c) if c["allocation"] == "returned" => {
+                            prevented += 1;
+                            "prevented"
+                        }
+                        _ => "uncertain",
+                    });
+                }
                 if let Some(c) = call {
                     attempts += 1;
                     request["operation"] = c["operation"].clone();
@@ -427,14 +515,26 @@ impl Rule {
                 "qualified"
             };
             let positive = |n: i64| (n > 0).then(|| n.to_string());
-            results.push(json!({"configuration":point["configuration"],"context_tokens":load["context_tokens"],
+            let mut result = json!({"configuration":point["configuration"],"context_tokens":load["context_tokens"],
                 "max_tokens":point["request"]["max_tokens"],"concurrency":load["concurrency"],
                 "observed_peak_concurrency":concurrent,"observed_prompt_tokens":prompt,"observed_completion_tokens":completion,
                 "status":status,"gaps":gaps,"limiting_constraints":limits,"eligibility":load["eligibility"],
-                "reliability":{"planned":point["repetitions"],"positions":requests.len(),"issued":attempts,"sealed_responses":successes},
+                "reliability":{"planned":point["repetitions"],"positions":requests.len(),"sealed_responses":successes},
                 "max_first_token_ns":positive(first_max),"max_end_to_end_ns":positive(elapsed_max),
                 "shared_peak_bytes":if requests.iter().any(|r|r["shared_peak_bytes"].is_string()){Some(peak.to_string())}else{None},
-                "requests":requests}));
+                "requests":requests});
+            if current {
+                result["models_sha"] = json!(discovery);
+                let counts = &mut result["reliability"];
+                counts["offers"] = json!(attempts);
+                counts["dispatched"] = json!(dispatched);
+                counts["prevented"] = json!(prevented);
+                counts["uncertain_dispatch"] = json!(attempts - dispatched - prevented);
+                counts["quality_passes"] = json!(passes);
+            } else {
+                result["reliability"]["issued"] = json!(attempts);
+            }
+            results.push(result);
         }
         let covered = results
             .iter()
@@ -442,7 +542,7 @@ impl Rule {
             .map(|p| &p["configuration"])
             .collect::<Vec<_>>();
         Ok(
-            json!({"schema":"operating-range/1","scope":"exact_points_only","covered":covered,
+            json!({"schema":if current {CURRENT} else {"operating-range/1"},"scope":"exact_points_only","covered":covered,
             "points":results,"rate_format":m.output,"meter":meter.summary,"expires":meter.expires,
             "adapter_accuracy_ns":self.adapter_accuracy_ns,"clock":self.clock,
             "energy":{"status":"unsupported"},"device_telemetry":{"status":"unsupported"},"cache":{"status":"unsupported"}}),

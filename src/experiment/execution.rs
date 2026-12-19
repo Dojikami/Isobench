@@ -480,12 +480,27 @@ fn review_activity(db: &Connection, e: &ExperimentId, id: &str) -> Result<Activi
 }
 
 type Coordinate = (String, u16, u16, String);
-fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
+fn next_run(
+    store: &Store,
+    e: &ExperimentId,
+    load: Option<&LoadStep>,
+    first: bool,
+) -> Result<Option<Coordinate>> {
+    // Recheck the selected phase both before accepting the command and
+    // after asynchronous preflight. No fallback to a different run.
+    let (target, required) = match load {
+        None => (None, None),
+        Some(LoadStep::Offer(run)) if first => (Some(run.as_str()), Some("pending")),
+        Some(LoadStep::Offer(run) | LoadStep::Finish(run)) => {
+            (Some(run.as_str()), Some("completed"))
+        }
+    };
     let mut stmt=store.db.prepare(
         "SELECT x.id,p.combination,p.repetition,x.origin FROM executions x JOIN planned_runs p ON p.id=x.planned
          JOIN evaluations v ON v.source_run=x.id AND v.predecessor IS NULL JOIN activities a ON a.id=v.activity
-         WHERE x.experiment=? AND a.state IN ('pending','running','finalizing') ORDER BY x.rowid")?;
-    let mut rows = stmt.query([e.as_str()])?;
+         WHERE x.experiment=?1 AND a.state IN ('pending','running','finalizing')
+         AND (?2 IS NULL OR (x.id=?2 AND x.predecessor IS NULL AND x.state=?3)) ORDER BY x.rowid")?;
+    let mut rows = stmt.query(params![e.as_str(), target, required])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         if !store.running(&id) {
@@ -495,14 +510,44 @@ fn next_run(store: &Store, e: &ExperimentId) -> Result<Option<Coordinate>> {
     Ok(None)
 }
 
+fn check_load(store: &Store, e: &ExperimentId, target: &LoadStep) -> Result<()> {
+    ensure!(store.runtime.is_some(), "resident_required");
+    store.permit("read", e.as_str())?;
+    frozen(&store.db, e)?
+        .selection
+        .context("missing load")?
+        .load()?
+        .context("missing load")?;
+    if matches!(target, LoadStep::Offer(_)) {
+        ensure!(
+            query::unresolved(store, e.as_str())?
+                .iter()
+                .all(|op| op["live"] == true)
+                && !store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM executions WHERE experiment=?
+                  AND (predecessor IS NOT NULL OR state NOT IN ('pending','running','completed')))",
+                    [e.as_str()],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            "load_interrupted"
+        );
+    }
+    Ok(())
+}
+
 // Refuse an already prohibited first step before issuing a resume receipt.
 // Every later step and actual invocation still passes its own current check.
 pub fn permit_next(
     store: &Store,
     e: &ExperimentId,
     load: impl FnOnce() -> Result<Installation>,
+    target: Option<&LoadStep>,
 ) -> Result<()> {
-    let Some((run, c, n, _)) = next_run(store, e)? else {
+    if let Some(t) = target {
+        check_load(store, e, t)?;
+    }
+    let Some((run, c, n, _)) = next_run(store, e, target, true)? else {
+        ensure!(target.is_none(), "load_step_unavailable");
         ensure!(outstanding(store, e)?.is_empty(), "inference_in_progress");
         return validate(store, e, &load()?);
     };
@@ -576,6 +621,7 @@ fn step(
     install: &Installation,
     first: bool,
     review: Option<&str>,
+    target: Option<&LoadStep>,
 ) -> Result<Step> {
     if let Some(id) = review {
         let a = review_activity(&store.db, e, id)?;
@@ -584,11 +630,20 @@ fn step(
         store.recover(&mut r)?;
         return evaluation_step(store, e, &a, r);
     }
-    let Some((run, c, n, command)) = next_run(store, e)? else {
+    let Some((run, c, n, command)) = next_run(store, e, target, first)? else {
+        ensure!(!first || target.is_none(), "load_step_unavailable");
         return Ok(Step::Done);
     };
     let w = work(&store.db, &run)?.context("unknown_run")?;
-    if state(&store.db, &w.work)? == "pending" {
+    let phase = state(&store.db, &w.work)?;
+    if !first && matches!(target, Some(LoadStep::Offer(_))) && phase != "finalizing" {
+        return Ok(Step::Done);
+    }
+    if phase == "pending" {
+        ensure!(
+            !matches!(target, Some(LoadStep::Finish(_))),
+            "load_step_unavailable"
+        );
         // A multi-step resume can finish publication and evaluation. A
         // second disposable execution always needs its own selection.
         if !first && install.pins.environment_sha.is_some() {
@@ -675,13 +730,18 @@ pub async fn drive(
     install: &Installation,
     steps: u16,
     review: Option<&str>,
+    target: Option<&LoadStep>,
 ) -> Result<()> {
     if let Some(id) = review {
         assessment::permit(&writer.borrow(), e, id, install)?;
     } else {
         let mut store = writer.borrow_mut();
         validate(&store, e, install)?;
-        reconcile(&mut store, e, Some(install))?;
+        if let Some(t) = target {
+            check_load(&store, e, t)?;
+        } else {
+            reconcile(&mut store, e, Some(install))?;
+        }
     }
     for index in 0..steps {
         let next = {
@@ -693,7 +753,7 @@ pub async fn drive(
             )? {
                 break;
             }
-            step(&mut store, e, install, index == 0, review)?
+            step(&mut store, e, install, index == 0, review, target)?
         };
         match next {
             Step::Done => break,

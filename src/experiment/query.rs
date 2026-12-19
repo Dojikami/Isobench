@@ -98,6 +98,27 @@ fn budget_summary(state: &Value, key: &str, unit: &str, mut budget: Value) -> Re
     Ok(budget)
 }
 
+// A persisted pending reconciliation does not prove that this writer
+// still owns an in-flight invocation. Never hide it from obligations.
+pub(super) fn unresolved(store: &Store, key: &str) -> Result<Vec<Value>> {
+    let mut open = rows(&store.db,
+        "SELECT o.id,o.activity,o.state,o.reconciliation,o.run FROM operations o JOIN activities a ON a.id=o.activity
+        WHERE a.experiment=? AND o.reconciliation<>'resolved'",key)?;
+    for op in &mut open {
+        let run = op
+            .as_object_mut()
+            .context("missing operation")?
+            .remove("run")
+            .context("missing run")?;
+        op["live"] = json!(
+            op["state"] == "running"
+                && op["reconciliation"] == "pending"
+                && run.as_str().is_some_and(|id| store.running(id))
+        );
+    }
+    Ok(open)
+}
+
 pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Value> {
     let db = &store.db;
     let key = id.as_str();
@@ -252,8 +273,7 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     v["obligations"]=json!(rows(db,"SELECT b.id,b.operation,o.assignment,a.id AS activity,a.funding,b.unit,b.amount,b.source,
         CAST(b.revision AS TEXT) AS revision,b.updated FROM obligations b JOIN operations o ON o.id=b.operation
         JOIN activities a ON a.id=o.activity WHERE a.experiment=? AND b.evidence IS NULL ORDER BY b.rowid",key)?);
-    v["unresolved_operations"]=json!(rows(db,"SELECT o.id,o.activity,o.state,o.reconciliation FROM operations o JOIN activities a ON a.id=o.activity
-        WHERE a.experiment=? AND o.reconciliation<>'resolved'",key)?);
+    v["unresolved_operations"] = json!(unresolved(store, key)?);
     v["open_deliverables"] = json!(rows(
         db,
         "SELECT id,deliverable,state FROM activities WHERE experiment=? AND required AND state IN ('pending','running','finalizing') ORDER BY rowid",

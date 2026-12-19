@@ -44,6 +44,26 @@ A missing input stays missing.
 | milestone-16-completion | Version 0.16.3, schema 1401. Pre-loss replay exercise and first external lock protocol. |
 | milestone-16-completion.1 | Version 0.16.4, schema 1401. Forward recovery after loss and explicit offline ownership transition. |
 | milestone-17.1 | Schema 1700. Scoped qualification comparison and complete historical impact links. |
+| milestone-18-rc.1 | Version 0.18.0, schema 1700. Direct streams, linked observation windows and original operating ranges. |
+
+## Moving from 0.18.0 to 0.18.1
+
+Use the new client and resident together. Complete or reconcile prior work
+with its pinned executables. Retain those installations, recovery sets and
+independent checkpoints. Use a fresh home and review changed adapter pins
+before a new load. Test historical readback and restoration on isolated
+copies. A new build needs a fresh recovery set and restoration rehearsal.
+The database schema remains 1700. Keep older writers away from new commands
+and results.
+
+An `operating-range/1` output remains available through measurement replay.
+Its `issued` count includes controller attempts that never sent a request.
+The current range query requires a new calculation under
+[`operating-range/2`](load.md#compute-and-query-a-range). Review any
+corrections, changed coverage and essential source requirements first.
+An old optional window cannot supply a mandatory occupancy measurement.
+The historical cut, its dependencies and the original accounting stay
+unchanged.
 
 ## Moving from 0.17.1 to 0.18.0
 

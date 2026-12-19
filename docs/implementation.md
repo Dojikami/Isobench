@@ -612,12 +612,16 @@ resume commands. Admission checks a profile's concurrency bound inside
 the same reservation transaction. The direct adapter owns transport
 framing. A separate [sampler](../adapters/memory.py) supplies shared
 readings. One [reduction](../src/experiment/measurement/metric/operating.rs)
-selects the whole experiment, original quality judgments and hardware
+selects the whole experiment, applicable quality judgments and hardware
 windows, using the existing measurement objects and impact index. The
 framed writer permits a continuation of a closed window during a call.
 Source registration still requires administration and delivery requires
-collection authority. This design adds no service budget, writer or
-unrestricted execution path.
+collection authority. An offer targets one pending coordinate. A separate
+finish step can advance only publication and evaluation of that execution.
+The current range query shares the analysis checks for later results,
+method defects, essential capture loss and changed work. Measurement
+replay retains the earlier decision. This design adds no service budget,
+writer or unrestricted execution path.
 
 ## What was checked
 

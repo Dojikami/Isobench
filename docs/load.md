@@ -100,17 +100,38 @@ python -I -B tools/run_load.py "$exp" --app "$app" --home "$home" \
     --profile "$roles" --expect "$preview"
 ```
 
-Use one driver per fresh experiment. With `closed_loop`, each completed
-client frees a slot for another offer after a status check. With `waves`,
-the client waits for the entire group. Each resume has at most four steps
-and can start at most one new load request. Controller steps can advance
-other pending publication or evaluation work. A busy service, failed
-request, other writer activity or exhausted budget may underfill a point.
-Review command IDs, `experiment show` and `experiment obligations`.
-The driver cannot renew an expired grant, settle a hold or retry a POST.
-Already accepted commands can finish after an error or client loss. Cancel
-the experiment explicitly to stop further execution. Do not restart the
-driver on a partial installation.
+Use the matching driver and resident controller with one driver per fresh
+experiment. The driver binds each offer to the original run ID for its
+combination and repetition. With `closed_loop`, a completed worker frees a
+slot after a status check. With `waves`, the client waits for the entire
+group, including a smaller last group. Each point finishes before the next.
+
+The resident command `experiment load-step EXP --offer-load RUN` executes
+only that pending coordinate and publishes its sealed submission. Publication
+closes the workload activity so unused funds can return before another offer.
+Command preparation, publication and status checks affect pacing. After all
+offers for a point have returned verified responses, the driver uses
+`experiment load-step EXP --finish-load RUN` to finish outstanding publication,
+assessment and checking for each executed coordinate. This phase cannot
+start service work. Both commands use ordinary resume authorization and
+receipts. A generic `experiment resume` may advance unrelated steps within
+that experiment. Do not use it to assign a request to a worker.
+
+Retain both output streams privately. The driver writes the command ID, phase
+and run before launch on standard error. Standard output includes the schedule,
+timed client outcomes, accepted receipts and a final completion count on
+success. A receipt records acceptance only. The driver checks sealed responses,
+verified publication, allocations and original evaluations against controller state. A pending
+operation counts as a live sibling only while the resident owns the invocation
+and the driver still has the corresponding worker. A restarted writer cannot
+infer liveness from stored state.
+
+On failure, the driver stops refilling slots and prints partial state if the
+controller remains readable. Inspect command IDs, `experiment show` and
+`experiment obligations`. The driver cannot renew an expired grant, settle
+a hold or retry a POST. Already accepted commands can finish after an error
+or client loss. Cancel the experiment explicitly to stop further execution.
+Do not restart the driver on a partial installation.
 
 ## Verify continuity and coverage
 
@@ -137,12 +158,18 @@ can reach the object limit first.
 ## Compute and query a range
 
 Copy the [metric template](../examples/load/metric.json) and supply the
-reviewed preview fingerprint. Match the profile's original quality rule.
+reviewed preview fingerprint. Match the profile's criterion and eligibility.
+Use only essential hardware sources. A load uses one profile and one
+deployment, with only the output limit varied across points. The result
+records each point's distinct `models_sha` values. Changed model-list
+bytes anywhere in the load leave the common deployment unverified.
 Replace the example proof with the operator's evidence covering adapter,
 configuration, resource, clock and any provider counter used. Set
 `provider_phases` only if both phase counters have independent support
 under the tested conditions. Select `require_phases` in the profile before
-planning when missing engine rates must disqualify the point.
+planning when missing engine rates must disqualify the point. The reported
+decimal step in `resolution_ns` describes the precision of a serialized
+duration. Evidence of timer accuracy must come from a separate check.
 
 Apply the metric with `experiment measure EXP METRIC_FILE`. Apply
 the following compute document the same way. Each change needs its
@@ -169,10 +196,18 @@ The mixed measurement also requires read and evaluation access.
 | Prefill | Approved provider prompt-phase token count divided by its own elapsed seconds. Cached input can make this count smaller than total prompt tokens. |
 | Generation | Approved provider generation-phase token count divided by its own elapsed seconds. Chunk counts and first-token latency cannot supply this rate. |
 | Occupancy | Maximum sampled shared occupied bytes safely inside the exchange, with readings bracketing the exchange. Unobserved peaks remain unknown. The meter also reports its whole-window peak separately. |
-| Reliability | Planned repetitions, execution positions including retries, issued requests and sealed responses. A response can still lack a first token or fail its quality check. Retain failures, pending work and unresolved charges. |
+| Reliability | Planned repetitions, execution positions including retries, controller offers, dispatch evidence, sealed responses and quality passes. A sealed response can lack a first token or fail its quality check. |
+
+In `operating-range/2`, each position has a dispatch status. An offer is
+an attempt recorded by the controller. A discovery refusal can use one
+offer and zero provider requests. The `dispatched` count requires a settled
+response digest. A returned allocation counts as `prevented`. All other
+offers count as `uncertain_dispatch` until settled. A position without
+an offer has status `no_offer`. No count estimates unobserved provider
+effects. Retain unresolved charges and inspect obligations before acting.
 
 The immutable selection binds operations, parameter digests, numbered text
-deltas, source references, original reports and charge state. Inspect the
+deltas, source references, selected reports and charge state. Inspect the
 selected raw integers and units before rounding. Rates use exact integer
 arithmetic and one final rounding in the specified format. Engine durations
 keep the precision of the supplied decimal. Adapter intervals use an error
@@ -185,12 +220,31 @@ load. Never subtract unrelated clocks.
 A point qualifies only with complete, unambiguous coverage, a matching
 observed peak, acceptable quality, context and thresholds. Check
 `limiting_constraints` for latency or memory pressure and `gaps` for
-missing evidence. Changed model-list bytes within a point, repeated provider
+missing evidence. Changed model-list bytes across requests, repeated provider
 IDs, retries, unresolved charges and unsupported required phases prevent
 qualification. A binding constraint does not establish a physical cause.
-Energy, cache and device data remain unsupported. The range query refuses
-uncovered settings, expired evidence and changed source coverage. It
-describes the original cutoff. Later corrections require fresh measurement
-and impact review. Historical replay keeps the selected interpretation.
-There is no interpolation, ranking, automatic deployment or change to service
-authority.
+Energy, cache and device data remain unsupported. These measurements
+cannot be used as inputs to comparison analysis.
+
+### Review an evaluator change
+
+Use `experiment measurement` with `--replay` to reconstruct the exact
+judgments and observations selected at the cutoff. Historical replay
+preserves earlier qualification, including version 1 outputs.
+`experiment range` checks present eligibility as well. New execution
+history, changed source coverage, essential capture loss, expiry,
+superseding judgments and known defects in a selected method invalidate
+current use. Commissioning a correction is enough to flag that method
+wherever it was used. The scope of an unrelated review stays private.
+
+Review the affected records with `experiment impact`. After a corrected
+evaluation is complete, obtain independent qualification for the exact
+report. Register a higher metric revision with `work.perspective` set
+to `retrospective` and compute again. The latest non-exploratory result
+for the same target and criterion supplies the verdict. Its applicability,
+method approval, report qualification, expiry and actual verdict still
+matter. An unqualified replacement cannot fall back to its predecessor.
+An `original` calculation retains the old selection and records any
+known limitations. A diagnostic profile cannot promote a corrected
+method to independently reviewed status. A new attempt cannot repair
+a missing coordinate in the original load.

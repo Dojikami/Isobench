@@ -198,8 +198,11 @@ The example adapter accepts an uncompressed UTF-8 `text/event-stream`
 with a single Content-Length or chunked transfer. Each data frame identifies
 the same provider request and served model. Require one assistant choice
 at index zero, a terminal `stop` or `length`, one final usage report and a
-delimited `[DONE]`. Usage may accompany the finish or follow in a frame
-with an empty choices list. The adapter closes a chunked connection after
+delimited `[DONE]`. A text delta may omit its role or send `null`.
+Only `assistant` is valid for a named role. Tool and function calls are
+unsupported. Multiple `data:` fields in the same event are joined with
+one newline. Usage may accompany the finish or follow in a frame with
+an empty choices list. The adapter closes a chunked connection after
 the body. Limits are 1 MiB of framed data, 16,384 body reads, 4,096
 nonempty text deltas and 65,536 UTF-8 text bytes.
 
@@ -220,10 +223,13 @@ alone cannot establish accuracy.
 
 Provider timing fields are optional. The adapter converts decimal
 milliseconds exactly to integer nanoseconds and retains the reported
-decimal step as `resolution_ns`. Counts must be positive and within the
-corresponding usage total. A phase with an unsupported duration or missing
-counter has no derived rate. Qualify the provider's definitions and accuracy
-before enabling those counters in a metric. Token counts, text arrival
+decimal step as `resolution_ns`. This describes the number in the response.
+It cannot establish the precision or accuracy of the engine timer.
+Counts must be positive and within the corresponding usage total. A phase
+with an unsupported duration or missing counter has no derived rate.
+Malformed counters and non-finite JSON numbers invalidate the exchange.
+Leave `provider_phases` disabled until the provider's definitions and
+timing accuracy are independently qualified. Token counts, text arrival
 times and total HTTP latency alone cannot establish either engine phase.
 Hardware occupancy requires a separate [measurement source](measurement.md).
 
@@ -317,8 +323,10 @@ python -I -B tools/audit_method.py "$private/export" --expect SEAL --journal /pr
 
 The independent calculation checks the expected request, answer and
 assessment. With the optional journal it checks the offer, raw response
-digests and reported usage. For a stream it also reconstructs the text and
-its receive boundaries from the raw frames and read offsets. This check
+digests and reported usage. For a stream it also reconstructs the text,
+its receive boundaries and any provider phases from the raw frames and read
+offsets. It checks the presence, count, duration and reported decimal step
+of both optional phases independently of the adapter. This check
 does not qualify a clock or the engine's internal counters. It cannot prove
 that a provider executed the call or that the journal covers all traffic.
 Experiment state and accounting remain in the authenticated installation.

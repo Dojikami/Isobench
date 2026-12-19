@@ -8,6 +8,7 @@ use crate::{governance, integrity::History};
 pub(super) use lineage::Links;
 pub(super) use lineage::impact;
 use measurement::decimal::Format;
+pub(super) use selection::work_limitations;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{commands::canonical, hash};

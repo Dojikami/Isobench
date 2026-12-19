@@ -103,7 +103,15 @@ pub(super) fn read(
         if samples.len() == first {
             gaps.insert("empty_window");
         }
-        windows.push(json!({"source":src.id,"samples":samples.len()-first}));
+        let mut window = json!({"source":src.id,"samples":samples.len()-first});
+        if data["operating_rule"] == CURRENT {
+            window["priority"] = json!(src.priority);
+            // Old registrations can still be selected by a new computation.
+            if src.priority != "essential" {
+                gaps.insert("optional_hardware");
+            }
+        }
+        windows.push(window);
     }
     if samples.is_empty() {
         gaps.insert("missing_meter");

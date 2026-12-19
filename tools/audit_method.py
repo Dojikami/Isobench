@@ -1,6 +1,8 @@
 """Offline semantic audit of complete reference records. No module execution."""
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -109,12 +111,38 @@ def tables(config, inp, key):
     return events, "submission", encode(final).encode(), final is not None and matched, dict(trials=trials)
 
 
+def reported_phases(timing, usage, elapsed_ns):
+    """Reconstruct optional counters from the provider's exact JSON decimals."""
+    phases = {}
+    for name, prefix, total in (("prefill", "prompt", usage["prompt_tokens"]),
+                                ("generation", "predicted", usage["completion_tokens"])):
+        count = timing.get(prefix + "_n")
+        millis = timing.get(prefix + "_ms")
+        need(count is None or (type(count) is int and 0 <= count < 2**32))
+        need(millis is None or (type(millis) in (int, Decimal) and millis >= 0))
+        if not millis or not count or count > total:
+            continue
+        # Recover the integer coefficient and reported step independently
+        # of the adapter's conversion, including significant trailing zeros.
+        _, digits, exp = Decimal(millis).as_tuple()
+        if len(digits) > 16 or exp not in range(-6, 1):
+            continue
+        step = 10 ** (6 + exp)
+        nanos = int("".join(map(str, digits))) * step
+        if nanos <= elapsed_ns + step:
+            phases[name] = dict(tokens=count, duration_ns=str(nanos), resolution_ns=step)
+    return phases
+
+
 def check_stream(root, obs, text):
-    """Independently reconstruct text, usage and adapter receive boundaries.
+    """Independently reconstruct text, usage, phase reports and receive boundaries.
 
     This checks the recorded pairing, not the service's internal counters,
     physical placement or the accuracy of the adapter clock.
     """
+    def nonfinite(_):
+        raise ValueError("non-finite stream number")
+
     stream = obs["stream"]
     timing = read(root / "timing", stream["timing_sha"])
     models = read(root / "models", stream["models_sha"])
@@ -128,50 +156,73 @@ def check_stream(root, obs, text):
     need(path.is_file() and not path.is_symlink())
     with path.open("rb") as f:
         data = f.read(1048577)
-    need(len(data) <= 1048576 and hashlib.sha256(data).hexdigest() == obs["response_sha"])
+    need(0 < len(data) <= 1048576 and hashlib.sha256(data).hexdigest() == obs["response_sha"])
     reads = timing["reads"]
+    need(0 < len(reads) <= 16384)
     size, prior = 0, sent
     for offset, stamp in reads:
-        need(size < offset <= len(data) and prior <= int(stamp) <= end)
+        need(type(offset) is int and size < offset <= len(data) and prior <= int(stamp) <= end)
         size, prior = offset, int(stamp)
     need(size == len(data))
     content, chunks, fields = [], [], []
     received = position = 0
     done = False
-    usage = finish = None
-    for line in data.splitlines(keepends=True):
+    usage = finish = timings = None
+    # Count the original bytes through the blank line. Fold only the data
+    # fields, inserting one LF regardless of the wire delimiter.
+    for line in io.BytesIO(data):
         position += len(line)
+        need(line.endswith(b"\n"))
+        line = line[:-1].removesuffix(b"\r")
         if line.startswith(b":"):
             continue
-        if line not in (b"\n", b"\r\n"):
+        if line:
             need(line.startswith(b"data:") and not done)
-            fields.append(line[5:])
+            fields.append(line[5:].removeprefix(b" "))
             continue
         if not fields:
             continue
-        payload = b"".join(fields).strip()
+        payload = b"\n".join(fields)
         fields.clear()
         if payload == b"[DONE]":
             done = True
             continue
-        part = json.loads(payload.decode(), object_pairs_hook=unique)
+        try:
+            part = json.loads(payload.decode(), object_pairs_hook=unique, parse_float=Decimal,
+                              parse_constant=nonfinite)
+        except InvalidOperation as error:
+            raise ValueError("invalid stream number") from error
         need(part["model"] == obs["model"] and part["id"] == obs["provider_id"] and "error" not in part)
+        need(type(part["choices"]) is list)
         if part["choices"]:
             choice, = part["choices"]
             delta = choice["delta"]
-            need(finish is None and choice["index"] == 0 and delta.get("role", "assistant") == "assistant"
-                 and not delta.get("tool_calls") and not delta.get("function_call"))
+            need(finish is None and type(choice["index"]) is int and choice["index"] == 0
+                 and delta.get("role") in (None, "assistant")
+                 and delta.get("tool_calls") in (None, []) and delta.get("function_call") is None)
+            need(delta.get("content") is None or type(delta["content"]) is str)
             if delta.get("content"):
+                need(len(chunks) < 4096)
                 while reads[received][0] < position:
                     received += 1
                 content.append(delta["content"])
                 chunks.append(dict(bytes=len(content[-1].encode()), at_ns=reads[received][1]))
             finish = choice.get("finish_reason")
+            need(finish in (None, "stop", "length"))
+        else:
+            need(finish is not None and part.get("usage") is not None)
         if part.get("usage") is not None:
-            need(usage is None and finish is not None)
+            need(usage is None and finish is not None and type(part["usage"]) is dict)
             usage = part["usage"]
-    need(done and finish == obs["finish"] and "".join(content) == text)
+        if finish is not None and part.get("timings") is not None:
+            need(timings is None and type(part["timings"]) is dict)
+            timings = part["timings"]
+    need(done and not line and finish is not None and finish == obs["finish"] and "".join(content) == text)
+    need(usage is not None and all(type(usage.get(k)) is int and 0 <= usage[k] < 2**32
+                                   for k in ("prompt_tokens", "completion_tokens")))
     same(chunks, stream["chunks"], "stream delta mismatch")
+    phases = {k: stream[k] for k in ("prefill", "generation") if k in stream}
+    same(phases, reported_phases(timings or {}, usage, end - start), "stream phase mismatch")
     return usage
 
 

@@ -1,10 +1,12 @@
 """Bounded direct load client. The resident controller owns every decision."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 from pathlib import Path
+import secrets
 import subprocess
 import sys
+from threading import Lock
 import time
 
 
@@ -15,48 +17,93 @@ def run(command, experiment, expected):
     schedule = query("load")
     initial = query("show")
     if (schedule["preview_sha"] != expected or initial["preview_sha"] != expected
-            or initial["operations"] or any(r["state"] != "pending" or r["predecessor"]
-                                            for r in initial["runs"])):
+            or initial["state"] != "active" or initial["operations"]
+            or any(r["state"] != "pending" or r["predecessor"] for r in initial["runs"])):
         raise ValueError("supply a fresh load and the reviewed preview")
+    runs = {(r["combination"], r["repetition"]): r["run"] for r in initial["runs"]}
+    coordinates = [(p["combination"], n) for p in schedule["points"]
+                   for n in range(1, p["repetitions"] + 1)]
+    if (set(coordinates) != runs.keys() or len(coordinates) != len(runs)
+            or len(runs) != len(initial["runs"])):
+        raise ValueError("load does not match planned repetitions")
     print(json.dumps(schedule), flush=True)
+    output_lock = Lock()
 
-    def submit():
+    def submit(phase, run_id):
+        cmd_id = secrets.token_hex(16)
+        with output_lock:
+            print("command_id", cmd_id, phase, run_id, file=sys.stderr, flush=True)
         start = time.monotonic_ns()
-        result = subprocess.run([*command, "experiment", "resume", experiment, "--steps", "4"],
+        result = subprocess.run([*command, "experiment", "load-step", experiment,
+                                 "--" + phase + "-load", run_id, "--command-id", cmd_id],
                                 capture_output=True, text=True)
-        record = dict(start_ns=str(start), end_ns=str(time.monotonic_ns()), status=result.returncode,
-                      diagnostic=result.stderr.strip())
+        record = dict(phase=phase, run=run_id, command_id=cmd_id, start_ns=str(start),
+                      end_ns=str(time.monotonic_ns()), status=result.returncode, diagnostic=result.stderr.strip())
         if not result.returncode:
             record["receipt"] = json.loads(result.stdout)
-        print(json.dumps(record), flush=True)
+        with output_lock:
+            print(json.dumps(record), flush=True)
         result.check_returncode()
+        receipt = record["receipt"]
+        if (receipt["command_id"] != cmd_id or receipt["references"]["experiment"] != experiment
+                or receipt["references"]["load"] != {phase: run_id}):
+            raise RuntimeError("unexpected load receipt")
 
-    completed = 0
-    for point in schedule["points"]:
-        left = point["repetitions"]
-        with ThreadPoolExecutor(max_workers=point["concurrency"]) as clients:
-            running = set()
-            while left or running:
-                while left and len(running) < point["concurrency"]:
-                    running.add(clients.submit(submit))
-                    left -= 1
-                done, running = wait(running, return_when=FIRST_COMPLETED)
-                for job in done:
-                    job.result()
-                if point["pattern"] == "waves":
-                    for job in running:
-                        job.result()
-                    running.clear()
-                state = query("show")
-                if (state["unresolved_operations"] or state["state"] == "cancelled"
-                        or any(c["allocation"] in ("returned", "unresolved") for c in state["inference_calls"])):
-                    raise RuntimeError("load stopped, inspect obligations before further work")
-        completed += point["repetitions"]
-        if (len(state["inference_calls"]) != completed
-                or any(r["state"] != "completed" or r["gap"] or not r["outcome"]
-                       for r in state["runs"][:completed])):
+    offers = set()
+    finishes = set()
+
+    def check(active):
+        state = query("show")
+        executions = {op["id"]: op["run"] for op in state["operations"] if op["action"] == "execute"}
+        calls = state["inference_calls"]
+        # Only this driver's active workers can explain pending reconciliation.
+        if any(not o["live"] or executions.get(o["id"]) not in active for o in state["unresolved_operations"]):
+            raise RuntimeError("load stopped, inspect obligations before further work")
+        # An accepted command or even a consumed allocation alone does not
+        # prove a sealed response on its intended coordinate.
+        responses = {executions[c["operation"]] for c in calls if c["allocation"] == "consumed"
+                     and c["outcome"] == "response" and c["response_sha"] and c["slot"] == "released"}
+        published = {p["run"] for p in state["publications"] if p["state"] == "verified"}
+        if (state["state"] != "active" or len(state["runs"]) != len(runs)
+                or state["capture_gaps"] or not offers <= published
+                or any(c["allocation"] in ("returned", "unresolved") for c in calls)
+                or len(calls) != len(set(executions.values()))
+                or not offers <= responses or not set(executions.values()) <= offers | active
+                or any(r["gap"] or (r["run"] in offers and r["state"] != "completed")
+                       or (r["run"] in finishes and not r["outcome"]) for r in state["runs"])):
             raise RuntimeError("incomplete load, inspect the experiment and receipts")
-    return completed
+
+    try:
+        for point in schedule["points"]:
+            batch = [runs[point["combination"], n] for n in range(1, point["repetitions"] + 1)]
+            limit = point["concurrency"]
+            mode = ALL_COMPLETED if point["pattern"] == "waves" else FIRST_COMPLETED
+            with ThreadPoolExecutor(max_workers=limit) as clients:
+                running = {}
+                offered = 0
+                while offered < len(batch) or running:
+                    while offered < len(batch) and len(running) < limit:
+                        if mode == FIRST_COMPLETED and any(job.done() for job in running):
+                            break
+                        run_id = batch[offered]
+                        running[clients.submit(submit, "offer", run_id)] = run_id
+                        offered += 1
+                    done, _ = wait(running, return_when=mode)
+                    for job in done:
+                        job.result()
+                        offers.add(running.pop(job))
+                    check(set(running.values()))
+            # Only these already executed coordinates may be finalized.
+            for run_id in batch:
+                submit("finish", run_id)
+                finishes.add(run_id)
+            check(set())
+    except (ValueError, RuntimeError, subprocess.CalledProcessError):
+        state = query("show")
+        print(json.dumps(dict(partial=state["runs"], unresolved=state["unresolved_operations"],
+                              calls=state["inference_calls"])), flush=True)
+        raise
+    return len(finishes)
 
 
 if __name__ == "__main__":
