@@ -206,6 +206,10 @@ impl Resolution {
 }
 
 impl Selection {
+    pub(crate) fn request(&self) -> Result<Value> {
+        Ok(serde_json::to_value(&self.resolution.request)?)
+    }
+
     pub fn verify(&self, d: &Definition) -> Result<()> {
         let p = &self.resolution;
         let desc = Description::for_resolution(&d.pins, &d.controller, p.executor_mediation)?;

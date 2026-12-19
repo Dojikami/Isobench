@@ -5,7 +5,10 @@ compute immutable measurements. The workflow below uses a synthetic shared
 meter. Give the represented researcher `meter` the [permissions](governance.md)
 `read` and `collect` on the experiment. Use the local administrator for setup,
 calculation and replay. Supply the usual private home and checkpoint location.
-Replace `EXP` with the experiment ID.
+Replace `EXP` with the experiment ID. Keep the measurement ID for
+[analysis, comparison and impact review](analysis.md). A reading tied
+to one execution can still include experiment-wide context in its
+measurement evidence.
 
 ## Set a collection limit and register the source
 

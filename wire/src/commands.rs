@@ -77,10 +77,22 @@ pub enum Action {
         work_funding: String,
         evaluation_funding: String,
     },
+    #[serde(rename = "experiment.replicate/1")]
+    Replicate {
+        source: ExperimentId,
+        expect: String,
+        work_funding: String,
+        evaluation_funding: String,
+    },
     #[serde(rename = "measurement.apply/1")]
     Measure {
         experiment: ExperimentId,
         change: Value,
+    },
+    #[serde(rename = "analysis.create/1")]
+    Analyze {
+        experiment: ExperimentId,
+        specification: Value,
     },
     #[serde(rename = "experiment.resume/1")]
     Resume {

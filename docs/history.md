@@ -44,13 +44,40 @@ A missing input stays missing.
 | milestone-16-completion | Version 0.16.3, schema 1401. Pre-loss replay exercise and first external lock protocol. |
 | milestone-16-completion.1 | Version 0.16.4, schema 1401. Forward recovery after loss and explicit offline ownership transition. |
 
-For an existing schema 1401 installation through VT5.1, use the
-[owner transition procedure](recovery.md#transition-to-external-locks)
-before writing. Earlier schemas use the offline upgrade. Version 0.16.3
-was a review candidate. Its `control/1` stores and recovery sets remain
-bound to that build for isolated historical examination. Version 0.16.4
-does not adopt them or overwrite their bindings. Never expose historical
-binaries to a live installation or its recovery path.
+## Upgrade to schema 1700
+
+Version 0.17.0 adds [analysis revisions and their inputs](../src/analysis.sql)
+and [replication lineage](../src/replication.sql). The upgrade grants
+`analyze` to the local owner only. It leaves old approvals, measurements,
+run identities, receipts and interpretation rules intact. No prior run
+acquires a replication link or a finding automatically.
+
+1. Use the exact original controller to finish or cancel pending work,
+   including reassessments and standalone runs. Resolve unfinished
+   publications. Stop the resident writer. Preserve the original verified
+   sets, binaries, dependencies and independent checkpoints. Rehearse on
+   a disposable installation first.
+2. Use the offline owner session and its existing checkpoint binding.
+   Inspect the verified history with `isobench --home DIR integrity`.
+   For an installation through VT5.1 on schema 1401, complete the
+   [external lock transition](recovery.md#transition-to-external-locks)
+   with `isobench --home DIR integrity --migrate-locks` first. This step
+   preserves the schema and history. Version 0.16.4 already uses these
+   locks. Version 0.16.3 used a different protocol. Keep its `control/1`
+   installations isolated with that exact build.
+3. Run `isobench --home DIR integrity --upgrade`. The upgrade accepts
+   verified schema 9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400
+   and 1401. For earlier schemas than 1401 this command also transitions
+   the locks. Check `integrity` again. Verify the original seals, selected
+   measurement replays and outstanding obligations against the records
+   retained before migration.
+4. Make and rehearse a [fresh full recovery set](recovery.md) under the
+   exact new executable before relying on it. Forward replay cannot cross
+   a schema upgrade. Retain the earlier verified sets with their original
+   readers. Never expose historical binaries to a live installation or its
+   recovery path.
+
+## Earlier transitions within schema 1401
 
 No SQL upgrade is needed from 0.16.1. Preserve its controller, service
 scripts and recovery sets. Complete pending work with its original pins.

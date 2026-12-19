@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 1401. The example uses a POSIX shell. On Windows
+private directory for schema 1700. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.

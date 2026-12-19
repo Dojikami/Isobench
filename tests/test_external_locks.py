@@ -190,8 +190,12 @@ class ExternalLocks(unittest.TestCase):
         self.assertEqual(self.cli("integrity", "--migrate-locks"), idle)
         self.assertTrue((self.guard / "forward").is_dir())
         self.assertNotEqual(gate.read_bytes(), owner)
+        self.cli("governance", "init", error="requires integrity --upgrade")
         self.cmd[0] = old
         self.cli("governance", "init", error="installation lock mismatch")
+        self.cmd[0] = life.BIN
+        self.cli("integrity", "--upgrade")
+        self.cli("governance", "init")
 
     def test_unapproved_candidate_binding_cannot_be_reinterpreted(self):
         candidate = self.env.get("ISOBENCH_M163")
@@ -259,7 +263,7 @@ class ExternalLocks(unittest.TestCase):
 
     def test_retained_writers_cannot_enter_after_migration(self):
         keys = ("RC21", "M10", "VT3", "VT31", "M12", "M131",
-                "M14", "VT4", "M15", "M16", "M161", "M162", "M163")
+                "M14", "VT4", "M15", "M16", "M161", "M162", "M163", "M164")
         old = {k: self.env["ISOBENCH_" + k] for k in keys if "ISOBENCH_" + k in self.env}
         if not old:
             self.skipTest("supply retained controllers via ISOBENCH_*")

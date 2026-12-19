@@ -527,9 +527,9 @@ pub(super) fn writer(
         crate::integrity::interrupt("after_legacy_fence");
         ensure!(read(&old)? == control.normal, MISMATCH);
         old.unlock()?;
-    } else if mode == Mode::MigrateLocks {
-        // Idempotent retry after a completed fence still checks authority,
-        // idle state, history and both existing gates before reporting success.
+    } else if mode.transition() {
+        // An upgrade behind an existing fence needs the same idle checks,
+        // including standalone work. Lock transition retries are idempotent.
         let gate = &active.as_ref().context(MISMATCH)?.gate;
         super::Store::transition_preflight(home, gate, mode, false)?;
     }

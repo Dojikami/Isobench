@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Format {
+pub(in crate::experiment) struct Format {
     pub unit: String,
     pub precision: u8,
     pub scale: u8,
@@ -11,7 +11,7 @@ pub(super) struct Format {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Rounding {
+pub(in crate::experiment) enum Rounding {
     Exact,
     HalfEven,
     TowardZero,

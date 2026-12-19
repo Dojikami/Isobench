@@ -150,14 +150,17 @@ impl Cli {
                 ..
             }
             | Command::Plan(inputs)
-            | Command::Run { inputs, .. } => {
+            | Command::Run(crate::RunArgs { inputs, .. }) => {
                 qualify(&mut inputs.file)?;
                 if let Some(key) = &mut inputs.key {
                     qualify(key)?;
                 }
             }
             Command::Experiment {
-                action: experiment::Cli::Measure { file, .. } | experiment::Cli::Ingest { file, .. },
+                action:
+                    experiment::Cli::Measure { file, .. }
+                    | experiment::Cli::Ingest { file, .. }
+                    | experiment::Cli::Analyze { file, .. },
                 ..
             }
             | Command::Catalog {
@@ -212,6 +215,9 @@ pub fn client(mut cli: Cli) -> Result<()> {
         && !matches!(
             action,
             experiment::Cli::Measurements { .. }
+                | experiment::Cli::Lineage { .. }
+                | experiment::Cli::Analysis { .. }
+                | experiment::Cli::Impact { .. }
                 | experiment::Cli::Measurement { .. }
                 | experiment::Cli::Show { .. }
                 | experiment::Cli::Obligations { .. }

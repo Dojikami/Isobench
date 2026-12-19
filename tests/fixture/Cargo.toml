@@ -9,6 +9,15 @@ publish = false
 
 [features]
 review = []
+narrow = []
+
+[[example]]
+name = "affine_assessor"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "affine_checker"
+crate-type = ["cdylib"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

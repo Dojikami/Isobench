@@ -17,6 +17,12 @@ runs preserve a sealed submission and publish immutable objects followed by
 a manifest. Inspect missing attempts before evaluation. Verify the full
 protected export before authorizing attended retirement of a disposable guest.
 
+**[Analysis and comparison](docs/analysis.md)** Select an exact measurement
+from each experiment. Review the full planned population, match effective
+conditions and inspect paired effects or the fields that prevent comparison.
+Trace a correction back to its affected results and findings.
+[Replicate a local plan](docs/replication.md) with fresh execution identities.
+
 **[Observations and metrics](docs/measurement.md)** Register a collector,
 ingest a numbered stream and inspect its coverage. Compute and replay a
 metric from the retained evidence. Qualify checked judgments separately
@@ -63,7 +69,7 @@ you retrieve a receipt. It refuses requirements for live revocation.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For a previous installation, read the [upgrade procedure](docs/history.md#admission-and-accounting).
+For a previous installation, read the [upgrade procedure](docs/history.md#upgrade-to-schema-1700).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 
@@ -186,9 +192,17 @@ Governance tests cover delegation, replay, access restrictions, revocation
 and the distinction between call review and dispatch. The method suite
 opens a test listener on loopback
 to detect unexpected access. The inference tests use a counting loopback
-fixture. No provider or VM is needed. Set `ISOBENCH_RC21` to the pinned
-`runtime-consolidation-2.1` executable and `ISOBENCH_M10` to the pinned
-`milestone-10` executable to include both sets of synthetic upgrade rehearsals.
+fixture. No provider or VM is needed. To include the synthetic upgrade,
+ownership and recovery rehearsals, set each variable below to the matching
+trusted offline executable. See [historical versions](docs/history.md).
+
+| Environment variables | Controller versions in the same order |
+| --- | --- |
+| `ISOBENCH_RC21`, `ISOBENCH_M10` | runtime-consolidation-2.1, milestone-10 |
+| `ISOBENCH_VT3`, `ISOBENCH_VT31`, `ISOBENCH_M12`, `ISOBENCH_M131` | 0.11.1, 0.11.2, 0.12.0, 0.13.1 |
+| `ISOBENCH_M14`, `ISOBENCH_VT4`, `ISOBENCH_M15` | 0.14.0, 0.14.1, 0.15.0 |
+| `ISOBENCH_M16`, `ISOBENCH_M161`, `ISOBENCH_M162`, `ISOBENCH_M163`, `ISOBENCH_M164` | 0.16.0, 0.16.1, 0.16.2, 0.16.3, 0.16.4 |
+
 Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 
 Licensed under [Apache 2.0](LICENSE).

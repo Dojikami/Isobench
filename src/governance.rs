@@ -16,6 +16,7 @@ use std::{collections::BTreeSet, path::Path};
 
 const ACTIONS: &[&str] = &[
     "administer",
+    "analyze",
     "catalog_read",
     "catalog_write",
     "collect",
@@ -61,6 +62,7 @@ fn eligible(db: &Connection, actor: &str, action: &str) -> Result<bool> {
     let roles: &[&str] = match action {
         "administer" | "backup" | "account" | "integrity" => &["administrator"],
         "evaluate" | "qualify" => &["evaluator"],
+        "analyze" => &["researcher", "administrator", "evaluator"],
         "resume" | "read" | "catalog_read" | "export" => {
             &["researcher", "evaluator", "administrator"]
         }

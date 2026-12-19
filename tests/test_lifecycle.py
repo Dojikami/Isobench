@@ -86,7 +86,7 @@ class Lifecycle(unittest.TestCase):
         self.resume()
         db = sqlite3.connect(self.home / "controller.sqlite")
         try:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1401,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1700,))
             for mutation in ["assignments SET state='unknown'", "planned_tasks SET disposition='bad'",
                              "operations SET reconciliation='pending'", "operations SET state='bad'",
                              "evaluations SET outcome='unchecked'"]:

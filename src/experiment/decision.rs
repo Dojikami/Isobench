@@ -77,7 +77,11 @@ pub fn apply(
 ) -> Result<Value> {
     match action {
         Action::Start {
-            expect,
+            work_funding,
+            evaluation_funding,
+            ..
+        }
+        | Action::Replicate {
             work_funding,
             evaluation_funding,
             ..
@@ -87,10 +91,12 @@ pub fn apply(
                 "invalid_funding_reference"
             );
             let p = prepared.context("plan_required")?;
-            ensure!(
-                expect.as_ref().is_none_or(|sha| *sha == p.fingerprint),
-                "plan_changed"
-            );
+            if let Action::Start {
+                expect: Some(sha), ..
+            } = action
+            {
+                ensure!(*sha == p.fingerprint, "plan_changed");
+            }
             let e: ExperimentId = fresh();
             let d = &p.definition;
             tx.execute(
@@ -107,6 +113,9 @@ pub fn apply(
                     evaluation_funding
                 ],
             )?;
+            if let Action::Replicate { source, expect, .. } = action {
+                replication::link(tx, source, &e, expect)?;
+            }
             let mut runs = vec![];
             crate::admission::initialize(tx, e.as_str(), &d.pins)?;
             for (c, n) in d.coordinates() {
@@ -146,6 +155,7 @@ pub fn apply(
             Ok(json!({"experiment":e,"planned":planned,"run":next,"predecessor":run}))
         }
         Action::Measure { .. } => bail!("measurement preparation required"),
+        Action::Analyze { .. } => bail!("analysis preparation required"),
         Action::Reassess { .. } => bail!("evaluation approval required"),
         Action::Evaluate {
             experiment,

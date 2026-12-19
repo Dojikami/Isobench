@@ -4,6 +4,16 @@ use std::process::Command;
 
 fn legacy(base: &Path) -> Result<PathBuf> {
     let home = base.join("legacy");
+    if let Some(binary) = std::env::var_os("ISOBENCH_M162") {
+        // The old writer must see its own schema until the fence is pinned.
+        let created = Command::new(binary)
+            .arg("--home")
+            .arg(&home)
+            .args(["governance", "init"])
+            .output()?;
+        assert!(created.status.success(), "{created:?}");
+        return Ok(home.canonicalize()?);
+    }
     let store = Store::open(&home, true)?;
     original_gates(base, store)
 }
@@ -174,6 +184,10 @@ fn migrate_after_interruption() -> Result<()> {
             fs::remove_file(extra)?;
         }
         assert_eq!(Store::migrate_locks(&home)?, before);
+        if std::env::var_os("ISOBENCH_M162").is_some() {
+            assert!(Store::for_write(&home, false).is_err());
+            before = Store::upgrade(&home)?;
+        }
         let store = Store::for_write(&home, false)?;
         assert_eq!(before, store.history.status());
         assert_eq!(protected(&guard.join("control"))?, binding);
@@ -182,6 +196,67 @@ fn migrate_after_interruption() -> Result<()> {
         assert_ne!(fs::read(&gate)?, owner);
         assert!(Store::for_write(&home, false).is_err());
         assert_eq!(before, Store::catalog(&home)?.history.status());
+    }
+    Ok(())
+}
+
+#[test]
+fn upgrade_publication_with_pinned_1401_controller() -> Result<()> {
+    if let Some(home) = std::env::var_os("ISOBENCH_UPGRADE_TEST") {
+        Store::upgrade(Path::new(&home))?;
+        anyhow::bail!("upgrade did not reach injected interruption")
+    }
+    let Some(binary) = std::env::var_os("ISOBENCH_M164") else {
+        eprintln!("supply ISOBENCH_M164 for schema publication checks");
+        return Ok(());
+    };
+    for step in ["before_commit", "after_commit"] {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let created = Command::new(&binary)
+            .arg("--home")
+            .arg(&home)
+            .args(["governance", "init"])
+            .output()?;
+        assert!(created.status.success(), "{created:?}");
+        let initial = fs::read(home.join("recovery/00000000000000000001.json"))?;
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "storage::locks::tests::upgrade_publication_with_pinned_1401_controller",
+            ])
+            .env("ISOBENCH_TEST_STOP", step)
+            .env("ISOBENCH_UPGRADE_TEST", &home)
+            .output()?;
+        assert_eq!(child.status.code(), Some(73), "{step}: {child:?}");
+        assert!(Store::for_write(&home, false).is_err());
+        let pin: Value = wire::decode(&fs::read(home.join("recovery/publishing"))?)?;
+        let digest = pin["digest"].as_str().unwrap();
+        let point = if step == "before_commit" {
+            assert!(Store::finish_publication(&home).is_err());
+            Store::abandon(&home, digest)?;
+            assert_eq!(super::super::version(&Store::catalog(&home)?.db)?, 1401);
+            Store::upgrade(&home)?
+        } else {
+            assert!(Store::abandon(&home, digest).is_err());
+            let head = Store::finish_publication(&home)?;
+            assert_eq!(head["digest"], digest);
+            head
+        };
+        let store = Store::for_write(&home, false)?;
+        assert_eq!(store.history.status(), point);
+        assert_eq!(
+            fs::read(home.join("recovery/00000000000000000001.json"))?,
+            initial
+        );
+        assert_eq!(
+            store.db.query_row(
+                "SELECT count(*) FROM grants WHERE action='analyze'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            1
+        );
     }
     Ok(())
 }

@@ -62,6 +62,24 @@ struct Inputs {
     #[arg(long)]
     key: Option<PathBuf>,
 }
+// Build these arguments separately to keep Clap's debug stack frames
+// within the Windows main-thread stack when adding experiment commands.
+#[derive(clap::Args, serde::Serialize, serde::Deserialize)]
+struct RunArgs {
+    #[command(flatten)]
+    inputs: Inputs,
+    #[arg(long)]
+    command_id: Option<String>,
+    /// One-based matrix coordinate, as shown by plan.
+    #[arg(long)]
+    combination: Option<usize>,
+    #[arg(long)]
+    repetition: Option<usize>,
+    #[arg(long)]
+    expect: Option<String>,
+    #[arg(long)]
+    steps: Option<u8>,
+}
 #[derive(Subcommand, serde::Serialize, serde::Deserialize)]
 enum Command {
     /// Exchange sealed data without transferring authority.
@@ -103,7 +121,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Explicitly upgrade a verified schema 9, 901–908, 1000, 1100, 1101, 1200, 1300 or 1400 installation in place.
+        /// Upgrade a verified, idle installation through schema 1401 to 1700 in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -141,21 +159,7 @@ enum Command {
     /// Validate a definition and display the execution fingerprint.
     Plan(Inputs),
     /// Commit a run. A repeated command returns the current record without advancing it.
-    Run {
-        #[command(flatten)]
-        inputs: Inputs,
-        #[arg(long)]
-        command_id: Option<String>,
-        /// One-based matrix coordinate, as shown by plan.
-        #[arg(long)]
-        combination: Option<usize>,
-        #[arg(long)]
-        repetition: Option<usize>,
-        #[arg(long)]
-        expect: Option<String>,
-        #[arg(long)]
-        steps: Option<u8>,
-    },
+    Run(RunArgs),
     Resume {
         run: String,
         #[arg(long)]
@@ -558,14 +562,14 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             session,
         )?
         .preview),
-        Command::Run {
+        Command::Run(RunArgs {
             inputs,
             command_id,
             combination,
             repetition,
             expect,
             steps,
-        } => {
+        }) => {
             let command = command_id.unwrap_or_else(id);
             ensure!(valid_id(&command), "invalid command id");
             let key = if let Some(f) = inputs.key {

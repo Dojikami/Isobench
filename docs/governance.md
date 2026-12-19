@@ -85,6 +85,7 @@ grants to remove authority. Use a new identity for a different set of roles.
 | Researcher | `collect` | Experiment ID. Requires read access and a registered source owned by this actor. |
 | Evaluator | `qualify` | Experiment ID. [Independent result qualification](measurement.md#count-verified-work) also requires read and evaluation authority. |
 | Researcher, Evaluator, Administrator | `read`, `resume`, `export` | Experiment or standalone run ID |
+| Researcher, Evaluator, Administrator | `analyze` | Experiment ID. [Analysis](analysis.md) also checks read authority on every selected experiment and evaluation authority for work cuts. |
 | Researcher, Evaluator, Administrator | `catalog_read` | `*` |
 | Administrator | `account`, `integrity` | Experiment for accounting, `*` for integrity. Inference reconciliation requires both `account` and `read` on that experiment. |
 | Local owner | `administer`, `backup` | `*` for installation actions. Administration also covers measurement setup and reductions on an experiment. |

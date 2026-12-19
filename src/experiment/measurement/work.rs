@@ -118,7 +118,7 @@ pub(super) fn verify(s: &Store, e: &ExperimentId, data: &Value) -> Result<()> {
     }
     // Historical M14 cuts predate revision numbers. Their only proof is
     // preserved as revision one by the upgrade. Never reselect on replay.
-    if crate::storage::current(&s.db)? {
+    if crate::storage::version(&s.db)? >= 1401 {
         let mut lookup = s.db.prepare_cached(
             "SELECT proof FROM evaluation_qualifications
             WHERE evaluation=? AND revision=? AND report_sha=? AND reviewer=?",

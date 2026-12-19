@@ -187,6 +187,7 @@ pub(super) struct Calculation {
     metric: Metric,
     inputs: String,
     artifact: String,
+    links: super::super::analysis::Links,
 }
 impl Calculation {
     pub fn commit(self, db: &Connection, e: &str) -> Result<Value> {
@@ -209,6 +210,7 @@ impl Calculation {
                 params![id, e, source],
             )?;
         }
+        self.links.index(db, &id)?;
         Ok(json!({"measurement":id,"artifact":self.artifact,"inputs":self.inputs}))
     }
 }
@@ -258,6 +260,7 @@ pub(super) fn compute(
         "cutoff":s.history.status(),"computed_at":at,"controller":crate::build()?,"data":data});
     let inputs = digest(&input)?;
     let output = reduce(s, e, &m, &input, profile)?;
+    let links = super::super::analysis::Links::from_input(&s.db, &input)?;
     // Share the exact selected facts, never the cut, definition or decision.
     // The logical input digest still covers the fully expanded value.
     let mut metadata = input;
@@ -273,6 +276,7 @@ pub(super) fn compute(
         metric: m,
         inputs,
         artifact,
+        links,
     })
 }
 

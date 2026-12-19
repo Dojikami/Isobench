@@ -213,6 +213,9 @@ fn coverage(s: &Store) -> Result<(Value, BTreeSet<String>)> {
     for (e, key) in pairs("SELECT experiment,id FROM measurements")? {
         measurement::verify(s, &experiment(e)?, &key)?;
     }
+    for key in ids("SELECT id FROM analysis_revisions")? {
+        crate::experiment::analysis::verify(db, &key)?;
+    }
     let logs = ids("SELECT operation FROM supervisor_checkpoints")?
         .into_iter()
         .map(|op| format!("{op}.log"))
@@ -286,6 +289,8 @@ fn coverage(s: &Store) -> Result<(Value, BTreeSet<String>)> {
     Ok((
         json!({"journals":journals,"positions_sha":hash(&canonical(&positions)?),"positions":positions,
         "runs":runs.len(),"reports":count("SELECT count(*) FROM evaluations WHERE report_sha IS NOT NULL")?,
+        "analyses":count("SELECT count(*) FROM analysis_revisions")?,
+        "replications":count("SELECT count(*) FROM replications")?,
         "measurements":count("SELECT count(*) FROM measurements")?,"observations":count("SELECT count(*) FROM observations")?}),
         retained,
     ))

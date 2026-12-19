@@ -1,10 +1,12 @@
 //! One durable decision per local command. Redelivery returns the original
 //! references. An accepted resume is never a second request for execution.
+pub(crate) mod analysis;
 pub(crate) mod assessment;
 mod decision;
 pub mod execution;
 pub(crate) mod measurement;
 pub mod query;
+mod replication;
 use crate::{
     Inputs, Installation, evidence, planning,
     record::Definition,
@@ -34,10 +36,44 @@ pub enum Cli {
         #[arg(long, default_value = "local-evaluation")]
         evaluation_funding: String,
     },
+    /// Start a fresh experiment from a pinned local plan. No dispatch.
+    Replicate {
+        source: ExperimentId,
+        #[arg(long)]
+        expect: String,
+        #[arg(long)]
+        work_funding: String,
+        #[arg(long)]
+        evaluation_funding: String,
+    },
+    /// Trace a replication to its source plan and original run identities.
+    Lineage {
+        experiment: ExperimentId,
+    },
     /// Apply one collection, source, qualification or metric document.
     Measure {
         experiment: ExperimentId,
         file: PathBuf,
+    },
+    /// Record a revision from a complete plan and one or two measurement cuts.
+    Analyze {
+        experiment: ExperimentId,
+        file: PathBuf,
+    },
+    /// Inspect a finding and optionally follow its references or replay the calculation.
+    Analysis {
+        experiment: ExperimentId,
+        id: String,
+        #[arg(long)]
+        detail: bool,
+        #[arg(long)]
+        replay: bool,
+    },
+    /// Trace a dependency to its measurements, analyses and baseline references.
+    Impact {
+        experiment: ExperimentId,
+        kind: String,
+        reference: String,
     },
     /// Deliver one bounded newline-delimited observation batch.
     Ingest {
@@ -172,10 +208,46 @@ impl Cli {
                 }
                 return Ok(v);
             }
+            Self::Replicate {
+                source,
+                expect,
+                work_funding,
+                evaluation_funding,
+            } => Action::Replicate {
+                source,
+                expect,
+                work_funding,
+                evaluation_funding,
+            },
+            Self::Lineage { experiment } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                return replication::lineage(s, &experiment);
+            }
             Self::Measure { experiment, file } => Action::Measure {
                 experiment,
                 change: wire::decode(&evidence::bytes(&file)?)?,
             },
+            Self::Analyze { experiment, file } => Action::Analyze {
+                experiment,
+                specification: wire::decode(&evidence::bytes(&file)?)?,
+            },
+            Self::Analysis {
+                experiment,
+                id,
+                detail,
+                replay,
+            } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                return analysis::read(s, &experiment, &id, detail, replay, profile);
+            }
+            Self::Impact {
+                experiment,
+                kind,
+                reference,
+            } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                return analysis::impact(s, &experiment, &kind, &reference);
+            }
             Self::Ingest {
                 experiment,
                 source,
@@ -369,7 +441,11 @@ pub(super) fn receipt(
             json!({"receipt":cmd,"replay":sha.is_some()}),
         )?
         .require()?;
-        return Ok(Some(wire::decode(&body)?));
+        let value: Value = wire::decode(&body)?;
+        if let Some(id) = value["references"]["analysis"].as_str() {
+            analysis::authorize_revision(db, h, &target, id)?;
+        }
+        return Ok(Some(value));
     }
     Ok(None)
 }
@@ -398,10 +474,11 @@ fn accept(
         return Ok((v, false));
     }
     let (action, scope) = match &cmd.request {
+        Action::Analyze { experiment, .. } => ("analyze", experiment.as_str()),
         Action::Measure { experiment, change } => {
             (measurement::authority(change), experiment.as_str())
         }
-        Action::Start { .. } => ("start", "*"),
+        Action::Start { .. } | Action::Replicate { .. } => ("start", "*"),
         Action::Reassess { experiment, .. } => ("administer", experiment.as_str()),
         Action::Evaluate { experiment, .. } => ("evaluate", experiment.as_str()),
         Action::Resume { experiment, .. } => ("resume", experiment.as_str()),
@@ -420,7 +497,15 @@ fn accept(
     let load = || Installation::load(profile.context("installation_required")?);
     let mut commission = None;
     let mut measurement = None;
+    let mut analysis = None;
     let prepared = match &cmd.request {
+        Action::Analyze {
+            experiment,
+            specification,
+        } => {
+            analysis = Some(analysis::prepare(store, experiment, specification)?);
+            None
+        }
         Action::Measure { experiment, change } => {
             store.permit("read", scope)?;
             measurement = Some((
@@ -449,6 +534,9 @@ fn accept(
             store.permit("resume", scope)?;
             assessment::permit(store, experiment, evaluation.as_str(), &load()?)?;
             None
+        }
+        Action::Replicate { source, expect, .. } => {
+            Some(replication::prepare(store, source, expect, &load()?)?)
         }
         Action::Start { input, key, .. } => Some(planning::prepare_input(
             input.clone(),
@@ -524,13 +612,24 @@ fn accept(
         "concurrent_delivery"
     );
     crate::governance::authorize(&tx, &store.history, action, scope)?;
+    if let Action::Replicate { source, .. } = &cmd.request {
+        replication::authorize(&tx, &store.history, source)?;
+        if prepared
+            .as_ref()
+            .is_some_and(|p| p.definition.selection.is_some())
+        {
+            crate::governance::authorize(&tx, &store.history, "catalog_read", "*")?;
+        }
+    }
     if effect.is_some() {
         crate::governance::authorize(&tx, &store.history, "read", scope)?;
     }
     for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event)?;
     }
-    let references = if let Some((e, prepared)) = measurement {
+    let references = if let Some(prepared) = analysis {
+        prepared.commit(&tx, &store.history)?
+    } else if let Some((e, prepared)) = measurement {
         crate::governance::authorize(&tx, &store.history, "read", scope)?;
         measurement::apply(&tx, &store.history, e, prepared)?
     } else if let Some((r, install)) = commission {

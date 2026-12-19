@@ -175,13 +175,35 @@ Use the existing supervisor to run pinned Wasm on the selected numeric
 projection. Additional calculations need no executable extension inside
 the writer.
 
+## Analysis decisions
+
+Experimentation owns [immutable revisions](../src/analysis.sql). It selects
+verified measurement outputs, compares the complete plans and records
+compact references to the existing evidence. The controller prepares
+the calculation outside the write transaction. It checks the history
+revision, predecessor and grants again when inserting the finding,
+input links and command receipt. The audit and recovery log protect all
+three. Later events can limit the use of a revision without altering it.
+
+The first analysis method matches coordinates and uses a paired mean
+with an observed range. The [selection](../src/experiment/analysis/selection.rs)
+records equality of controlled fields, withholding standalone digests
+of individual answers and settings. The [calculation](../src/experiment/analysis/comparison.rs)
+shares Measurement's fixed decimal implementation. A reverse index
+connects input identities to measurements and findings. Older cuts
+retain their original bytes and use a verified lookup on demand.
+
+[Replication](replication.md) reuses plan resolution and the normal
+experiment creation transaction. It binds the local source, requires
+fresh execution identities and leaves dispatch to ordinary admission.
+
 ## State and failure handling
 
 The [external installation locks](recovery.md#transition-to-external-locks)
 survive data directory loss. The controller serializes writers with
 `session.lock` in the protected sibling directory. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 1401 and uses SQLite
+writes schema 1700 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -589,6 +611,8 @@ decision. Use a new run for a fresh execution.
 | Local governance | Delegation, expiry, issuer and scope substitution, read and replay after revocation, policy precedence, alternate paths, copy refusal and protected decision integrity | One trusted OS account. No authenticated remote actors or guaranteed in-flight stop |
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
+| [Analysis](analysis.md) | Paired loopback backends, numeric controls, incomplete populations, [held-out assessment](independence.md), correction impact, revocation, loss and replay | Bounded local comparisons, observed ranges only. No automatic causal attribution or baseline promotion |
+| [Replication](replication.md) | Frozen definitions, matrix lineage, fresh admission and accounting, replay and drift refusal | Same installation and exact bindings. The operator verifies external conditions |
 | [Observation ingestion and measurement](measurement.md) | Stream registration, delayed and contradictory input, essential failures during preparation and execution, qualification renewal, mixed verdicts, interrupted publication, clock continuity, fractional arithmetic, retry and reassessment selection, separate Wasm reduction | Local represented collectors and bounded snapshots. Source accuracy and independent review require evidence from the operator. No general device qualification or cross-clock timing. |
 | [Attempt preservation](preservation.md) | Supervised tool boundaries, missing milestones, multi-file handoffs, interrupted writes, linked and substituted files, export replay, simulated guest retirement | Restricted local volume, bounded whole files and embedded observations. External guest destruction and credential cleanup require independent verification. |
 | [Admission](admission.md) | Shared and exclusive positions, failed issue rollback, actor ceilings, delegated token, time and price checks, late per-unit settlement, historical upgrades | Controlled fixtures. No physical resource enforcement or cross-experiment spending pool |
@@ -627,7 +651,7 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 1401 upgrade](history.md#admission-and-accounting) accepts 9, 901 through 908, 1000, 1100, 1101, 1200, 1300 and 1400.
+The [schema 1700 upgrade](history.md#upgrade-to-schema-1700) accepts 9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400 and 1401.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
 not promote that suffix. Acknowledgement checks the exact continuation

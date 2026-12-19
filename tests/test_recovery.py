@@ -650,6 +650,16 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
     def test_legacy_writer_cannot_admit_work_during_recovery(self):
         self.cmd[0] = str(service.BIN)
         self.cli("integrity", "--migrate-locks")
+        # Exercise the fence while the old controller can still read the schema.
+        def refused(reason):
+            self.cmd[0] = self.original
+            self.cli("integrity", error=reason)
+            self.cli("experiment", "start", self.example / "preview.json",
+                     "--key", self.example / "key.json", error=reason)
+            self.cli("integrity", "--finish-publication", error=reason)
+            self.cmd[0] = str(service.BIN)
+        refused("installation lock mismatch")
+        self.cli("integrity", "--upgrade")
         request = backup(self.cli, self.root / "set")
         resume = review(self.cli, request)
         gate = self.home / "writer.lock"
@@ -658,19 +668,11 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
         raw = intent(resume, request[-1])
         gate.write_bytes(normal + hashlib.sha256(raw).hexdigest().encode())
         marker.write_bytes(raw)
-        self.cmd[0] = self.original
-        self.cli("integrity", error="installation lock mismatch")
-        self.cli("experiment", "start", self.example / "preview.json",
-                 "--key", self.example / "key.json", error="installation lock mismatch")
-        self.cli("integrity", "--finish-publication", error="installation lock mismatch")
-        self.cmd[0] = str(service.BIN)
+        refused("incompatible controller schema")
         self.cli(*resume)
         self.assertEqual(gate.read_bytes(), normal)
         self.assertFalse(marker.exists())
-        self.cmd[0] = self.original
-        self.cli("experiment", "start", self.example / "preview.json",
-                 "--key", self.example / "key.json", error="installation lock mismatch")
-        self.cmd[0] = str(service.BIN)
+        refused("incompatible controller schema")
         self.start()
         self.assertEqual(self.server.requests, [])
 
@@ -702,6 +704,7 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
         self.cmd[0] = str(service.BIN)
         self.assertEqual(self.cli(*cmd), original)
         self.cli("integrity", "--migrate-locks")
+        self.cli("integrity", "--upgrade")
         export = self.root / "transfer"
         self.cli("portable", "export", self.run_id, export, "--recipient", "8"*32,
                  "--include-protected", "--measurement", cmd[3])
@@ -715,6 +718,9 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
         self.cli(*review(self.cli, args))
         self.assertEqual(self.cli(*cmd), original)
         self.assertEqual(self.cli(*new), result)
+        affected = self.cli("experiment", "impact", self.e, "source", "tool")
+        self.assertEqual(affected["measurements"], sorted([cmd[3], new[3]]))
+        self.assertEqual(affected["unverified_legacy_cuts"], [])
         after = self.show()
         for field in ("agent_calls", "charges", "reservations", "operations", "balances"):
             self.assertEqual(before[field], after[field])
@@ -734,6 +740,10 @@ class PreviousRecovery(test_upgrade.Upgrade, service.ServiceFixture):
         self.cmd[0] = str(service.BIN)
         self.cli("integrity", "--migrate-locks")
         self.cli("recovery", "verify", *old, error="controller mismatch")
+        self.assertEqual(self.show(), before)
+        upgraded = self.cli("integrity", "--upgrade")
+        self.assertEqual(int(upgraded["sequence"]), int(before["checkpoint"]["sequence"]) + 1)
+        self.assertEqual(self.show(), before | {"checkpoint": upgraded})
         fresh = backup(self.cli, self.root / "new")
         resume = review(self.cli, fresh)
         lose(self.home, "controller.sqlite")
@@ -746,9 +756,14 @@ class PreviousRecovery(test_upgrade.Upgrade, service.ServiceFixture):
         self.cmd[0] = str(service.BIN)
         self.cli(*resume)
         self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.show(), before)
+        self.assertEqual(self.show(), before | {"checkpoint": upgraded})
 
 
 class PreviousFencedRecovery(PreviousRecovery):
     source = "ISOBENCH_M161"
     version = "isobench 0.16.1"
+
+
+class CompletionRecovery(PreviousRecovery):
+    source = "ISOBENCH_M164"
+    version = "isobench 0.16.4"

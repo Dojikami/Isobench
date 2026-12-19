@@ -40,8 +40,10 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1401,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1700,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("SELECT subject,target FROM grants WHERE action='analyze'").fetchall(),
+                             [("local", "*")])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
                     "inference_budget", "tool_budget", "tool_evidence", "inference_evidence"):
@@ -300,9 +302,90 @@ class VT4Work(Upgrade, AgentFixture):
         self.cmd[0] = str(test_inference.BIN)
         self.assertEqual(read(first), old)
         self.cli("integrity", "--migrate-locks")
+        self.cli("integrity", "--upgrade")
         fresh = read(apply("compute", name="credit", revision=1)["measurement"])
         self.assertEqual(fresh["output"]["groups"][0]["tasks"]["latest"], "fail")
         self.assertEqual([r["applicable"] for r in fresh["input"]["data"]["results"]], [False, False, True])
         self.assertEqual(read(first), old)
         self.assertEqual(len(self.server.requests), 2)
         self.cli("integrity")
+
+
+class CompletionUpgrade(Upgrade, ServiceFixture):
+    source = "ISOBENCH_M164"
+    version = "isobench 0.16.4"
+
+    def test_idle_standalone_work_still_needs_the_original_controller(self):
+        module = test_inference.MODULE.with_name("method_classification.wasm")
+        labels = test_inference.EX.parent / "labels"
+        self.profile.write_text(json.dumps(self.cli("bind", "classification.1", module, "--checker-key")))
+        pending = self.cli("run", labels / "plan.json", "--key", labels / "key.json", "--steps", "0")
+        point = self.cli("integrity")
+        self.cmd[0] = str(test_inference.BIN)
+        self.cli("integrity", "--upgrade", error="reconcile with the pinned controller")
+        self.cmd[0] = self.original
+        self.assertEqual(self.cli("integrity"), point)
+        self.cli("cancel", pending["run"])
+        cancelled = self.cli("show", pending["run"])
+        self.cmd[0] = str(test_inference.BIN)
+        self.cli("integrity", "--upgrade")
+        self.assertEqual(self.cli("show", pending["run"]), cancelled)
+
+    def test_idle_upgrade_preserves_exact_work_cut_and_history(self):
+        from test_measurement import work
+        self.start()
+        point = self.cli("integrity")
+        self.cmd[0] = str(test_inference.BIN)
+        self.cli("integrity", "--upgrade", error="reconcile with the pinned controller")
+        self.cmd[0] = self.original
+        self.assertEqual(self.cli("integrity"), point)
+        self.cli(*self.resume)
+        path = self.root / "work.json"
+        path.write_text(json.dumps(dict(schema="metric/1", metric=work(criteria=[self.method]))))
+        self.cli("experiment", "measure", self.e, path)
+        path.write_text(json.dumps(dict(schema="compute/1", name="credit", revision=1)))
+        receipt = self.cli("experiment", "measure", self.e, path)
+        key = receipt["references"]["measurement"]
+        read = ("experiment", "measurement", self.e, key, "--replay")
+        cut = self.cli(*read)
+        self.assertEqual(cut["schema"], "measurement/2")
+        self.assertTrue(cut["input"]["data"]["results"])
+        summary = self.cli("experiment", "measurements", self.e)
+        seal = self.cli("show", self.run_id)["record_sha"]
+        with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
+            prior = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
+        self.upgrade()
+        self.assertEqual(self.cli(*read), cut)
+        self.assertEqual(self.cli("experiment", "measurements", self.e), summary)
+        self.assertEqual(self.cli("show", self.run_id)["record_sha"], seal)
+        self.assertEqual(self.cli("command", "get", receipt["command_id"]), receipt)
+        result = cut["input"]["data"]["results"][0]["id"]
+        affected = self.cli("experiment", "impact", self.e, "result", result)
+        self.assertEqual(affected["measurements"], [key])
+        self.assertEqual(affected["analyses"], [])
+        self.assertEqual(affected["unverified_legacy_cuts"], [])
+        with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
+            history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
+            self.assertEqual(history[:-1], prior)
+            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 1700")
+            for table in ("replications", "analysis_revisions", "analysis_inputs"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
+        checkpoint = self.cli("integrity")
+        self.cli("integrity", "--upgrade", error="expected earlier schema")
+        self.cmd[0] = self.original
+        self.cli("governance", "init", error="incompatible controller schema")
+        self.cmd[0] = str(test_inference.BIN)
+        self.assertEqual(self.cli("integrity"), checkpoint)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_false_schema_claim_does_not_bypass_upgrade(self):
+        self.start()
+        self.cli("experiment", "cancel", self.e)
+        point = self.cli("integrity")
+        self.cmd[0] = str(test_inference.BIN)
+        with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
+            db.execute("PRAGMA user_version=1700")
+            self.cli("integrity", error="incompatible controller schema")
+            self.cli("governance", "init", error="incompatible controller schema")
+            db.execute("PRAGMA user_version=1401")
+        self.assertEqual(self.cli("integrity"), point)

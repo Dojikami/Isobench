@@ -93,7 +93,7 @@ fn legacy_bytes_and_fingerprints() -> Result<()> {
     Ok(())
 }
 
-mod decimal;
+pub(super) mod decimal;
 mod metric;
 pub(crate) use metric::{read, verify};
 mod stream;
@@ -365,7 +365,7 @@ pub(super) fn apply(
 pub(super) fn summary(s: &Store, e: &ExperimentId) -> Result<Value> {
     let key = e.as_str();
     ensure!(
-        crate::storage::current(&s.db)?,
+        crate::storage::version(&s.db)? >= 1401,
         "measurement upgrade required"
     );
     let rows = |sql| query::rows(&s.db, sql, key);
