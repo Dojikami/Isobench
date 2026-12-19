@@ -138,3 +138,54 @@ evidence. Supply the pinned 0.14.1 executable in `ISOBENCH_VT4` for the
 [compatibility test](../tests/test_upgrade.py). The [golden vectors](../tests/golden)
 freeze ordered serialization bytes for existing fingerprints. These vectors
 do not establish canonical JSON compliance.
+
+## Carry a service result through installation recovery
+
+Use two independently protected installations on the original host. Keep
+each controller executable, its dependencies and the original checkpoint
+store. Set the loss and downtime objectives before the first backup.
+Follow the [recovery procedure](recovery.md) for the operator decisions.
+Perform fault injection only on installations created for the exercise.
+
+1. Run a bounded task with at least two calls to each service. Independently
+   count activations and compare each request with the reservation, service
+   journal and protected submission. A successful separate probe cannot
+   establish discovery for an offer. If discovery fails before acceptance,
+   compare the adapter's assignment with the supervisor's reserved offer.
+   The activation digest can be absent. Check for a returned allocation,
+   no dispatch intent and unchanged earlier charges on replay. Preserve the
+   failed run and use the appropriate rejection procedure.
+2. For a verified handoff, back up and verify the sender while the original
+   positions remain held. Record the independent retirement evidence.
+   Restore before reconciliation and compare the exact holds, authorization,
+   seal and service charges. Reconcile twice with one command ID. Check the
+   release references and reject the older recovery point.
+3. Capture [service readings](measurement.md) by action. Join each input
+   to the original operation, request, actor and turn. Repeat delivery and
+   calculation. Count unique raw batches, shared inputs and result objects
+   separately. Compare the sums with a separate reduction of the journal
+   bytes, then replay every selection after recovery.
+4. In the receiver, withhold a counted local worker's reply after its durable
+   result. Preserve the commitment and slot. Transfer a protected selection
+   and a summary from the sender. Verify the manifest pin and origin
+   independently. Compare each admitted namespace with offline inspection
+   and verify that the local balances and operational checkpoint did not
+   change. Keep the summary's empty object directory in the inventory.
+5. Preserve the original files before simulating loss. Challenge missing
+   recovery history and the writer fence separately. To isolate the fence,
+   keep the database and history intact, withhold only the imports and
+   interrupt the repair after the pending marker appears. Check the
+   recorded head and lock identity across earlier writer attempts and a
+   changed policy. Retry the identical approved intent. Never clear the
+   marker or edit the lock manually.
+6. Recheck both namespaces and the unresolved worker operation. Reconcile
+   from the pinned status channel and replay the receipt. Require one
+   worker start, one charge and the original terminal record. Check parent
+   cessation separately. Record remaining holds and the actual time to
+   restore service, including investigation and verification.
+
+The [instance tests](../tests/test_instances.py) cover discovery failure
+before the first and second generations. The [receiving installation
+test](../tests/test_recovery.py) covers a measured import and a local tool
+commitment in the same repair. These fixtures use local services. A real
+deployment requires its own gateway, containment and retirement evidence.

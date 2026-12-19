@@ -352,6 +352,67 @@ class Effects(service.ServiceFixture):
         self.cli("integrity", error="Error")
 
 
+class ReceivingInstallation(AgentFixture):
+    def test_import_cannot_settle_local_effect_across_restore(self):
+        # Hold the worker reply after durable completion. Count actual worker
+        # starts separately from the controller's charges and status receipts.
+        counter = self.root / "calls"
+        self.binding["tool"]["args"][-1:] = [
+            "-c", "import sys; open(sys.argv[1], 'a').write('x'); print('ok')", str(counter)]
+        op = self.hold_reply(True, "tool")
+        self.cli("integrity", "--acknowledge-journals")
+        self.cli("integrity", "--journal-backup", self.root / "journals")
+        before = self.show()
+        self.assertEqual(before["tool_budget"]["committed"], 1)
+        self.assertEqual(before["agent_calls"][0]["tool_slot"], "held")
+        point = self.cli("integrity")
+
+        source = meter.Measurement("test_out_of_order_tail_replay_conflict_and_scope")
+        self.addCleanup(source.doCleanups)
+        source.setUp()
+        source.setup_meter()
+        source.batch(source.point(1), source.point(2))
+        source.close(2)
+        source.compute(meter.metric())
+        package = source.root / "package"
+        release = source.cli("portable", "export", source.run, package, "--include-protected",
+                             "--measurement", source.last, "--recipient", point["installation"])
+        args = [package, "--expect", release["manifest_sha"], "--sender", release["sender"]]
+        offline = source.cli("portable", "inspect", *args, "--recipient", point["installation"])
+        admitted = self.cli("portable", "import", *args, "--origin", source.g.guard,
+                            "--release", release["release"])
+        inspect = ["portable", "show", admitted["namespace"], "--receipt", admitted["receipt"]]
+        self.assertFalse(admitted["authority"])
+        self.assertEqual(self.cli("integrity"), point)
+        self.assertEqual(self.show(), before)
+
+        request = backup(self.cli, self.root / "set")
+        lose(self.home, "controller.sqlite", "supervisor", "imports", "recovery")
+        repaired = self.cli(*review(self.cli, request))
+        self.assertFalse(repaired["dispatch"])
+        self.assertEqual(repaired["checkpoint"], point)
+        self.assertEqual(self.cli(*inspect), offline)
+        self.cli("show", source.run, error="Error")
+        self.assertEqual(self.show(), before)
+        self.assertEqual(counter.read_text(), "x")
+
+        settle = ["experiment", "reconcile", self.e, op, "--command-id", "8"*32]
+        receipt = self.cli(*settle)
+        self.assertEqual(receipt["references"]["reconciliation"], "resolved")
+        self.assertEqual(self.cli(*settle), receipt)
+        after = self.show()
+        self.assertEqual(after["runs"], before["runs"])
+        self.assertEqual(after["tool_budget"]["committed"], 0)
+        self.assertEqual(after["tool_budget"]["consumed"], 1)
+        self.assertEqual(after["agent_calls"][0]["tool_slot"], "released")
+        self.assertEqual(len(after["tool_evidence"]), 1)
+        self.assertEqual(counter.read_text(), "x")
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.cli(*inspect), offline)
+        self.cli("recovery", "verify", *request, error="stale recovery point")
+        self.cli("integrity")
+
+
 class Measurements(unittest.TestCase):
     def test_revocation_replayed_before_restart(self):
         f = test_governance.Governance("test_framed_authority_and_revocation")

@@ -3,6 +3,7 @@ import json
 import socket
 import test_delegation
 from test_agent import QUERY
+from test_adapters import frames
 from test_runtime import Resident, AgentFixture
 
 
@@ -62,20 +63,67 @@ class Instances(Resident, AgentFixture):
         self.assertEqual(events[0]["status"], limit)
         self.assertLess(events[-1]["elapsed_us"], (limit+500)*1000)
         parent = state["operations"][0]["id"]
-        raw = (self.home / "supervisor" / (parent + ".log")).read_bytes()
-        frames = []
-        while raw:
-            n = int.from_bytes(raw[:4], "big")
-            frames.append(json.loads(raw[4:4+n]))
-            raw = raw[4+n:]
-        self.assertEqual(sum(f["event"] == "call_intent" for f in frames), 1)
-        self.assertEqual(frames[-1]["data"]["diagnostic"]["phase"], "discovery")
-        self.assertEqual(frames[-1]["data"]["failure"], "unconfirmed")
+        journal = list(frames(self.home, parent))
+        self.assertEqual(sum(f["event"] == "call_intent" for f in journal), 1)
+        self.check_prevented_offer(state, journal)
         self.cli("integrity")
+
+    def check_prevented_offer(self, state, journal):
+        call = state["agent_calls"][-1]
+        request = state["inference_calls"][-1]
+        self.assertEqual(request["operation"], call["operation"])
+        self.assertEqual((request["outcome"], request["allocation"], request["slot"]),
+                         ("prevented", "returned", "released"))
+        for field in ("activated_revision", "offer_sha", "observed_revision", "result_sha"):
+            self.assertIsNone(call[field])
+        # No acceptance challenge reached the supervisor. Authenticate the
+        # assignment against the reservation, before an intent digest exists.
+        self.assertEqual([f["event"] for f in journal[-2:]], ["reserved", "finished"])
+        offer = journal[-2]["data"]["offer"]
+        self.assertEqual(offer["operation"], call["operation"])
+        self.assertEqual(offer["parameters_sha"], call["parameters_sha"])
+        folder = self.journal / call["operation"]
+        self.assertEqual(json.loads((folder / "assign").read_bytes()), offer)
+        self.assertFalse((folder / "dispatch_intent").exists())
+        self.assertEqual(journal[-1]["data"]["diagnostic"]["phase"], "discovery")
+        self.assertEqual(journal[-1]["data"]["failure"], "unconfirmed")
 
     def test_actual_discovery_timeout(self):
         self.server.accept.clear()
         self.discovery_fault("TimeoutError", "headers", 2)
+
+    def test_second_discovery_timeout_preserves_prior_effects(self):
+        self.binding["inference"]["timeout_ms"] = 1600
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        respond = self.server.result
+
+        def stall_next_discovery(number):
+            self.server.accept.clear()
+            return respond(number)
+
+        self.server.result = stall_next_discovery
+        cmd = [*self.run_agent, "--command-id", "b"*32]
+        receipt = self.cli(*cmd)
+        self.cli(*self.resume)
+        before = self.show()
+        self.assertEqual(before["runs"][0]["outcome"], "inconclusive")
+        self.assertEqual(before["inference_budget"]["consumed"], 1)
+        self.assertEqual(before["tool_budget"]["consumed"], 2)
+        self.assertEqual(before["inference_budget"]["committed"], 0)
+        self.assertEqual(before["tool_budget"]["committed"], 0)
+        self.assertEqual(before["publications"], [])
+        journal = list(frames(self.home, before["operations"][0]["id"]))
+        self.check_prevented_offer(before, journal)
+        self.assertEqual([f["data"]["operation"] for f in journal if f["event"] == "call_intent"],
+                         [c["operation"] for c in before["agent_calls"][:-1]])
+        self.stop()
+        self.serve()
+        self.assertEqual(self.cli(*cmd), receipt)
+        self.assertEqual(self.show(), before)
+        self.assertEqual(self.server.paths, ["/v1/models", "/v1/chat/completions",
+                                             "/v1/models", "/v1/models"])
+        self.assertEqual(len(self.server.requests), 1)
 
     def test_stalled_discovery_recovered_once_before_activation(self):
         self.binding["inference"]["timeout_ms"] = 1600
