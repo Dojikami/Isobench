@@ -52,3 +52,10 @@ The public Isobench repository is `Dojikami/Isobench`.
 - Report defects, limitations, uncertainties and architectural concerns explicitly.
 - Support qualification claims with evidence.
 - Pause for review at the designated completion checkpoint.
+
+## 7. Delegation
+
+- Use sub-agents at your discretion when independent parallel work would materially improve implementation quality or efficiency.
+- Prefer delegation for codebase exploration, defect investigation, test development, independent code review and evidence analysis.
+- Select models and reasoning effort proportionately to task complexity and risk. Prefer Luna for routine, well-defined tasks and Astra for work requiring substantial engineering judgment.
+- Retain responsibility for architectural decisions, integration, implementation consistency and final qualification.
