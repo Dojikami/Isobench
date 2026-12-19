@@ -123,25 +123,61 @@ of the directory cannot re-establish ownership.
    and offline invocation. Preserve and verify the previous set with
    its original executable and dependencies. Inspect current integrity
    and outstanding obligations before changing the writer.
-2. On schema 1401, the first writer using this release transitions the
-   locks automatically. Use `governance init` on the existing installation
-   with the **original** home and checkpoint store. Confirm the paths and
-   existing database first because that command can also create a new
-   installation. On earlier schemas use the [upgrade procedure](history.md).
-   Read-only inspection alone leaves the old protocol intact.
-3. The controller excludes old writers through the original session and
-   publication locks, including the service gate when present. It publishes
-   a new sibling with three lock files and `binding.json`. The `control/1`
-   binding pins the owner record and file identities. An immutable copy
-   at `ISOBENCH_CHECKPOINTS/control` makes old checkpoint inventories
-   ineligible even if an older home returns. The local writer binding also
-   gains a permanent suffix. A retry can finish a transition interrupted
-   after sibling creation, independent publication or the complete suffix.
-   Keep partial, missing or conflicting bindings offline for investigation.
-4. Check the checkpoint again. Create and rehearse a new recovery set
-   before relying on the new release. Keep old binaries and verified
-   sets separately. Once transitioned, earlier controllers cannot resume
-   operation here. Never remove the control record to allow a downgrade.
+2. For pre-transition schema 1401 through VT5.1, run
+   `isobench --home HOME integrity --migrate-locks` offline as the
+   original owner. Earlier schemas use [integrity --upgrade](history.md).
+   Check the original home and checkpoint paths before either command.
+   Existing `control/1` review stores are outside this transition.
+3. With the legacy locks and a database writer reservation held, the
+   controller verifies the database and history, pending publication,
+   idle state and the owner's current administrative authority. Finish or
+   cancel pinned work under the original release before transitioning.
+   A denied check can leave an independent audit receipt. It cannot
+   publish ownership or change the legacy binding.
+4. The controller publishes a sibling containing three locks and an
+   immutable `control/2` binding. A protected copy at
+   `ISOBENCH_CHECKPOINTS/control` commits the transition. The legacy gate
+   gains a permanent version suffix. After interruption, repeat the same
+   offline command. Before the pin, a historical writer might have
+   advanced the installation. The retry checks current state again.
+   After pinning, acquisition starts with the external session, then
+   supervisor and writer gates, before checking the local gates.
+   Isolate partial or conflicting bindings. Never remove the independent
+   pin or truncate any gate by hand.
+5. Verify integrity again. Create and rehearse a new recovery set before
+   relying on this release. Retain prior sets with their exact controller
+   executables, dependencies and verification receipts.
+
+#### Exclude historical executables
+
+Enforce exclusion **before** admitting work, throughout repair and after
+restart. Restrict the installation account, executable directories, data
+paths and their parents to the approved deployment. Use host application
+control that permits only the qualified controller digest for this role.
+Keep historical controllers and dependencies offline and inaccessible
+to the deployment. For historical verification use an isolated machine or
+account with private copies and no access to live state, shared resources
+or service credentials. Record binary digests, the applied policy and a
+denied launch test. Restrict every executable path, including copies,
+scheduled tasks, services and maintenance tools. If exclusion cannot be
+established, do not activate the installation.
+
+Historical code with access to the parent of an absent home can recreate
+files before it notices a conflicting external owner. With the guard
+omitted it may even initialize a different installation. The external
+lock cannot constrain code that ignores it. Treat any such attempt as a
+possible competing owner. Stop and fence all controllers, isolate
+adapters, preserve original paths, identities, journals, independent
+records and a full inventory of the competing tree. Check for commands,
+effects and resource use under both identities. Freeze uncertain scope.
+Only after the accountable recovery authority documents exclusion,
+reconciles both histories and approves isolation may an operator move the
+**entire** conflicting home intact to protected quarantine. Never merge
+histories, delete conflicting files or move the stable external locks.
+Verify the original guard and review the original recovery point again.
+If an external fence is already pending, only its exact approved retry
+can proceed, and only if the approval still covers the facts. Otherwise
+keep the installation isolated for independent investigation.
 
 The external `session.lock` excludes other writers. `writer.lock` gates
 publication and reader snapshots. `inference.lock` preserves exclusion
@@ -181,7 +217,7 @@ The default in-home checkpoint directory cannot support whole-home recovery.
    the backup media.
 
 ```sh
-isobench --home HOME recovery backup SET --rpo-seconds 3600 --rto-seconds 300
+isobench --home HOME recovery backup SET --rpo-seconds 3600 --rto-seconds 120
 isobench --home HOME recovery verify SET --receipt RECEIPT
 ```
 
@@ -211,45 +247,67 @@ is executed. The final database must agree with the replay.
 
 ### Advance a snapshot with the recovery log
 
-Take a verified snapshot at sequence N. Record the returned checkpoint,
-retain the file independently and record the SHA-256 of its main file.
-After subsequent decisions, quiesce the writer and inspect the later
-checkpoint M with `integrity`. Confirm M against the independent store.
-Use its `digest` as `TARGET`. Review current access and obligations at M.
+Create a set and run the exact-cut verification above at N **before**
+further work. Retain the returned `verification` as `EARLIER` separately
+from the backup receipt. Independent checkpoint storage must survive
+the intended failure, including loss of the whole home. Provide the same
+protected storage and confidentiality as the primary evidence store.
+Size it for the entire retained log, evidence and independent records.
+Losing both copies, losing the external locks or requiring a new host or
+controller generation is outside this procedure.
+
+Each decision uses the existing SQLite history and local archive. Before
+publishing its committed checkpoint, the writer retains the canonical
+transaction bytes in the protected `forward` directory of the independent
+store, with the final rowids and an inventory of referenced evidence.
+Files are copied by digest and reused. A receipted portable import has
+its own independent namespace inventory. The guard's create-only storage
+and custody protect order metadata and inventories. Internal checksums
+detect corruption. The independent intent and commit authenticate the
+original transaction. No copy by itself establishes a commit. A failed
+publication withholds success and dependent work. Preserve the original
+intent and follow [publication recovery](experiments.md#finish-an-interrupted-publication).
+Independent copies never imply a supervisor recovery acknowledgement
+or permission to discard data.
+
+After unexpected loss, preserve survivors and exclude writers. For a
+block-difference set append `--base BASE` to both commands. No later
+target database, set or preselected digest is required.
 
 ```sh
-isobench --home HOME integrity --snapshot BASE
-# After subsequent work, select and verify the latest confirmed point.
-isobench --home HOME integrity
-isobench --home HOME recovery backup SET --rpo-seconds 0 --rto-seconds 300 --base BASE --base-sha SHA --replay-to TARGET
-isobench --home HOME recovery verify SET --receipt RECEIPT --base BASE
+isobench --home HOME recovery verify SET --receipt RECEIPT --forward EARLIER
+# Review the returned point and positions using the procedure below.
+isobench --home HOME recovery restore SET --receipt RECEIPT --forward EARLIER --approve VERIFICATION --policy POLICY --evidence INVENTORY
 ```
 
-Supply the same `--base BASE` to restore. The manifest binds the base
-digest, size, sequence and anchor, the target checkpoint, row order
-and the complete archive inventory. There is no `controller.blocks` in
-this mode. Retain BASE separately from both the home and set. Never
-substitute a copy of a live database or discard SQLite sidecars.
+Forward recovery targets the latest independently witnessed head M.
+When N is still current, use exact-cut verification unless an independent
+portable import has advanced the evidence store. In that case forward
+verification restores the later admission with zero SQLite changes. The verifier reconstructs the
+authenticated image at N in isolation and requires a contiguous
+`recovery/4` suffix under schema 1401. Earlier formats can occur in the
+prefix. Rehearse a new set after migration. For each sequence it checks
+installation, generation, predecessor, authority, intent, checkpoint,
+changes and before values. Authorized abandonment advances history
+without applying the abandoned candidate. Replay vacates all changed
+keys before inserting final typed values at witnessed rowids under
+deferred foreign keys. It compares the observed changes, order and
+state root before committing each step. No archived SQL is executed.
 
-Backup first exercises the advancement on a private copy. Verification
-and restoration each repeat it using the packed archives and surviving
-independent pins. The verifier authenticates the schema and all prefix
-rows at N, then applies exactly N+1 through M in order. It requires the
-committed checkpoint and corresponding intent, predecessor, installation,
-generation, original authority references and before values for each
-change. An authorized abandonment advances history without applying the
-abandoned candidate. The controller binds typed values to local statements
-and rechecks the actual changes and state root before committing each
-transaction. No archive supplies executable SQL. The final staged open
-independently checks the complete history, database, row ordering, journals
-and evidence against the selected target. A failed replay has no authority.
+Only disposable scratch relaxes SQLite synchronization. An interruption
+discards that attempt. Repair syncs the completed image and every missing
+file, then verifies the installed stores before lifting the fence.
+Approval binds the earlier verification, recovered head, exact inventory,
+row order and positions. A later decision requires a fresh verification
+and review. No rollback or automatic dispatch is authorized.
 
-Use a current schema 1401 snapshot in WAL mode and a contiguous
-`recovery/4` suffix. Earlier formats may occur in the verified prefix.
-Take a new base after any migration. This procedure requires a protected
-set through the current confirmed head. A stale set, a later intent,
-a history gap or conflicting survivor blocks restoration. It cannot
-recover a newer point from loose logs alone or authorize rollback.
+A higher unmatched intent, missing payload, missing admission, ambiguous
+journal, busy operation, conflicting survivor or unmet authority
+requirement blocks activation. Preserve unacknowledged journal suffixes
+independently and check for later observations before approving repair.
+A guard copy covers recorded data, never unreported physical effects.
+If the last writer or supervisor may still act or authority to resume
+cannot be established, remain offline.
 
 ### Rehearse and repair
 
@@ -270,7 +328,9 @@ the verified checkpoint, journal and file coverage, absent objects, open
 charges, outstanding manual obligations, unresolved operations, held
 capacity, elapsed time and a
 `verification` receipt. Keep reports and failure diagnostics externally.
-Only an exact current checkpoint is eligible. Successful verification
+Only the current confirmed head is eligible. A refusal after selecting
+the range reports the highest observed sequences and the unverified
+range. Unknown loss and time remain null. A refusal gives no RPO credit. Successful verification
 therefore covers zero lost confirmed controller decisions even for a
 nonzero RPO. Backup age is reported separately. A newer intent blocks
 recovery, even within the requested loss window. The RTO result measures

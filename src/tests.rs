@@ -3,7 +3,7 @@ use crate::installation::Pins;
 use crate::record::Stage;
 use wire::{Assessment, Submission};
 
-fn setup() -> (tempfile::TempDir, Store, Record) {
+pub(crate) fn setup() -> (tempfile::TempDir, Store, Record) {
     let tmp = tempfile::tempdir().unwrap();
     let mut db = Store::open(tmp.path(), true).unwrap();
     let method = String::from("synthetic.1");
@@ -47,7 +47,7 @@ fn setup() -> (tempfile::TempDir, Store, Record) {
     db.create(&r).unwrap();
     (tmp, db, r)
 }
-fn start(db: &mut Store, r: &mut Record) -> String {
+pub(crate) fn start(db: &mut Store, r: &mut Record) -> String {
     let role = r.verify().unwrap().next().unwrap();
     let op = id();
     let req = r.request(role, &op).unwrap();
@@ -63,7 +63,7 @@ fn start(db: &mut Store, r: &mut Record) -> String {
     .unwrap();
     op
 }
-fn sealed(r: &Record, op: &str) -> Event {
+pub(crate) fn sealed(r: &Record, op: &str) -> Event {
     let s = Submission {
         items: vec![],
         events: vec![],

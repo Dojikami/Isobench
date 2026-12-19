@@ -42,6 +42,7 @@ class ExternalLocks(unittest.TestCase):
         self.control, = self.base.glob(".isobench-*")
         self.assertEqual((self.control / "binding.json").read_bytes(),
                          (self.guard / "control").read_bytes())
+        self.assertEqual(json.loads((self.guard / "control").read_bytes())["schema"], "control/2")
         return result
 
     def test_live_writer_excludes_contenders_and_allows_readers(self):
@@ -53,6 +54,7 @@ class ExternalLocks(unittest.TestCase):
                 self.assertTrue(json.loads(proc.stdout.readline())["ready"])
                 self.cli("governance", "init", error="another writer")
                 self.cli("integrity", "--finish-publication", error="another writer")
+                self.cli("integrity", "--migrate-locks", error="another writer")
                 self.cli("recovery", "verify", *request, error="another writer")
                 self.assertEqual(self.cli("integrity"), point)
                 self.cli("--connect", "shutdown")
@@ -148,6 +150,66 @@ class ExternalLocks(unittest.TestCase):
         self.assertEqual((self.home / "writer.lock").read_bytes(), normal)
         self.assertTrue((self.home / "session.lock").is_file())
 
+    def test_legacy_writes_and_unfinished_work_require_explicit_idle_transition(self):
+        old = self.env.get("ISOBENCH_M162")
+        if not old:
+            self.skipTest("supply pinned controller via ISOBENCH_M162")
+        self.cmd[0] = old
+        module = life.ROOT / "target/wasm32-unknown-unknown/release/method_classification.wasm"
+        profile = self.base / "profile.json"
+        profile.write_text(json.dumps(self.cli("bind", "classification.1", module, "--checker-key")))
+        self.cmd.extend(["--profile", profile])
+        refs = self.cli("experiment", "start", life.EX / "labels/plan.json",
+                        "--key", life.EX / "labels/key.json")["references"]
+        del self.cmd[-2:]
+        point = self.cli("integrity")
+        gate = self.home / "writer.lock"
+        owner = gate.read_bytes()
+        for args, error in [
+            (["--on-behalf-of", "reader", "cancel", refs["runs"][0]], "--migrate-locks"),
+            (["--on-behalf-of", "reader", "integrity", "--migrate-locks"], "local_operator_only"),
+            (["integrity", "--finish-publication"], "--migrate-locks"),
+            (["integrity", "--abandon-intent", "invalid"], "--migrate-locks"),
+            (["integrity", "--upgrade"], "expected earlier schema"),
+            (["integrity", "--migrate-locks"], "reconcile with the pinned controller"),
+            (["governance", "init"], "--migrate-locks"),
+            (["serve"], "--migrate-locks"),
+        ]:
+            with self.subTest(args=args):
+                self.cmd[0] = life.BIN
+                self.cli(*args, error=error)
+                self.assertFalse((self.guard / "control").exists())
+                self.assertFalse((self.guard / "forward").exists())
+                self.assertFalse(list(self.base.glob(".isobench-*")))
+                self.assertEqual(gate.read_bytes(), owner)
+                self.cmd[0] = old
+                self.assertEqual(self.cli("integrity"), point)
+        self.cli("experiment", "cancel", refs["experiment"])
+        idle = self.cli("integrity")
+        self.cmd[0] = life.BIN
+        self.assertEqual(self.cli("integrity", "--migrate-locks"), idle)
+        self.assertTrue((self.guard / "forward").is_dir())
+        self.assertNotEqual(gate.read_bytes(), owner)
+        self.cmd[0] = old
+        self.cli("governance", "init", error="installation lock mismatch")
+
+    def test_unapproved_candidate_binding_cannot_be_reinterpreted(self):
+        candidate = self.env.get("ISOBENCH_M163")
+        if not candidate:
+            self.skipTest("supply candidate via ISOBENCH_M163")
+        self.cmd[0] = candidate
+        point = self.cli("governance", "init")["checkpoint"]
+        pin = self.guard / "control"
+        gate = self.home / "writer.lock"
+        before = pin.read_bytes(), gate.read_bytes()
+        self.assertEqual(json.loads(before[0])["schema"], "control/1")
+        self.cmd[0] = life.BIN
+        self.cli("governance", "init", error="installation lock mismatch")
+        self.cli("integrity", "--migrate-locks", error="installation lock mismatch")
+        self.assertEqual((pin.read_bytes(), gate.read_bytes()), before)
+        self.cmd[0] = candidate
+        self.assertEqual(self.cli("integrity"), point)
+
     def test_old_image_cannot_bypass_independent_transition(self):
         old = self.env.get("ISOBENCH_M162")
         if not old:
@@ -156,31 +218,48 @@ class ExternalLocks(unittest.TestCase):
         point = self.cli("governance", "init")["checkpoint"]
         owner = (self.home / "writer.lock").read_bytes()
         self.assertEqual(owner, (self.guard / "owner.json").read_bytes())
+        with subprocess.Popen([*self.cmd, "serve"], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(json.loads(proc.stdout.readline())["ready"])
+                self.cmd[0] = life.BIN
+                self.cli("--connect", "integrity", "--migrate-locks", error="requires offline owner")
+                self.cli("integrity", "--migrate-locks", error="another writer")
+                self.assertFalse((self.guard / "control").exists())
+                self.assertFalse(list(self.base.glob(".isobench-*")))
+                self.assertEqual((self.home / "writer.lock").read_bytes(), owner)
+                self.cmd[0] = old
+                self.cli("--connect", "shutdown")
+                self.assertEqual(proc.wait(timeout=10), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
         self.cmd[0] = life.BIN
         self.assertEqual(self.cli("integrity"), point)
         self.assertFalse((self.guard / "control").exists())
         with held(self.home / "session.lock"):
-            self.cli("governance", "init", error="another writer")
+            self.cli("integrity", "--migrate-locks", error="another writer")
         with (self.home / "inference.lock").open("wb"):
             pass
         with held(self.home / "inference.lock"):
-            self.cli("governance", "init", error="another writer")
+            self.cli("integrity", "--migrate-locks", error="another writer")
         self.assertFalse((self.guard / "control").exists())
         shutil.copytree(self.home, self.base / "old")
-        self.cli("governance", "init")
+        self.assertEqual(self.cli("integrity", "--migrate-locks"), point)
         self.home.rename(self.base / "current")
         (self.base / "old").rename(self.home)
         self.cmd[0] = old
         self.cli("governance", "init", error="uncovered history")
         self.cli("integrity", "--finish-publication", error="uncovered history")
         self.cmd[0] = life.BIN
-        self.cli("governance", "init")
+        self.cli("governance", "init", error="--migrate-locks")
+        self.assertEqual(self.cli("integrity", "--migrate-locks"), point)
         self.assertEqual(self.cli("integrity"), point)
         self.assertNotEqual((self.home / "writer.lock").read_bytes(), owner)
 
     def test_retained_writers_cannot_enter_after_migration(self):
         keys = ("RC21", "M10", "VT3", "VT31", "M12", "M131",
-                "M14", "VT4", "M15", "M16", "M161", "M162")
+                "M14", "VT4", "M15", "M16", "M161", "M162", "M163")
         old = {k: self.env["ISOBENCH_" + k] for k in keys if "ISOBENCH_" + k in self.env}
         if not old:
             self.skipTest("supply retained controllers via ISOBENCH_*")

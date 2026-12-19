@@ -201,17 +201,34 @@ enum Write<'a> {
     Existing,
     Finish,
     Upgrade,
+    MigrateLocks,
     Abandon(&'a str),
+}
+
+impl Write<'_> {
+    fn transition(self) -> bool {
+        matches!(self, Self::Upgrade | Self::MigrateLocks)
+    }
 }
 
 // Run before an irreversible lock transition, and again inside the
 // upgrade transaction. A busy installation still needs the old writer.
-fn require_idle_for_upgrade(db: &Connection) -> Result<()> {
+fn require_idle_for_upgrade(db: &Connection, version: i64) -> Result<()> {
+    // Pending activities can require a pinned executable even between
+    // operations, including a reassessment with no busy source run.
+    let exists = |sql| db.query_row(sql, [], |r| r.get::<_, bool>(0));
     ensure!(
-        !db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE busy)", [], |r| r
-            .get::<_, bool>(
-            0
-        ))?,
+        !exists("SELECT EXISTS(SELECT 1 FROM runs WHERE busy)")?
+            && !exists("SELECT EXISTS(SELECT 1 FROM operations WHERE state='running')")?
+            && !exists(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE state IN ('pending','running'))"
+            )?
+            && !exists(
+                "SELECT EXISTS(SELECT 1 FROM evaluations v JOIN activities a ON a.id=v.activity
+                       WHERE a.state IN ('pending','running','finalizing'))"
+            )?
+            && (version < 1200
+                || !exists("SELECT EXISTS(SELECT 1 FROM publications WHERE state='pending')")?),
         "reconcile with the pinned controller first"
     );
     Ok(())
@@ -372,12 +389,74 @@ impl Store {
         let store = Self::writer(root, Write::Upgrade)?;
         Ok(store.history.status())
     }
+    pub fn migrate_locks(root: &Path) -> Result<serde_json::Value> {
+        let store = Self::writer(root, Write::MigrateLocks)?;
+        Ok(store.history.status())
+    }
     pub fn abandon(root: &Path, digest: &str) -> Result<serde_json::Value> {
         let store = Self::writer(root, Write::Abandon(digest))?;
         Ok(store.history.status())
     }
+    // Retain the SQLite writer reservation until both ownership barriers
+    // are durable. No maintenance exception can waive history verification.
+    fn transition_preflight(
+        root: &Path,
+        gate: &File,
+        mode: Write<'_>,
+        legacy: bool,
+    ) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            root.join("controller.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")?;
+        let version = version(&db)?;
+        ensure!(
+            matches!(
+                (mode, version),
+                (Write::Upgrade, 1..SCHEMA) | (Write::MigrateLocks, SCHEMA)
+            ),
+            "expected earlier schema for integrity --upgrade or schema 1401 for integrity --migrate-locks"
+        );
+        crate::recovery::check_database(&db)?;
+        let access = if legacy {
+            Access::Transition(gate)
+        } else {
+            Access::Verify(gate)
+        };
+        let history =
+            History::open(&db, root, access).context("outcome_unknown: integrity check failed")?;
+        let store = Self {
+            root: root.into(),
+            history,
+            db,
+            runtime: None,
+            _lock: gate.try_clone()?,
+        };
+        require_idle_for_upgrade(&store.db, version)?;
+        let mut standalone = store
+            .db
+            .prepare("SELECT id FROM runs WHERE id NOT IN (SELECT id FROM executions)")?;
+        for run in standalone.query_map([], |row| row.get::<_, String>(0))? {
+            ensure!(
+                store.load(&run?)?.verify()?.next().is_none(),
+                "reconcile with the pinned controller first"
+            );
+        }
+        drop(standalone);
+        crate::governance::decide(
+            &store.db,
+            &store.history,
+            "local",
+            "administer",
+            "*",
+            serde_json::json!({"transition":locks::PROTOCOL,"schema":version}),
+        )?
+        .require()?;
+        Ok(store)
+    }
     fn writer(root: &Path, mode: Write<'_>) -> Result<Self> {
-        let maintenance = matches!(mode, Write::Finish | Write::Upgrade | Write::Abandon(_));
+        let maintenance = mode.transition() || matches!(mode, Write::Finish | Write::Abandon(_));
         let path = root.join("controller.sqlite");
         let exists = path.try_exists()?;
         ensure!(
@@ -389,15 +468,7 @@ impl Store {
             "outcome_unknown: installation lock or database missing"
         );
         if !exists {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            let absolute = std::path::absolute(root)?;
-            builder.create(absolute.parent().context("missing parent")?)?;
+            locks::create_parents(root)?;
         }
         let root = home_path(root)?;
         let path = root.join("controller.sqlite");
@@ -472,7 +543,7 @@ impl Store {
             fs::create_dir_all(history.witnesses())?;
             let tx = db.transaction_with_behavior(Immediate)?;
             crate::governance::authorize(&tx, &history, "administer", "*")?;
-            require_idle_for_upgrade(&tx)?;
+            require_idle_for_upgrade(&tx, version)?;
             migrate(&tx)?;
             history.commit(tx, &format!("schema.upgrade {version} {SCHEMA}"))?;
         } else if let Write::Abandon(digest) = mode {

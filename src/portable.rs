@@ -435,6 +435,7 @@ fn finish_import(
         evidence::move_new(&stage, &dest)?;
     }
     let mut result = check(&dest, expect, sender, local, true)?.0;
+    crate::recovery::retain_import(&db.history, namespace)?;
     result["receipt"] = json!(key);
     result["namespace"] = json!(namespace);
     Ok(result)

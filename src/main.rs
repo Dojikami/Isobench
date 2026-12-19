@@ -115,6 +115,9 @@ enum Command {
         /// Back up processed journals and acknowledge their verified coverage offline.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication","upgrade","abandon_intent","acknowledge_journals"])]
         journal_backup: Option<PathBuf>,
+        /// Transition an idle schema 1401 installation to external locks, offline as its owner.
+        #[arg(long, conflicts_with_all=["snapshot","finish_publication","upgrade","abandon_intent","acknowledge_journals","journal_backup"])]
+        migrate_locks: bool,
     },
     /// Show static operation declarations without testing health.
     Describe,
@@ -430,6 +433,10 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                 }
                 | Command::Integrity { upgrade: true, .. }
                 | Command::Integrity {
+                    migrate_locks: true,
+                    ..
+                }
+                | Command::Integrity {
                     finish_publication: true,
                     ..
                 }
@@ -480,6 +487,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             abandon_intent,
             acknowledge_journals,
             journal_backup,
+            migrate_locks,
         } => {
             if acknowledge_journals || journal_backup.is_some() {
                 ensure!(
@@ -493,8 +501,14 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             if let Some(digest) = abandon_intent {
                 return Store::abandon(cli.home.as_deref().context("supply --home")?, &digest);
             }
-            if upgrade {
-                return Store::upgrade(cli.home.as_deref().context("supply --home")?);
+            if upgrade || migrate_locks {
+                ensure!(session.resident.is_none(), "requires offline owner");
+                let home = cli.home.as_deref().context("supply --home")?;
+                return if upgrade {
+                    Store::upgrade(home)
+                } else {
+                    Store::migrate_locks(home)
+                };
             }
             if finish_publication {
                 return Store::finish_publication(cli.home.as_deref().context("supply --home")?);
@@ -757,6 +771,18 @@ fn main() -> Result<()> {
                 | Command::Describe
         )
     {
+        // A retained resident may deserialize an unfamiliar migration flag
+        // as an ordinary integrity read and report a misleading success.
+        ensure!(
+            !matches!(
+                cli.action,
+                Command::Integrity {
+                    migrate_locks: true,
+                    ..
+                }
+            ),
+            "requires offline owner"
+        );
         return runtime::client(cli);
     }
     if matches!(

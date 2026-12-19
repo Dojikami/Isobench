@@ -34,7 +34,7 @@ impl Watch {
         let mut changed = std::collections::BTreeSet::new();
         for (kind, dir) in self.directories.iter_mut().enumerate() {
             dir.drain(|name| {
-                if (kind == 1 && matches!(name, "access" | "allocations"))
+                if (kind == 1 && matches!(name, "access" | "allocations" | "forward"))
                     || name.strip_prefix(".stage-").is_some_and(|tail| {
                         tail.len() == 16 && tail.bytes().all(|c| c.is_ascii_alphanumeric())
                     })

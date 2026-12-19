@@ -22,6 +22,8 @@ const MAX_ENTRY: usize = 64 * 1024 * 1024;
 pub enum Access<'a> {
     Initialize(&'a fs::File),
     Verify(&'a fs::File),
+    /// Full preflight under the exclusively held original writer gate.
+    Transition(&'a fs::File),
     Resident(&'a fs::File, bool),
     Inspect(&'a fs::File),
     Finish(&'a fs::File),
@@ -60,15 +62,15 @@ struct Binding {
 }
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Change {
-    key: String,
+pub(crate) struct Change {
+    pub(crate) key: String,
     before: Option<String>,
     after: Option<String>,
-    row: Option<Value>,
+    pub(crate) row: Option<Value>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+pub(crate) struct Entry {
     schema: String,
     installation: String,
     generation: String,
@@ -85,7 +87,7 @@ struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     abandoned: Option<String>,
     decision: String,
-    changes: Vec<Change>,
+    pub(crate) changes: Vec<Change>,
 }
 pub struct History {
     pub(crate) live: Option<crate::storage::Live>,
@@ -384,20 +386,23 @@ impl History {
                 &canonical(&serde_json::to_value(&h.binding)?)?,
                 f,
             )?,
+            Access::Transition(f) => crate::storage::locks::verify_legacy(
+                root,
+                &canonical(&serde_json::to_value(&h.binding)?)?,
+                f,
+            )?,
             Access::Snapshot | Access::Staged(_) | Access::Prefix(_) => (),
         }
         // Hook notifications are hints. Re-read final rows inside the
         // transaction, including after a statement or savepoint rollback.
         let dirty = h.dirty.clone();
         db.update_hook(Some(
-            move |_: rusqlite::hooks::Action, schema: &str, table: &str, row: i64| {
+            move |action: rusqlite::hooks::Action, schema: &str, table: &str, row: i64| {
                 if schema == "main" && table != "history" {
                     dirty
                         .lock()
                         .expect("history tracking")
-                        .entry(table.to_owned())
-                        .or_default()
-                        .insert(row);
+                        .record(action, table, row);
                 }
             },
         ))?;
@@ -540,7 +545,8 @@ impl History {
         if let Some((bytes, stage, pin)) = tail {
             h.inventory(Some(stage))?;
             crate::governance::authorize(db, &h, "administer", "*")?;
-            h.publish(&bytes, stage, &pin)?;
+            let entry: Entry = serde_json::from_slice(&bytes)?;
+            h.publish(&bytes, stage, &pin, &h.index.rowids(&entry.changes)?)?;
         }
         h.inventory(None)?;
         Ok(h)
@@ -696,7 +702,8 @@ impl History {
                 let name = name.to_str().context("invalid inventory")?;
                 if external
                     && (matches!(name, "access" | "owner.json" | "control")
-                        || (name == "allocations" && item.file_type()?.is_dir()))
+                        || (matches!(name, "allocations" | "forward")
+                            && item.file_type()?.is_dir()))
                 {
                     continue;
                 }
@@ -720,7 +727,13 @@ impl History {
     }
 
     fn guard_count(&self) -> Result<usize> {
+        let forward = self.guard.join("forward");
+        let retained = present(&forward)?;
+        if retained {
+            crate::preservation::directory(&forward, false)?;
+        }
         Ok(count(&self.guard)?
+            - usize::from(retained)
             - usize::from(self.witnesses().is_dir())
             - usize::from(self.guard.join("control").try_exists()?))
     }
@@ -747,7 +760,7 @@ impl History {
         let name = format!("{:020}.json", self.seq);
         (self.archive.join(&name), self.guard.join(name))
     }
-    fn publish(&self, bytes: &[u8], stage: Publication, pin: &[u8]) -> Result<()> {
+    fn publish(&self, bytes: &[u8], stage: Publication, pin: &[u8], rowids: &[i64]) -> Result<()> {
         let (path, witness) = self.paths();
         let expected = canonical(&self.status())?;
         verify_protected(&self.intent(self.seq), pin)?;
@@ -762,6 +775,9 @@ impl History {
         verify_archive(&path, bytes)?;
         #[cfg(test)]
         interrupt("after_archive");
+        self.save_forward(self.seq, bytes, rowids)?;
+        #[cfg(test)]
+        interrupt("after_forward");
         if stage != Publication::Checkpointed {
             evidence::protected(&witness, &expected)?;
         }
@@ -803,7 +819,8 @@ impl History {
         self.failed = true;
         let dirty = std::mem::take(&mut *self.dirty.lock().expect("history tracking"));
         let all = self.seq == 0 || decision.starts_with("schema.upgrade");
-        let changes = snapshot(&tx, &mut self.index, (!all).then_some(&dirty))?;
+        let (changes, rowids) =
+            rows::snapshot_ordered(&tx, &mut self.index, (!all).then_some(&dirty))?;
         ensure!(
             abandoned.is_none() || changes.is_empty(),
             "abandonment cannot change application state"
@@ -865,7 +882,7 @@ impl History {
             interrupt("after_commit");
             self.seq = seq;
             self.head = sha;
-            self.publish(&bytes, Publication::Pending, &expected)
+            self.publish(&bytes, Publication::Pending, &expected, &rowids)
         };
         finish().context("outcome_unknown: publication incomplete")?;
         self.failed = false;

@@ -14,7 +14,6 @@ impl History {
         home: &Path,
         from: i64,
         through: i64,
-        order: &str,
     ) -> Result<Value> {
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
@@ -23,6 +22,9 @@ impl History {
             history.seq == from && from > 0 && through > from,
             "invalid recovery range"
         );
+        // This private staging copy is discarded on interruption. Installation
+        // independently verifies and syncs the finished, checkpointed image.
+        db.pragma_update(None, "synchronous", "OFF")?;
         for seq in from + 1..=through {
             let archive = history.archive.join(format!("{seq:020}.json"));
             let bytes = evidence::read_file(&archive, MAX_ENTRY as u64, false)?;
@@ -30,7 +32,6 @@ impl History {
                 .apply_entry(db, seq, &bytes)
                 .with_context(|| format!("invalid transaction {seq}"))?;
         }
-        ensure!(history.order() == order, "replayed row order mismatch");
         // Installation copies the main file alone. Refuse any uncheckpointed WAL.
         let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         ensure!(busy == 0, "unfinished replay");
@@ -59,25 +60,36 @@ impl History {
         )?;
         for change in &entry.changes {
             ensure!(
-                self.index.rows.get(&change.key) == change.before.as_ref()
+                (change.before.is_some() || change.after.is_some())
+                    && self.index.rows.get(&change.key) == change.before.as_ref()
                     && change.row.as_ref().map(fingerprint).transpose()? == change.after,
                 "invalid recovery delta"
             );
         }
+        let rowids = self.forward_rows(seq, bytes)?;
         let tx = db.transaction()?;
-        // The log orders final rows by table and rowid. Parent rows can
-        // follow their children within one committed transaction.
+        // The entry describes final rows, not the original statement order.
+        // Vacate every changed key (including both sides of a UNIQUE swap)
+        // before inserting any final row. Parent rows may follow children.
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         for change in &entry.changes {
-            apply(&tx, change)?;
+            if change.before.is_some() {
+                apply(&tx, change, None)?;
+            }
+        }
+        let mut ids = rowids.iter();
+        for change in &entry.changes {
+            if change.after.is_some() {
+                let id = ids.next().context("missing replay rowid")?;
+                apply(&tx, change, Some(*id))?;
+            }
         }
         // Check the keys, types and order SQLite actually stored, using
         // the writer's own observation path before each commit.
         let dirty = std::mem::take(&mut *self.dirty.lock().expect("history tracking"));
-        ensure!(
-            snapshot(&tx, &mut self.index, Some(&dirty))? == entry.changes,
-            "replayed changes differ"
-        );
+        let (actual, order) = rows::snapshot_ordered(&tx, &mut self.index, Some(&dirty))?;
+        ensure!(actual == entry.changes, "replayed changes differ");
+        ensure!(order == rowids, "replayed row order mismatch");
         self.index.apply(&entry.changes);
         ensure!(
             entry.state == Some(self.index.root()),
@@ -135,7 +147,9 @@ fn identifier(name: &str) -> Result<String> {
     Ok(format!("\"{name}\""))
 }
 
-fn apply(db: &Connection, change: &Change) -> Result<()> {
+// None removes the preimage by its verified logical key. Some binds the
+// postimage at its exact slot, including gaps left by transient inserts.
+fn apply(db: &Connection, change: &Change, rowid: Option<i64>) -> Result<()> {
     let (name, keys): (String, Vec<Value>) = serde_json::from_str(&change.key)?;
     let table = identifier(&name)?;
     ensure!(
@@ -151,10 +165,14 @@ fn apply(db: &Connection, change: &Change) -> Result<()> {
     let mut columns =
         db.prepare_cached("SELECT name,type,pk FROM pragma_table_info(?) ORDER BY cid")?;
     let mut info = columns.query([&name])?;
-    let row = change
-        .row
-        .as_ref()
-        .map(|v| v.as_object().context("invalid row"))
+    let row = rowid
+        .map(|_| {
+            change
+                .row
+                .as_ref()
+                .and_then(Value::as_object)
+                .context("invalid row")
+        })
         .transpose()?;
     let mut binds = vec![];
     let mut fields = vec![];
@@ -176,7 +194,7 @@ fn apply(db: &Connection, change: &Change) -> Result<()> {
         }
         if let Some(row) = row {
             binds.push(typed(&kind, row.get(&column).context("missing column")?)?);
-            fields.push(format!("{ident}=?"));
+            fields.push(ident);
         }
     }
     ensure!(
@@ -185,21 +203,16 @@ fn apply(db: &Connection, change: &Change) -> Result<()> {
             && row.is_none_or(|v| v.len() == fields.len()),
         "invalid recovery columns"
     );
-    let sql = match (change.before.is_some(), row.is_some()) {
-        (false, true) => format!(
-            "INSERT INTO {table} VALUES({})",
-            vec!["?"; fields.len()].join(",")
-        ),
-        (true, present) => {
-            binds.extend(prior);
-            let prefix = if present {
-                format!("UPDATE {table} SET {}", fields.join(","))
-            } else {
-                format!("DELETE FROM {table}")
-            };
-            format!("{prefix} WHERE {}", predicate.join(" AND "))
-        }
-        _ => bail!("empty change"),
+    let sql = if let Some(rowid) = rowid {
+        binds.push(Sql::Integer(rowid));
+        format!(
+            "INSERT INTO {table}({},rowid) VALUES({})",
+            fields.join(","),
+            vec!["?"; binds.len()].join(",")
+        )
+    } else {
+        binds = prior;
+        format!("DELETE FROM {table} WHERE {}", predicate.join(" AND "))
     };
     ensure!(
         db.prepare_cached(&sql)?.execute(params_from_iter(binds))? == 1,
@@ -211,6 +224,161 @@ fn apply(db: &Connection, change: &Change) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::Store;
+
+    fn replay_from_seed(write: impl FnOnce(&mut Store) -> Result<()>) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::for_write(&tmp.path().join("home"), true)?;
+        let tx = store.db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO actors VALUES('a','agent','one'),('b','agent','two');
+            INSERT INTO policies VALUES(81,'a','read','*','allow',NULL);",
+        )?;
+        store.history.commit(tx, "seed")?;
+        let copy = tmp.path().join("copy.sqlite");
+        store.db.backup("main", &copy, None)?;
+        let prior = store.history.seq;
+        write(&mut store)?;
+        let mut replay = Connection::open(copy)?;
+        let h = History::open(&store.db, store.history.root(), Access::Snapshot)?;
+        assert_eq!(h.order(), store.history.order());
+        let head = History::advance(&mut replay, h.root(), h.root(), prior, h.seq)?;
+        assert_eq!(head, h.status());
+        let actual = History::open(&replay, h.root(), Access::Snapshot)?;
+        assert_eq!(actual.index.rows, h.index.rows);
+        assert_eq!(actual.index.root(), h.index.root());
+        assert_eq!(actual.order(), h.order());
+        Ok(())
+    }
+
+    fn replay_mutation(sql: &str) -> Result<()> {
+        replay_from_seed(|store| {
+            let tx = store.db.transaction()?;
+            tx.execute_batch(sql)?;
+            store.history.commit(tx, "fixture")
+        })
+    }
+
+    #[test]
+    fn reuse_highest_rowid() -> Result<()> {
+        replay_mutation(
+            "DELETE FROM actors WHERE id='b';
+            INSERT INTO actors VALUES('c','agent',NULL);",
+        )
+    }
+
+    #[test]
+    fn reuse_unique_value() -> Result<()> {
+        replay_mutation(
+            "DELETE FROM actors WHERE id='b';
+            INSERT INTO actors VALUES('c','agent','two');",
+        )
+    }
+
+    #[test]
+    fn rewrite_primary_key() -> Result<()> {
+        replay_mutation("UPDATE actors SET id='c',principal=NULL WHERE id='a';")
+    }
+
+    #[test]
+    fn mixed_changes_and_savepoint_rollback() -> Result<()> {
+        replay_mutation(
+            "UPDATE actors SET kind='operator' WHERE id='local';
+            UPDATE actors SET id='c' WHERE id='a';
+            SAVEPOINT s; UPDATE actors SET principal=NULL; ROLLBACK TO s; RELEASE s;
+            DELETE FROM actors WHERE id='b';
+            INSERT INTO actors VALUES('d','agent','two');",
+        )
+    }
+
+    #[test]
+    fn rewrite_integer_primary_key() -> Result<()> {
+        replay_mutation("UPDATE policies SET revision=82 WHERE revision=81;")
+    }
+
+    #[test]
+    fn move_to_vacated_slot() -> Result<()> {
+        replay_mutation(
+            "DELETE FROM actors WHERE id='b';
+            UPDATE actors SET rowid=3 WHERE id='a';",
+        )
+    }
+
+    #[test]
+    fn rebind_parent_and_reference() -> Result<()> {
+        replay_mutation(
+            "UPDATE actors SET kind='operator' WHERE id='local';
+            INSERT INTO actors VALUES('c','agent',NULL);
+            INSERT INTO actor_roles VALUES('c','researcher');",
+        )
+    }
+
+    #[test]
+    fn swap_unique_values() -> Result<()> {
+        replay_mutation(
+            "UPDATE actors SET principal=NULL WHERE id='b';
+            UPDATE actors SET principal='two' WHERE id='a';
+            UPDATE actors SET principal='one' WHERE id='b';",
+        )
+    }
+
+    #[test]
+    fn transient_insert_leaves_a_gap() -> Result<()> {
+        replay_mutation(
+            "INSERT INTO actors VALUES('temp','agent',NULL),('c','agent',NULL);
+            DELETE FROM actors WHERE id='temp';",
+        )
+    }
+
+    #[test]
+    fn move_unchanged_rows() -> Result<()> {
+        replay_mutation(
+            "DELETE FROM actors WHERE id IN ('a','b');
+            INSERT INTO actors VALUES('b','agent','two'),('a','agent','one');",
+        )
+    }
+
+    #[test]
+    fn mixed_series_with_partial_unique_index() -> Result<()> {
+        replay_from_seed(|store| {
+            let dir = store.history.root().join("measurements");
+            fs::create_dir_all(&dir)?;
+            let artifact = hash(b"{}");
+            evidence::protected(&dir.join(&artifact), b"{}")?;
+            let tx = store.db.transaction()?;
+            tx.execute_batch(&format!(
+                "INSERT INTO experiments VALUES('e','active',1,'test',NULL);
+                INSERT INTO collection_profiles(experiment,maximum,reserve) VALUES('e',10,1);
+                INSERT INTO observation_sources(experiment,id,collector,definition)
+                    VALUES('e','s','local',X'7b7d');
+                INSERT INTO observation_batches VALUES('e','s','{artifact}',2,'c','1',1,'0');
+                INSERT INTO observations VALUES
+                    ('e','s',1,'0','{artifact}',0,1,'accepted',NULL),
+                    ('e','s',1,'1','{artifact}',1,1,'conflict',NULL);"
+            ))?;
+            store.history.commit(tx, "fixture")?;
+            // Move the first_observation slot in both directions while
+            // swapping keys, leaving rowid gaps, and adding child rows.
+            for i in 1..=64 {
+                let tx = store.db.transaction()?;
+                tx.execute_batch(&format!(
+                    "UPDATE observations SET disposition='conflict';
+                    UPDATE observations SET disposition='accepted' WHERE sha='{}';
+                    UPDATE actors SET id='tmp' WHERE id='a';
+                    UPDATE actors SET id='a' WHERE id='b';
+                    UPDATE actors SET id='b' WHERE id='tmp';
+                    UPDATE actors SET rowid=-{i} WHERE id='a';
+                    UPDATE policies SET revision=revision+1;
+                    INSERT INTO actors VALUES('scratch','agent',NULL),('x{i}','agent',NULL);
+                    DELETE FROM actors WHERE id='scratch';
+                    INSERT INTO actor_roles VALUES('x{i}','researcher');",
+                    i % 2
+                ))?;
+                store.history.commit(tx, "fixture")?;
+            }
+            Ok(())
+        })
+    }
 
     // Even a deliberately re-pinned test record must satisfy the transition
     // rules. Failures must roll back both the row and the history insertion.
@@ -233,9 +401,14 @@ mod tests {
             "duplicate",
             "table",
             "key",
+            "no_forward",
+            "missing_rowid",
+            "extra_rowid",
+            "occupied_rowid",
+            "rollback",
         ] {
             let tmp = tempfile::tempdir()?;
-            let mut s = crate::storage::Store::for_write(&tmp.path().join("home"), true)?;
+            let mut s = Store::for_write(&tmp.path().join("home"), true)?;
             let h = &mut s.history;
             let seq = h.seq + 1;
             let row = json!({"id":"w","kind":"agent","principal":null});
@@ -249,7 +422,8 @@ mod tests {
                 "actor":"local","caller":h.owner(),"decision":"fixture","checks":[],
                 "changes":[change],"state":index.root()});
             match fault {
-                "intent_only" | "bad_intent" => (),
+                "intent_only" | "bad_intent" | "no_forward" | "missing_rowid" | "extra_rowid"
+                | "occupied_rowid" => (),
                 "fork" => entry["previous"] = json!("0".repeat(64)),
                 "generation" => entry["generation"] = json!("2"),
                 "installation" => entry["installation"] = json!(id()),
@@ -264,6 +438,13 @@ mod tests {
                 "duplicate" => entry["changes"] = json!([change, change]),
                 "table" => entry["changes"][0]["key"] = json!(r#"["history",["2"]]"#),
                 "key" => entry["changes"][0]["key"] = json!(r#"["actors",["wrong"]]"#),
+                "rollback" => {
+                    // Both the delete and insert succeed, then the state check fails.
+                    let key = r#"["actors",["local"]]"#;
+                    let row = json!({"id":"local","kind":"agent","principal":null});
+                    entry["changes"][0] = json!({"key":key,"row":row,
+                        "before":h.index.rows[key],"after":fingerprint(&row)?});
+                }
                 _ => unreachable!(),
             }
             let bytes = canonical(&entry)?;
@@ -279,6 +460,15 @@ mod tests {
                     &pin
                 },
             )?;
+            if fault != "no_forward" {
+                let ids: &[i64] = match fault {
+                    "missing_rowid" => &[],
+                    "extra_rowid" => &[2, 3],
+                    "occupied_rowid" | "rollback" => &[1],
+                    _ => &[2],
+                };
+                h.save_forward(seq, &bytes, ids)?;
+            }
             assert!(h.apply_entry(&mut s.db, seq, &bytes).is_err(), "{fault}");
             assert_eq!(
                 s.db.query_row("SELECT max(seq) FROM history", [], |r| r.get::<_, i64>(0))?,
@@ -289,6 +479,12 @@ mod tests {
                 [],
                 |r| r.get::<_, bool>(0)
             )?);
+            assert_eq!(
+                s.db.query_row("SELECT principal FROM actors WHERE id='local'", [], |r| {
+                    r.get::<_, String>(0)
+                })?,
+                h.owner()
+            );
         }
         Ok(())
     }

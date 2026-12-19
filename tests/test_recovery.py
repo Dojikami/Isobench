@@ -649,6 +649,7 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
 
     def test_legacy_writer_cannot_admit_work_during_recovery(self):
         self.cmd[0] = str(service.BIN)
+        self.cli("integrity", "--migrate-locks")
         request = backup(self.cli, self.root / "set")
         resume = review(self.cli, request)
         gate = self.home / "writer.lock"
@@ -700,6 +701,7 @@ class PreviousController(test_upgrade.Upgrade, AgentFixture):
         before = self.show()
         self.cmd[0] = str(service.BIN)
         self.assertEqual(self.cli(*cmd), original)
+        self.cli("integrity", "--migrate-locks")
         export = self.root / "transfer"
         self.cli("portable", "export", self.run_id, export, "--recipient", "8"*32,
                  "--include-protected", "--measurement", cmd[3])
@@ -725,10 +727,12 @@ class PreviousRecovery(test_upgrade.Upgrade, service.ServiceFixture):
 
     def test_recovery_set_controller_is_pinned_in_both_directions(self):
         self.start()
+        self.cli("experiment", "cancel", self.e)
         before = self.show()
         old = backup(self.cli, self.root / "old")
         approval = review(self.cli, old)
         self.cmd[0] = str(service.BIN)
+        self.cli("integrity", "--migrate-locks")
         self.cli("recovery", "verify", *old, error="controller mismatch")
         fresh = backup(self.cli, self.root / "new")
         resume = review(self.cli, fresh)

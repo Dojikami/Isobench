@@ -18,19 +18,19 @@ const LOCATIONS: [&str; 7] = [
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Item {
-    size: u64,
-    sha: String,
-    protected: bool,
+    pub size: u64,
+    pub sha: String,
+    pub protected: bool,
 }
 pub(super) type Inventory = BTreeMap<String, Item>;
 
 #[derive(Default)]
-struct Paths {
-    files: BTreeMap<String, PathBuf>,
-    directories: BTreeSet<String>,
+pub(super) struct Paths {
+    pub files: BTreeMap<String, PathBuf>,
+    pub directories: BTreeSet<String>,
 }
 
-fn walk(base: &Path, rel: &str, paths: &mut Paths) -> Result<()> {
+pub(super) fn walk(base: &Path, rel: &str, paths: &mut Paths) -> Result<()> {
     let dir = base.join(rel);
     preservation::directory(&dir, false)?;
     if !rel.is_empty() {
@@ -61,6 +61,10 @@ fn walk(base: &Path, rel: &str, paths: &mut Paths) -> Result<()> {
             format!("{rel}/{name}")
         };
         ensure!(path.matches('/').count() < 7, "unexpected recovery depth");
+        if path == "forward" {
+            preservation::directory(&entry.path(), false)?;
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             walk(base, &path, paths)?;
         } else {
@@ -86,7 +90,7 @@ fn paths(home: &Path, guard: Option<&Path>) -> Result<Paths> {
     }
     Ok(paths)
 }
-fn load(path: &Path) -> Result<(Item, Vec<u8>)> {
+pub(super) fn load(path: &Path) -> Result<(Item, Vec<u8>)> {
     let (mut f, size) = evidence::open_file(path, LIMIT, false)?;
     preservation::single(&f)?;
     let protected = f.metadata()?.permissions().readonly();
@@ -126,7 +130,7 @@ pub(super) fn stage_directories(root: &Path, directories: &BTreeSet<String>) -> 
                 && name.split('/').all(|k| wire::id(k) && !k.ends_with('.')),
             "invalid recovery directory"
         );
-        fs::create_dir(root.join(name))?;
+        preservation::directory(&root.join(name), true)?;
     }
     Ok(())
 }
@@ -158,15 +162,7 @@ pub(super) fn verify(path: &Path, items: &Inventory, stage: Option<(&Path, &Path
                     "unknown recovery store"
                 );
                 let dest = root.join(name);
-                // Private scratch has no authority or durability. Activation
-                // reads it back and uses normal durable publication below.
-                let mut file = File::create_new(&dest)?;
-                file.write_all(&bytes)?;
-                if item.protected {
-                    let mut mode = file.metadata()?.permissions();
-                    mode.set_readonly(true);
-                    file.set_permissions(mode)?;
-                }
+                materialize(&dest, item, &bytes)?;
             }
         }
     }
@@ -177,10 +173,23 @@ pub(super) fn verify(path: &Path, items: &Inventory, stage: Option<(&Path, &Path
     Ok(())
 }
 
+pub(super) fn materialize(dest: &Path, item: &Item, bytes: &[u8]) -> Result<()> {
+    // Private scratch has no authority or durability. Activation reads it
+    // back and uses normal durable publication.
+    let mut file = File::create_new(dest)?;
+    file.write_all(bytes)?;
+    if item.protected {
+        let mut mode = file.metadata()?.permissions();
+        mode.set_readonly(true);
+        file.set_permissions(mode)?;
+    }
+    Ok(())
+}
+
 // Some Windows volumes cannot discard a temporary tree with read-only
 // files. Clear that flag only on single-link copies in our private stage.
 #[cfg(windows)]
-pub(super) struct Scratch<'a>(pub &'a Path, pub &'a Inventory);
+pub(super) struct Scratch<'a>(pub &'a Path);
 #[cfg(windows)]
 impl Drop for Scratch<'_> {
     fn drop(&mut self) {
@@ -188,11 +197,13 @@ impl Drop for Scratch<'_> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
         };
-        for (name, item) in self.1 {
-            if !item.protected || name.starts_with("checkpoints/") {
+        let Ok(scratch) = paths(self.0, None) else {
+            return;
+        };
+        for path in scratch.files.into_values() {
+            if !path.metadata().is_ok_and(|m| m.permissions().readonly()) {
                 continue;
             }
-            let path = self.0.join(name);
             if preservation::parents(&path).is_ok()
                 && let Ok(f) = File::options()
                     .access_mode(
@@ -275,7 +286,9 @@ pub(super) fn fill(stage: &Path, home: &Path, items: &Inventory, absent: &Missin
         preservation::directory(&stage.join(name), false)?;
         preservation::directory(&home.join(name), true)?;
     }
-    for name in &absent.files {
+    // The fence covers the entire repair. Copies have disjoint destinations
+    // and no file becomes authoritative before complete installed readback.
+    let copy = |name: &String| -> Result<()> {
         let (item, bytes) = load(&stage.join(name))?;
         ensure!(item == items[name], "staging changed");
         let dest = home.join(name);
@@ -286,9 +299,23 @@ pub(super) fn fill(stage: &Path, home: &Path, items: &Inventory, absent: &Missin
         } else {
             dest.parent().context("missing recovery parent")?
         };
-        evidence::publish_from(dir, &dest, &bytes, item.protected)?;
+        evidence::publish_from(dir, &dest, &bytes, item.protected)
+    };
+    if absent.files.len() < 128 {
+        return absent.files.iter().try_for_each(copy);
     }
-    Ok(())
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for chunk in absent.files.chunks(absent.files.len().div_ceil(4)) {
+            workers.push(scope.spawn(|| chunk.iter().try_for_each(copy)));
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("repair worker interrupted"))??;
+        }
+        Ok(())
+    })
 }
 pub(super) fn file_sha(path: &Path) -> Result<String> {
     let (mut file, n) = evidence::open_file(path, u64::MAX, false)?;

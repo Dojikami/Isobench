@@ -1,8 +1,8 @@
-//! Only logical keys and exact values enter recovery records. Rowids
-//! locate writes during this session and are rebuilt from live rows on open.
+//! Recovery entries use logical keys and exact values. The independent
+//! replay copy also records the rowid of each final row in entry order.
 use super::{Change, fingerprint};
-use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, types::ValueRef};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, hooks::Action, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,7 +10,33 @@ use std::{
     fmt::Write,
 };
 
-pub(super) type Dirty = BTreeMap<String, BTreeSet<i64>>;
+// Controller transactions use ordinary INSERT, UPDATE and targeted DELETE
+// on rowid tables. SQLite can omit update-hook notifications for implicit
+// REPLACE deletions and a DELETE with no WHERE clause (truncate optimization).
+// Those statements would require a full rescan or different tracking before
+// use. Initialization and schema migrations already use a full snapshot.
+#[derive(Default)]
+pub(super) struct Dirty {
+    rows: BTreeMap<String, BTreeSet<i64>>,
+    updates: BTreeSet<(String, i64)>,
+    deletes: BTreeSet<String>,
+}
+
+impl Dirty {
+    pub(super) fn record(&mut self, action: Action, table: &str, row: i64) {
+        self.rows.entry(table.into()).or_default().insert(row);
+        match action {
+            Action::SQLITE_UPDATE => {
+                self.updates.insert((table.into(), row));
+            }
+            Action::SQLITE_DELETE => {
+                self.deletes.insert(table.into());
+            }
+            _ => (),
+        }
+    }
+}
+
 type Hash = [u8; 32];
 
 #[derive(Default)]
@@ -26,6 +52,17 @@ pub(super) struct Index {
 // SHA-256(key) order. Two prefix levels bound rehashing to affected
 // buckets and their ancestors. Internal entries have fixed widths.
 impl Index {
+    // Finish publication after a crash, when the writer's transaction-local
+    // observation is gone. The database has already passed full verification.
+    pub(super) fn rowids(&self, changes: &[Change]) -> Result<Vec<i64>> {
+        let ids: BTreeMap<_, _> = self.keys.iter().map(|((_, id), key)| (key, *id)).collect();
+        changes
+            .iter()
+            .filter(|c| c.after.is_some())
+            .map(|c| ids.get(&c.key).copied().context("missing replay row"))
+            .collect()
+    }
+
     // Historical logical roots intentionally omit physical rowids. Several
     // projections use insertion order, so pin the target ordering separately.
     pub(super) fn order(&self) -> String {
@@ -118,8 +155,16 @@ pub(super) fn snapshot(
     prior: &mut Index,
     dirty: Option<&Dirty>,
 ) -> Result<Vec<Change>> {
+    Ok(snapshot_ordered(db, prior, dirty)?.0)
+}
+
+pub(super) fn snapshot_ordered(
+    db: &Connection,
+    prior: &mut Index,
+    dirty: Option<&Dirty>,
+) -> Result<(Vec<Change>, Vec<i64>)> {
     let tables = if let Some(dirty) = dirty {
-        dirty.keys().cloned().collect::<Vec<_>>()
+        dirty.rows.keys().cloned().collect::<Vec<_>>()
     } else {
         let mut s=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='history' ORDER BY name")?;
         let mut tables = s
@@ -129,6 +174,7 @@ pub(super) fn snapshot(
         tables
     };
     let mut changes = vec![];
+    let mut rowids = vec![];
     let mut seen = BTreeSet::new();
     let mut removed = BTreeSet::new();
     if dirty.is_none() {
@@ -163,6 +209,22 @@ pub(super) fn snapshot(
             .map(String::from)
             .collect();
         let mut absent = Vec::new();
+        // SQLite's update hook reports only the destination of a rowid
+        // (including INTEGER PRIMARY KEY) move. If an UPDATE can have used
+        // a new or vacated slot, check old slots for the missing source.
+        let mut check = BTreeSet::new();
+        if let Some(dirty) = dirty
+            && dirty.updates.iter().any(|k| {
+                &k.0 == table && (dirty.deletes.contains(table) || !prior.keys.contains_key(k))
+            })
+        {
+            check.extend(
+                prior
+                    .keys
+                    .range((table.clone(), i64::MIN)..=(table.clone(), i64::MAX))
+                    .map(|((_, id), _)| *id),
+            );
+        }
         let mut collect = |r: &rusqlite::Row<'_>| -> Result<()> {
             let mut row = serde_json::Map::new();
             for (i, name) in names.iter().enumerate() {
@@ -190,10 +252,16 @@ pub(super) fn snapshot(
             let sha = fingerprint(&row)?;
 
             ensure!(seen.insert(key.clone()), "duplicate row identity");
-            if let Some(old) = prior.keys.insert((table.clone(), r.get(0)?), key.clone()) {
+            let id = r.get(0)?;
+            let old = prior.keys.insert((table.clone(), id), key.clone());
+            let moved = dirty.is_some() && old.as_ref() != Some(&key);
+            if let Some(old) = old {
                 removed.insert(old);
             }
-            if prior.rows.get(&key) != Some(&sha) {
+            // A delete and reinsert can leave the same key and bytes at a
+            // different rowid. It is still a change for ordered projections.
+            if moved || prior.rows.get(&key) != Some(&sha) {
+                rowids.push(id);
                 changes.push(Change {
                     before: prior.rows.get(&key).cloned(),
                     key,
@@ -204,7 +272,7 @@ pub(super) fn snapshot(
             Ok(())
         };
         if let Some(dirty) = dirty {
-            for id in &dirty[table] {
+            for id in dirty.rows[table].union(&check) {
                 if let Some(row) = s.query([id])?.next()? {
                     collect(row)?;
                 } else {
@@ -236,7 +304,7 @@ pub(super) fn snapshot(
             });
         }
     }
-    Ok(changes)
+    Ok((changes, rowids))
 }
 
 #[cfg(test)]
@@ -253,7 +321,10 @@ mod tests {
         let mut index = Index::default();
         let initial = snapshot(&db, &mut index, None)?;
         index.apply(&initial);
-        let dirty = Dirty::from([("t".into(), BTreeSet::from([1, 2, 3, 4, 1024]))]);
+        let mut dirty = Dirty::default();
+        for id in [1, 2, 3, 4, 1024] {
+            dirty.record(Action::SQLITE_UPDATE, "t", id);
+        }
         db.execute_batch(
             "UPDATE t SET v=7 WHERE rowid=1;
             UPDATE t SET k='new' WHERE rowid=2;
@@ -261,8 +332,9 @@ mod tests {
             DELETE FROM t WHERE rowid IN (3,1024);
             INSERT INTO t VALUES('other',42)",
         )?;
-        let delta = snapshot(&db, &mut index, Some(&dirty))?;
+        let (delta, ids) = snapshot_ordered(&db, &mut index, Some(&dirty))?;
         assert_eq!(delta.len(), 6);
+        assert_eq!(ids, [1, 2, 1024]);
         index.apply(&delta);
         let mut check = Index::default();
         let all = snapshot(&db, &mut check, None)?;
@@ -270,6 +342,7 @@ mod tests {
         assert_eq!(index.rows, check.rows);
         assert_eq!(index.root(), check.root());
         assert_eq!(index.keys, check.keys);
+        assert_eq!(check.rowids(&delta)?, ids);
         Ok(())
     }
 }

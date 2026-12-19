@@ -103,6 +103,7 @@ fn interrupted_decision() {
     for point in [
         "after_commit",
         "after_archive",
+        "after_forward",
         "staged_checkpoint",
         "after_checkpoint",
         "before_reply",

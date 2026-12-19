@@ -746,14 +746,14 @@ pub fn public_error(e: anyhow::Error) -> Value {
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         installation::Pins,
         record::{Event, Record, Stage},
     };
     use wire::{Plan, ROLES, Role, digest};
-    pub(super) fn pending() -> (tempfile::TempDir, Store, ExperimentId, Record) {
+    pub(crate) fn pending() -> (tempfile::TempDir, Store, ExperimentId, Record) {
         with_tasks(Vec::new())
     }
     pub(super) fn with_tasks(

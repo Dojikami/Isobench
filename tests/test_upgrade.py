@@ -259,6 +259,7 @@ class M14InferenceUpgrade(FromM14, InferenceUpgrade):
             old = self.cli("experiment", "measurements", self.e)
             self.assertIsNone(old["collection"]["blocked"])
             cases.append((self.e, priority, old))
+            self.cli("experiment", "cancel", self.e)
         self.upgrade()
         for exp, priority, old in cases:
             new = self.cli("experiment", "measurements", exp)
@@ -298,6 +299,7 @@ class VT4Work(Upgrade, AgentFixture):
         self.assertEqual(old["output"]["groups"][0]["tasks"]["latest"], "inconclusive")
         self.cmd[0] = str(test_inference.BIN)
         self.assertEqual(read(first), old)
+        self.cli("integrity", "--migrate-locks")
         fresh = read(apply("compute", name="credit", revision=1)["measurement"])
         self.assertEqual(fresh["output"]["groups"][0]["tasks"]["latest"], "fail")
         self.assertEqual([r["applicable"] for r in fresh["input"]["data"]["results"]], [False, False, True])

@@ -15,6 +15,7 @@ use wire::{commands::canonical, hash};
 const MISMATCH: &str = "outcome_unknown: installation lock mismatch";
 const PENDING: &str = "different recovery pending";
 const BUSY: &str = "another writer holds this installation";
+pub(super) const PROTOCOL: &str = "control/2";
 
 pub(crate) fn home_path(root: &Path) -> Result<PathBuf> {
     preservation::parents(root)?;
@@ -25,6 +26,22 @@ pub(crate) fn home_path(root: &Path) -> Result<PathBuf> {
     }
     let parent = path.parent().context("missing parent")?.canonicalize()?;
     Ok(parent.join(path.file_name().context("missing home name")?))
+}
+
+pub(super) fn create_parents(root: &Path) -> Result<()> {
+    ensure!(
+        !root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir),
+        "unsafe evidence path"
+    );
+    let absolute = std::path::absolute(root)?;
+    let parent = absolute.parent().context("missing parent")?;
+    let parents: Vec<_> = parent.ancestors().collect();
+    for path in parents.into_iter().rev() {
+        preservation::directory(path, true)?;
+    }
+    Ok(())
 }
 
 fn present(path: &Path) -> Result<bool> {
@@ -56,41 +73,49 @@ fn protected(path: &Path) -> Result<Vec<u8>> {
     read(&file)
 }
 
-#[cfg(unix)]
+// Linux can recycle an inode immediately. Ask the kernel for birth time
+// even on musl where Rust's metadata may omit it.
+#[cfg(target_os = "linux")]
+fn linux_identity(fd: libc::c_int, name: &std::ffi::CStr, flags: libc::c_int) -> Result<String> {
+    let mut info = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    let mask = libc::STATX_TYPE | libc::STATX_NLINK | libc::STATX_INO | libc::STATX_BTIME;
+    // SAFETY: name is NUL terminated and info points to a writable statx.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd,
+            name.as_ptr(),
+            flags,
+            mask,
+            info.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: statx succeeded and all padding was zero-initialized.
+    let info = unsafe { info.assume_init() };
+    ensure!(info.stx_mask & mask == mask, "file identity unavailable");
+    ensure!(
+        info.stx_mode as libc::mode_t & libc::S_IFMT == libc::S_IFREG && info.stx_nlink == 1,
+        "invalid installation file"
+    );
+    let birth =
+        i128::from(info.stx_btime.tv_sec) * 1_000_000_000 + i128::from(info.stx_btime.tv_nsec);
+    let device = libc::makedev(info.stx_dev_major, info.stx_dev_minor);
+    Ok(format!("{device}:{}:{birth}", info.stx_ino))
+}
+
+#[cfg(target_os = "linux")]
+fn identity(file: &File) -> Result<String> {
+    use std::os::fd::AsRawFd;
+    linux_identity(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn identity(file: &File) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     let m = file.metadata()?;
-    // An unlinked inode number can be recycled on the next creation.
-    #[cfg(target_os = "linux")]
-    let birth = {
-        use std::os::fd::AsRawFd;
-        // Rust's musl metadata can omit birth time on a supporting volume.
-        // Ask the kernel about the already-open file, never its pathname.
-        let mut info = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        // SAFETY: the fd and empty C string remain valid and the output
-        // points to a writable statx. Only inspect fields after success.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_statx,
-                file.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                libc::STATX_BTIME,
-                info.as_mut_ptr(),
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: statx succeeded and all padding was zero-initialized.
-        let info = unsafe { info.assume_init() };
-        ensure!(
-            info.stx_mask & libc::STATX_BTIME != 0,
-            "lock creation time unavailable"
-        );
-        i128::from(info.stx_btime.tv_sec) * 1_000_000_000 + i128::from(info.stx_btime.tv_nsec)
-    };
-    #[cfg(not(target_os = "linux"))]
     let birth = m
         .created()?
         .duration_since(std::time::UNIX_EPOCH)?
@@ -118,9 +143,15 @@ fn identity(file: &File) -> Result<String> {
 
 fn database_id(home: &Path) -> Result<String> {
     let path = home.join("controller.sqlite");
-    #[cfg(unix)]
+    // Closing a second fd for this database would drop SQLite's process locks.
+    #[cfg(target_os = "linux")]
     {
-        // Closing a second fd for this database would drop SQLite's process locks.
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        linux_identity(libc::AT_FDCWD, &path, libc::AT_SYMLINK_NOFOLLOW)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
         use std::os::unix::fs::MetadataExt;
         let m = fs::symlink_metadata(path)?;
         ensure!(
@@ -148,7 +179,9 @@ struct Control {
 
 fn lock_bytes(owner: &[u8], binding: &[u8]) -> Vec<u8> {
     let mut bytes = owner.to_vec();
-    bytes.extend_from_slice(b"\ncontrol/1:");
+    bytes.push(b'\n');
+    bytes.extend_from_slice(PROTOCOL.as_bytes());
+    bytes.push(b':');
     bytes.extend_from_slice(hash(binding).as_bytes());
     bytes
 }
@@ -160,7 +193,7 @@ impl Control {
         let b: Value = wire::decode(&binding)?;
         let normal = lock_bytes(owner, &binding);
         ensure!(
-            b["schema"] == "control/1"
+            b["schema"] == PROTOCOL
                 && b["owner_sha"] == hash(owner)
                 && b.as_object().is_some_and(|fields| fields.len() == 5)
                 && canonical(&b)? == binding
@@ -195,12 +228,11 @@ impl Control {
         Ok(file)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate_objects(&self) -> Result<()> {
         preservation::directory(&self.dir, false)?;
         preservation::directory(&self.guard, false)?;
         ensure!(
-            protected(&self.guard.join("control"))? == self.binding
-                && self.pins["owner_sha"] == hash(&protected(&self.guard.join("owner.json"))?)
+            self.pins["owner_sha"] == hash(&protected(&self.guard.join("owner.json"))?)
                 && protected(&self.dir.join("binding.json"))? == self.binding,
             MISMATCH
         );
@@ -209,8 +241,17 @@ impl Control {
         Ok(())
     }
 
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            protected(&self.guard.join("control"))? == self.binding,
+            MISMATCH
+        );
+        self.validate_objects()
+    }
+
     fn verify_gate(&self, gate: &File) -> Result<()> {
         self.validate()?;
+        preservation::directory(&self.guard.join("forward"), false)?;
         ensure!(
             identity(gate)? == identity(&self.file("writer.lock", false)?)?
                 && read(gate)? == self.normal
@@ -234,19 +275,35 @@ fn prepare(dir: &Path, owner: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
     }
-    let mut binding = json!({"schema":"control/1", "owner_sha":hash(owner)});
+    let mut binding = json!({"schema":PROTOCOL, "owner_sha":hash(owner)});
     for name in ["session.lock", "inference.lock", "writer.lock"] {
         let file = File::create_new(stage.path().join(name))?;
         binding[name] = json!(identity(&file)?);
         file.sync_all()?;
     }
     let bytes = canonical(&binding)?;
-    evidence::protected(&stage.path().join("binding.json"), &bytes)?;
     let mut gate = evidence::open_writer_lock(&stage.path().join("writer.lock"))?;
     gate.write_all(&lock_bytes(owner, &bytes))?;
     gate.sync_all()?;
     drop(gate);
-    evidence::move_new(stage.path(), dir)?;
+    let binding_path = stage.path().join("binding.json");
+    evidence::protected(&binding_path, &bytes)?;
+    if let Err(error) = evidence::move_new(stage.path(), dir) {
+        // Windows refuses to remove a read-only file when TempDir drops
+        // the losing stage. Never touch the winning directory.
+        #[cfg(windows)]
+        #[allow(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows file attribute only"
+        )]
+        {
+            let mut permissions = fs::symlink_metadata(&binding_path)?.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&binding_path, permissions)?;
+        }
+        stage.close()?;
+        return Err(error);
+    }
     let _ = stage.keep();
     Ok(())
 }
@@ -306,9 +363,17 @@ pub(crate) fn verify_gate(home: &Path, guard: &Path, owner: &[u8], gate: &File) 
         Control::load(home, guard, &dir, owner)?.verify_gate(gate)
     } else {
         // A read may inspect a pre-transition installation, never migrate it.
-        ensure!(read(gate)? == owner, MISMATCH);
-        Ok(())
+        verify_legacy(home, owner, gate)
     }
+}
+
+pub(crate) fn verify_legacy(home: &Path, owner: &[u8], gate: &File) -> Result<()> {
+    let path = evidence::lock_file(&home.join("writer.lock"), false)?;
+    ensure!(
+        identity(gate)? == identity(&path)? && read(gate)? == owner,
+        MISMATCH
+    );
+    Ok(())
 }
 
 fn optional_lock(path: &Path) -> Result<Option<File>> {
@@ -329,6 +394,25 @@ pub(super) struct Activation {
 }
 
 impl Activation {
+    fn acquire(control: Control, mode: Mode<'_>, exclusive: bool) -> Result<Self> {
+        let session = control.session()?;
+        let resident = (mode == Mode::Resident || mode.transition())
+            .then(|| control.supervisor())
+            .transpose()?;
+        let gate = control.file("writer.lock", true)?;
+        if exclusive {
+            publication_lock(&gate, false)?;
+        }
+        ensure!(read(&gate)? == control.normal, MISMATCH);
+        Ok(Self {
+            session,
+            gate,
+            control,
+            resident,
+            database: None,
+        })
+    }
+
     pub(super) fn live(self) -> Result<(Live, File)> {
         let database = match self.database {
             Some(id) => id,
@@ -365,103 +449,94 @@ pub(super) fn writer(
         File::create_new(&session)?.sync_all()?;
         File::create_new(&legacy)?.sync_all()?;
     }
-    let mut old = evidence::open_writer_lock(&legacy)?;
-    if !present(&session)? {
-        ensure!(
-            maintenance && !present(&dir)? && !present(&pin)?,
-            "incompatible schema or missing writer lock, schema 9 requires integrity --upgrade"
-        );
-        publication_lock(&old, false)?;
-        let db = rusqlite::Connection::open_with_flags(
-            home.join("controller.sqlite"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        ensure!(super::version(&db)? == 9, MISMATCH);
-        File::create_new(&session)?.sync_all()?;
-        old.unlock()?;
-    }
-    let _legacy_session = optional_lock(&session)?.context(MISMATCH)?;
+    let owner = History::owner_bytes(home, &guard, fresh)
+        .context("outcome_unknown: installation ownership check failed")?;
+    let pinned = present(&pin)?;
+    // Until the independent pin exists, the legacy gates have sole
+    // authority. After pinning, every entrant takes the external session
+    // first, including retries interrupted before fencing the legacy gate.
+    let acquire = || {
+        let control = Control::load(home, &guard, &dir, &owner)?;
+        Activation::acquire(control, mode, maintenance || !pinned)
+    };
+    let mut active = pinned.then(acquire).transpose()?;
+    let mut legacy_session = optional_lock(&session)?;
+    ensure!(
+        legacy_session.is_some() || (!pinned && mode == Mode::Upgrade && !present(&dir)?),
+        "incompatible schema or missing writer lock, schema 9 requires integrity --upgrade"
+    );
+    ensure!(present(&pin)? == pinned, MISMATCH);
     ensure!(
         !present(&home.join("recovery.pending"))?,
         "recovery pending"
     );
-    let owner = History::owner_bytes(home, &guard, fresh)
-        .context("outcome_unknown: installation ownership check failed")?;
-    let migration = !present(&pin)? || read(&old)? == owner;
-    let _legacy_inference;
-    if migration {
-        // No retained writer, including one waiting for an offline service,
-        // may straddle this transition. Keep both generations of locks until
-        // their gates and the independent inventory have been published.
+    let mut old = evidence::open_writer_lock(&legacy)?;
+    if !pinned || read(&old)? == owner {
+        let _legacy_inference = optional_lock(&home.join("inference.lock"))?;
         publication_lock(&old, false)?;
-        _legacy_inference = optional_lock(&home.join("inference.lock"))?;
-        if fresh {
+        let _preflight = if fresh {
             old.write_all(&owner)?;
             old.sync_all()?;
-        }
-        ensure!(read(&old)? == owner, MISMATCH);
-        if !fresh {
-            // Reject unsupported versions before changing the writer protocol.
-            let db = rusqlite::Connection::open_with_flags(
-                home.join("controller.sqlite"),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            let version = super::version(&db)?;
+            None
+        } else {
+            verify_legacy(home, &owner, &old)?;
             ensure!(
-                version == super::SCHEMA || maintenance,
-                "requires integrity --upgrade"
+                mode.transition(),
+                "legacy installation requires integrity --upgrade for earlier schemas or integrity --migrate-locks for schema 1401"
             );
-            if version != super::SCHEMA {
-                super::require_idle_for_upgrade(&db)?;
+            if let Some(active) = &active {
+                active.control.validate()?;
             } else {
-                ensure!(mode != Mode::Upgrade, "expected earlier schema");
+                // An unpinned legacy release cannot own a forward archive.
+                ensure!(!present(&guard.join("forward"))?, "uncovered history");
             }
-            if !matches!(mode, Mode::Finish | Mode::Abandon(_))
-                && !present(&pin)?
-                && !present(&dir)?
-            {
-                History::open(&db, home, crate::integrity::Access::Verify(&old))?;
+            let store = super::Store::transition_preflight(home, &old, mode, true)?;
+            if legacy_session.is_none() {
+                ensure!(super::version(&store.db)? == 9, MISMATCH);
+                File::create_new(&session)?.sync_all()?;
+                legacy_session = optional_lock(&session)?;
+                ensure!(legacy_session.is_some(), MISMATCH);
             }
+            Some(store)
+        };
+        if !pinned {
+            if !present(&dir)? {
+                prepare(&dir, &owner)?;
+                #[cfg(test)]
+                crate::integrity::interrupt("after_control_creation");
+            }
+            active = Some(acquire()?);
         }
-        if !present(&dir)? {
-            ensure!(!present(&pin)?, MISMATCH);
-            prepare(&dir, &owner)?;
-            #[cfg(test)]
-            crate::integrity::interrupt("after_control_creation");
+        let control = &active.as_ref().context(MISMATCH)?.control;
+        verify_legacy(home, &owner, &old)?;
+        if let Some(id) = &database {
+            ensure!(database_id(home)? == *id, MISMATCH);
         }
-    }
-    let control = Control::load(home, &guard, &dir, &owner)?;
-    let session = control.session()?;
-    let gate = control.file("writer.lock", true)?;
-    if maintenance || migration {
-        publication_lock(&gate, false)?;
-    }
-    ensure!(read(&gate)? == control.normal, MISMATCH);
-    if migration {
-        if !present(&pin)? {
+        if !pinned {
+            control.validate_objects()?;
             evidence::protected(&pin, &control.binding)?;
         }
         control.validate()?;
         #[cfg(test)]
         crate::integrity::interrupt("after_control_pin");
+        // The new inventory becomes visible only after an authorized pin.
+        preservation::directory(&guard.join("forward"), true)?;
         old.write_all(&control.normal[owner.len()..])?;
         old.sync_all()?;
         #[cfg(test)]
         crate::integrity::interrupt("after_legacy_fence");
         ensure!(read(&old)? == control.normal, MISMATCH);
         old.unlock()?;
+    } else if mode == Mode::MigrateLocks {
+        // Idempotent retry after a completed fence still checks authority,
+        // idle state, history and both existing gates before reporting success.
+        let gate = &active.as_ref().context(MISMATCH)?.gate;
+        super::Store::transition_preflight(home, gate, mode, false)?;
     }
-    control.verify_gate(&gate)?;
-    let resident = (mode == Mode::Resident)
-        .then(|| control.supervisor())
-        .transpose()?;
-    Ok(Activation {
-        session,
-        gate,
-        control,
-        resident,
-        database,
-    })
+    let mut active = active.context(MISMATCH)?;
+    active.control.verify_gate(&active.gate)?;
+    active.database = database;
+    Ok(active)
 }
 
 pub(crate) struct RecoveryLocks {
@@ -477,6 +552,7 @@ pub(crate) struct RecoveryLocks {
 impl RecoveryLocks {
     pub(crate) fn acquire(home: &Path, guard: &Path, owner: &[u8]) -> Result<Self> {
         ensure!(History::owner_bytes(home, guard, false)? == owner, MISMATCH);
+        ensure!(present(&guard.join("control"))?, MISMATCH);
         let control = Control::load(home, guard, &sibling(home)?, owner)?;
         let session = control.session()?;
         let supervisor = control.supervisor()?;

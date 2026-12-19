@@ -12,15 +12,6 @@ pub(super) struct Image {
     blocks: u64,
     pub from: i64,
     pub through: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay: Option<Log>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Log {
-    pub anchor: String,
-    pub order: String,
 }
 fn header(db: &Connection) -> Result<(i64, String)> {
     ensure!(crate::storage::current(db)?, "unsupported snapshot schema");
@@ -75,44 +66,9 @@ pub(super) fn create(
     dir: &Path,
     prior: Option<&Path>,
     expected: Option<String>,
-    target: Option<String>,
 ) -> Result<Image> {
     let temp = tempfile::tempdir_in(dir)?;
     let path = temp.path().join("image");
-    if let Some(target) = target {
-        let (through, head) = header(&s.db)?;
-        ensure!(
-            target == head && s.history.status()["digest"] == target,
-            "wrong replay target"
-        );
-        let prior = prior.context("missing replay base")?;
-        let sha = expected.as_deref().context("missing snapshot digest")?;
-        let mut source = base(prior, sha)?;
-        let bytes = std::io::copy(&mut source, &mut File::create_new(&path)?)?;
-        ensure!(pack::file_sha(&path)? == sha, "base changed");
-        let (from, anchor) = header(&open(&path)?)?;
-        ensure!(
-            from > 0
-                && from < through
-                && s.db
-                    .query_row("SELECT sha FROM history WHERE seq=?", [from], |r| r
-                        .get::<_, String>(0))?
-                    == anchor,
-            "invalid recovery range"
-        );
-        return Ok(Image {
-            bytes,
-            sha256: sha.to_owned(),
-            base: expected,
-            blocks: 0,
-            from,
-            through,
-            replay: Some(Log {
-                anchor,
-                order: s.history.order(),
-            }),
-        });
-    }
     s.db.backup("main", &path, None)?;
     let (through, head) = header(&open(&path)?)?;
     ensure!(
@@ -164,59 +120,17 @@ pub(super) fn create(
         sha256,
         base: expected,
         blocks,
-        replay: None,
         from,
         through,
     })
 }
 impl Image {
-    pub fn restore(
-        &self,
-        dir: &Path,
-        prior: Option<&Path>,
-        output: &Path,
-        home: &Path,
-        archive_root: &Path,
-        checkpoint: &Value,
-    ) -> Result<()> {
+    pub fn restore(&self, dir: &Path, prior: Option<&Path>, output: &Path) -> Result<()> {
         let mut source = match (prior, &self.base) {
             (Some(path), Some(sha)) => Some(base(path, sha)?),
             (None, None) => None,
             _ => bail!("wrong recovery base"),
         };
-        if let Some(log) = &self.replay {
-            ensure!(
-                self.blocks == 0
-                    && self.base.as_ref() == Some(&self.sha256)
-                    && !dir.join("controller.blocks").try_exists()?,
-                "invalid replay source"
-            );
-            let mut input = source.context("missing replay base")?;
-            ensure!(
-                std::io::copy(&mut input, &mut File::create_new(output)?)? == self.bytes
-                    && pack::file_sha(output)? == self.sha256,
-                "base changed"
-            );
-            let mut db =
-                Connection::open_with_flags(output, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-            db.execute_batch("PRAGMA trusted_schema=OFF")?;
-            ensure!(
-                header(&db)? == (self.from, log.anchor.clone()),
-                "invalid replay anchor"
-            );
-            super::check_database(&db)?;
-            let status = History::advance(
-                &mut db,
-                archive_root,
-                home,
-                self.from,
-                self.through,
-                &log.order,
-            )?;
-            ensure!(status == *checkpoint, "wrong replay checkpoint");
-            db.close().map_err(|(_, e)| e)?;
-            return Ok(());
-        }
         let (f, _) = evidence::open_file(&dir.join("controller.blocks"), u64::MAX, false)?;
         preservation::single(&f)?;
         let mut file = BufReader::new(f);
