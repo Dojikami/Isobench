@@ -195,6 +195,41 @@ pub(super) struct Prepared {
     bytes: Vec<u8>,
 }
 
+// Method versions, review evidence, reporting perspective and rounding may
+// change. The quantity and the population being studied must stay the same.
+fn same_subject(old: &Value, new: &Value) -> Result<bool> {
+    let a = &old["metric"];
+    let b = &new["metric"];
+    let criteria = |m: &Value| -> Result<BTreeSet<String>> {
+        if m["work"].is_null() {
+            return Ok(BTreeSet::new());
+        }
+        Ok(serde_json::from_value(m["work"]["criteria"].clone())?)
+    };
+    fn scope(input: &Value) -> Vec<[Option<&str>; 4]> {
+        let mut sources: Vec<_> = input["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| ["run", "action", "resource", "capture"].map(|k| s[k].as_str()))
+            .collect();
+        sources.sort_unstable();
+        sources
+    }
+    Ok(old["experiment"] == new["experiment"]
+        && old["preview_sha"] == new["preview_sha"]
+        && old["format"]["unit"] == new["format"]["unit"]
+        && ["name", "event", "group", "attribution"]
+            .iter()
+            .all(|&k| a[k] == b[k])
+        && ["start", "end"]
+            .iter()
+            .all(|&k| a["timing"][k] == b["timing"][k])
+        && criteria(a)? == criteria(b)?
+        && (a["work"]["eligibility"] != "independent" || b["work"]["eligibility"] == "independent")
+        && scope(old) == scope(new))
+}
+
 pub(super) fn prepare(s: &Store, e: &ExperimentId, document: &Value) -> Result<Prepared> {
     let bytes = canonical(document)?;
     ensure!(
@@ -204,7 +239,7 @@ pub(super) fn prepare(s: &Store, e: &ExperimentId, document: &Value) -> Result<P
     let spec: Specification = wire::decode(&bytes)?;
     spec.validate(e)?;
     let revision = s.history.next_revision();
-    if let Some(prev) = &spec.previous {
+    let previous = if let Some(prev) = &spec.previous {
         authorize_revision(&s.db, &s.history, e.as_str(), prev)?;
         let previous = verify(&s.db, prev)?;
         ensure!(
@@ -216,16 +251,37 @@ pub(super) fn prepare(s: &Store, e: &ExperimentId, document: &Value) -> Result<P
             previous["specification"]["value"] == spec.value,
             "analysis value changed"
         );
-    }
+        let prior: Specification = serde_json::from_value(previous["specification"].clone())?;
+        let excluded = |s: &Specification| {
+            s.exclusions
+                .iter()
+                .map(|x| (x.combination, x.repetition))
+                .collect::<BTreeSet<_>>()
+        };
+        ensure!(
+            prior.group == spec.group && excluded(&prior) == excluded(&spec),
+            "analysis question changed"
+        );
+        Some(previous)
+    } else {
+        None
+    };
     let mut inputs = vec![];
     for (experiment, id) in spec.selections(e) {
         access(&s.db, &s.history, experiment.as_str(), false)?;
         let cut = measurement::read(s, experiment, id, false, None)?;
-        inputs.push(selection::snapshot(s, experiment, id, &spec, &cut, None)?);
+        let input = selection::snapshot(s, experiment, id, &spec, &cut, None)?;
+        if let Some(old) = &previous {
+            ensure!(
+                same_subject(&old["inputs"][inputs.len()], &input)?,
+                "analysis question changed"
+            );
+        }
+        inputs.push(input);
     }
     selection::classify(&mut inputs)?;
     let finding = comparison::calculate(&spec, &inputs)?;
-    let body = json!({"schema":"analysis-revision/1","experiment":e,"actor":s.history.actor(),
+    let body = json!({"schema":"analysis-revision/2","experiment":e,"actor":s.history.actor(),
         "checkpoint":s.history.status(),"controller":crate::build()?,"recorded":governance::now()?,
         "specification":document,"inputs":inputs,"finding":finding});
     let bytes = canonical(&body)?;
@@ -290,7 +346,10 @@ pub(crate) fn verify(db: &Connection, id: &str) -> Result<Value> {
     ensure!(
         hash(&bytes) == sha
             && canonical(&body)? == bytes
-            && body["schema"] == "analysis-revision/1"
+            && matches!(
+                body["schema"].as_str(),
+                Some("analysis-revision/1" | "analysis-revision/2")
+            )
             && body["experiment"] == e
             && body["actor"] == actor
             && spec.name == name
@@ -357,6 +416,20 @@ pub(super) fn read(
         )?);
     }
     selection::classify(&mut rebuilt)?;
+    if body["schema"] == "analysis-revision/1" {
+        // Original comparisons predate these controls. Preserve the sealed
+        // inputs and arithmetic while reporting newly detectable conflicts.
+        for input in &mut rebuilt {
+            let fields = input["conditions"]
+                .as_object_mut()
+                .context("condition map")?;
+            for key in selection::QUALIFICATION_FIELDS {
+                if fields.remove(key) == Some(Value::Bool(false)) {
+                    limits.insert(key);
+                }
+            }
+        }
+    }
     ensure!(
         array(&body["inputs"])? == rebuilt,
         "analysis inputs changed"

@@ -44,6 +44,24 @@ A missing input stays missing.
 | milestone-16-completion | Version 0.16.3, schema 1401. Pre-loss replay exercise and first external lock protocol. |
 | milestone-16-completion.1 | Version 0.16.4, schema 1401. Forward recovery after loss and explicit offline ownership transition. |
 
+## Moving from 0.17.0 to 0.17.1
+
+Both use schema 1700. Finish pending work with its original bindings,
+stop the resident controller and exclude older writers before switching.
+No SQL upgrade is required. Keep the original executable and verified
+sets. Create and rehearse a new full set with the new executable before
+relying on it for recovery.
+
+The 0.17.1 controller writes `analysis-revision/2` and marks complete
+dependency indexes at measurement time. Older controllers lack the new
+comparison and revision checks. They cannot verify the new revision
+format. Historical `analysis-revision/1` findings retain their original
+inputs, digest and calculation. A newly detected qualification mismatch
+appears in `current_limitations` and prevents current use. Existing
+successor links remain historical. The new series checks apply to each
+proposed successor, including a correction of a version 1 finding.
+See [analysis and impact review](analysis.md).
+
 ## Upgrade to schema 1700
 
 Version 0.17.0 adds [analysis revisions and their inputs](../src/analysis.sql)

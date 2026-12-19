@@ -1,10 +1,14 @@
 """Independent held-out checks on preserved synthetic submissions."""
 import json
+import os
 import subprocess
 import unittest
+from unittest.mock import patch
 
 import test_governance as gov
 import test_methods as fixture
+import test_replay as replay
+from test_catalog import definition
 from test_measurement import work
 
 
@@ -24,7 +28,7 @@ class HeldOut(unittest.TestCase):
         cls.executor = output / "method_fixture.wasm"
         cls.checker = output / "examples/affine_checker.wasm"
 
-    def setUp(self):
+    def freeze(self, last):
         self.g = gov.Governance("test_framed_authority_and_revocation")
         self.addCleanup(self.g.doCleanups)
         self.g.setUp()
@@ -34,12 +38,11 @@ class HeldOut(unittest.TestCase):
         self.metric = work(criteria=["heldout.1"], eligibility="independent",
                            perspective="retrospective")
 
-    def freeze(self, last):
         # Both rules fit the single public example. The executor sees neither
         # the held-out inputs nor their answers, even on a failing submission.
         plan = fixture.fixture([fixture.task("first", {"rule": [3, 1]}),
                                 fixture.task("second", {"rule": [4, 1]})])
-        plan["config"] = dict(development=[[0, 1]], events=[], fault=None)
+        plan["config"] = dict(development=[[0, 1]], events=[])
         self.cases = dict(first=[[5, 16], [last, 3 * last + 1]],
                           second=[[11, 23], [12, 25]])
         key = dict(cases=self.cases, marker="hidden-fixture-token")
@@ -70,14 +73,17 @@ class HeldOut(unittest.TestCase):
         self.profile["evaluation"] = dict(approval=approval, file=str(record))
         fixture.save(self.g.profile, self.profile)
 
-    def start(self):
+    def execute(self):
         exp = self.g.start()["references"]["experiment"]
         self.g.grant("auditor", "read", exp)
         self.g.grant("auditor", "qualify", exp)
         self.evaluation_grants[exp] = self.g.grant("auditor", "evaluate", exp)
         self.cli("experiment", "resume", exp)
         self.cli("experiment", "measure", exp, self.g.save(dict(schema="metric/1", metric=self.metric)))
-        state = self.cli("experiment", "show", exp)
+        return exp, self.cli("experiment", "show", exp)
+
+    def start(self):
+        exp, state = self.execute()
         original, = state["evaluations"]
         # Independently bind the actual executor request to the public plan only.
         execute = state["operations"][0]
@@ -104,7 +110,7 @@ class HeldOut(unittest.TestCase):
                          ["execute", "assess", "check", "assess", "check"])
         return second
 
-    def qualify(self, exp, ev):
+    def qualify(self, exp, ev, conditions="Python replay of both held-out tasks"):
         report = self.cli("experiment", "evaluation-report", exp, ev["id"], actor="auditor")
         self.assertEqual(fixture.digest(report), ev["report_sha"])
         self.assertEqual(report["approval"]["scope_sha"], self.scope)
@@ -134,12 +140,13 @@ class HeldOut(unittest.TestCase):
         self.assertEqual({j["task"]: j["verdict"] for j in report["judgments"]}, expected)
         evidence = json.dumps(dict(checked=expected, subject=ev["input_sha"], record=seal,
                                    scope=self.scope, report=ev["report_sha"]))
-        proof = dict(issuer="auditor", conditions="Python replay of both held-out tasks",
+        proof = dict(issuer="auditor", conditions=conditions,
                      limitations="Synthetic cases and represented actor", expires=self.g.until,
                      evidence=evidence, evidence_sha=fixture.sha(evidence.encode()))
         doc = dict(schema="qualification/1", evaluation=ev["id"], proof=proof,
                    report_sha=ev["report_sha"], method_sha=ev["method_sha"])
         self.cli("experiment", "measure", exp, self.g.save(doc), actor="auditor")
+        return doc
 
     def measure(self, exp, ev, eligible):
         compute = self.g.save(dict(schema="compute/1", name="credit", revision=1))
@@ -178,6 +185,164 @@ class HeldOut(unittest.TestCase):
         self.assertEqual(self.cli("experiment", "evaluation-report", exp, ev["id"]), original)
         self.cli("integrity")
 
+    def compare(self, left, a, right, b, **updates):
+        doc = dict(schema="analysis/1", name="work", revision=1, measurement=a,
+                   reason="Check held-out credit against a fresh execution",
+                   value="count", tolerance="0", treatments=[],
+                   comparison=dict(experiment=right, measurement=b)) | updates
+        return self.cli("experiment", "analyze", left, self.g.save(doc))["references"]["analysis"]
+
+    def test_qualification_scope_and_renewal(self):
+        self.freeze(7)
+        left, original = self.start()
+        right, peer = self.start()
+        self.qualify(left, original)
+        review = self.qualify(right, peer)
+        first = self.measure(left, original, True)
+        self.g.actor("successor", "evaluator")
+        for action in ("read", "evaluate", "qualify"):
+            self.g.grant("successor", action, right)
+
+        def renew(name, **changes):
+            evidence = json.dumps(dict(previous=review["proof"]["evidence_sha"],
+                                       verified=peer["report_sha"], revision=name))
+            proof = review["proof"] | dict(issuer="successor", expires=self.g.until + 100,
+                                           evidence=evidence, evidence_sha=fixture.sha(evidence.encode()))
+            doc = review | dict(proof=proof | changes)
+            self.cli("experiment", "measure", right, self.g.save(doc), actor="successor")
+            cut = self.measure(right, peer, True)
+            key = self.compare(left, first, right, cut, name=name)
+            return self.cli("experiment", "analysis", left, key, "--detail", "--replay")
+
+        same = renew("renewal")
+        self.assertEqual(same["finding"]["status"], "comparable")
+        self.assertTrue(same["usable"])
+        for field, text in (("conditions", "Restricted to the first synthetic task"),
+                            ("limitations", "Unreviewed outside a narrow subset")):
+            with self.subTest(field=field):
+                result = renew(field, **{field: text})
+                self.assertNotIn(text, json.dumps(result))
+                finding = result["finding"]
+                self.assertEqual(finding["status"], "incomparable", finding)
+                self.assertFalse(result["usable"])
+                key = "evaluation.qualification." + field
+                self.assertEqual(finding["offending_fields"], [key])
+                self.assertIs(result["revision_record"]["inputs"][1]["conditions"][key], False)
+                self.assertIs(same["revision_record"]["inputs"][1]["conditions"][key], True)
+                self.assertEqual(finding["summaries"], [])
+        prior = self.cli("experiment", "analysis", left, same["analysis"], "--detail", "--replay")
+        self.assertEqual(prior["revision_record"], same["revision_record"])
+
+    def test_qualification_scope_follows_repetition(self):
+        self.freeze(7)
+        plan = json.loads(self.g.inputs[0].read_bytes())
+        fields = {k: dict(type="list", default=v) for k, v in plan["config"].items()}
+        self.cli("catalog", "register", self.g.save([
+            definition("rules@1", "method", fields=fields,
+                       operation=dict(name="fixture.1", contract="method/1", input="workload/2")),
+            definition("pairs@1", "workload", method="rules@1", objective=plan["objective"],
+                       tasks=plan["tasks"], metrics=dict(credit="count/1"), criteria=dict(rule="heldout.1"),
+                       preservation="sealed", collection=dict(events=True)),
+            definition("audit@1", "profile", method="rules@1", settings={}),
+        ]))
+        self.g.inputs[0] = fixture.save(self.g.root / "resolve", dict(
+            schema="resolve/1", source="pairs@1", profile="audit@1", repetitions=2))
+
+        def repeated(conditions):
+            exp, state = self.execute()
+            reports = {v["source_run"]: v for v in state["evaluations"]}
+            self.assertEqual([r["repetition"] for r in state["runs"]], [1, 2])
+            for row, condition in zip(state["runs"], conditions, strict=True):
+                self.qualify(exp, reports[row["run"]], condition)
+            doc = self.g.save(dict(schema="compute/1", name="credit", revision=1))
+            return exp, self.cli("experiment", "measure", exp, doc)["references"]["measurement"]
+
+        conditions = ["Python audit on full domain", "Python audit on narrow domain"]
+        left, first = repeated(conditions)
+        right, other = repeated(reversed(conditions))
+        key = self.compare(left, first, right, other)
+        result = self.cli("experiment", "analysis", left, key, "--detail", "--replay")
+        for condition in conditions:
+            self.assertNotIn(condition, json.dumps(result))
+        finding = result["finding"]
+        self.assertEqual([r["denominator"] for r in finding["cohorts"]], [2, 2])
+        self.assertEqual(finding["status"], "incomparable", finding)
+        self.assertEqual(finding["offending_fields"], ["evaluation.qualification.conditions"])
+        self.assertFalse(result["usable"])
+        self.assertEqual(finding["summaries"], [])
+
+    def test_qualification_scope_follows_retry(self):
+        self.freeze(7)
+
+        def retried(scope, retry_scope):
+            exp, original = self.start()
+            self.qualify(exp, original, scope)
+            run = self.cli("experiment", "retry", exp, original["source_run"])["references"]["run"]
+            self.cli("experiment", "resume", exp)
+            retry, = [v for v in self.cli("experiment", "show", exp)["evaluations"]
+                      if v["source_run"] == run]
+            self.qualify(exp, retry, retry_scope)
+            doc = self.g.save(dict(schema="compute/1", name="credit", revision=1))
+            return exp, self.cli("experiment", "measure", exp, doc)["references"]["measurement"]
+
+        left, a = retried("full", "restricted")
+        right, b = retried("restricted", "full")
+        key = self.compare(left, a, right, b)
+        result = self.cli("experiment", "analysis", left, key, "--replay")
+        self.assertEqual(result["finding"]["offending_fields"], ["evaluation.qualification.conditions"])
+        self.assertFalse(result["usable"])
+
+    def test_historical_qualification_replay_and_mixed_recovery(self):
+        old = os.environ.get("ISOBENCH_M17")
+        if not old:
+            self.skipTest("supply pinned controller via ISOBENCH_M17")
+        self.assertEqual(subprocess.check_output([old, "--version"], text=True).strip(),
+                         "isobench 0.17.0")
+        with patch.object(gov, "BIN", old):
+            self.freeze(7)
+        left, first = self.start()
+        right, second = self.start()
+        self.qualify(left, first)
+        self.qualify(right, second, "Only a restricted synthetic domain")
+        a = self.measure(left, first, True)
+        b = self.measure(right, second, True)
+        cmd = "4" * 32
+        doc = dict(schema="analysis/1", name="work", revision=1, measurement=a,
+                   reason="Review original comparison", treatments=[], value="count", tolerance="0",
+                   comparison=dict(experiment=right, measurement=b))
+        write = ["experiment", "analyze", left, self.g.save(doc), "--command-id", cmd]
+        receipt = self.cli(*write)
+        key = receipt["references"]["analysis"]
+        read = ["experiment", "analysis", left, key, "--detail", "--replay"]
+        before = self.cli(*read)
+        self.assertTrue(before["usable"])
+        self.assertEqual(before["revision_record"]["schema"], "analysis-revision/1")
+        point = self.cli("integrity")
+        self.g.app[0] = gov.BIN
+        current = self.cli(*read)
+        for field in ("revision_record", "finding", "sha"):
+            self.assertEqual(current[field], before[field])
+        self.assertFalse(current["usable"])
+        self.assertIn("evaluation.qualification.conditions", current["current_limitations"])
+        self.assertEqual(self.cli(*write), receipt)
+        self.assertEqual(self.cli("integrity"), point)
+        weaker = self.metric | dict(revision=2, work=self.metric["work"] | dict(eligibility="diagnostic"))
+        self.cli("experiment", "measure", right, self.g.save(dict(schema="metric/1", metric=weaker)))
+        compute = self.g.save(dict(schema="compute/1", name="credit", revision=2))
+        diagnostic = self.cli("experiment", "measure", right, compute)["references"]["measurement"]
+        changed = doc | dict(previous=key, revision=2, comparison=dict(experiment=right, measurement=diagnostic))
+        self.cli("experiment", "analyze", left, self.g.save(changed), error="analysis question changed")
+        anchor, args = replay.earlier(self.cli, self.g.root / "base")
+        updated = self.compare(left, a, right, b, previous=key, revision=2)
+        revised = self.cli("experiment", "analysis", left, updated, "--detail", "--replay")
+        self.assertEqual(revised["revision_record"]["schema"], "analysis-revision/2")
+        self.assertEqual(revised["finding"]["status"], "incomparable")
+        replay.recover(self.g, anchor, args, "measurements", "reports", "records", "supervisor")
+        historical = self.cli(*read)
+        self.assertEqual(historical["successor"], updated)
+        self.assertEqual(historical["revision_record"], before["revision_record"])
+        self.assertEqual(self.cli("experiment", "analysis", left, updated, "--detail", "--replay"), revised)
+
     def test_method_change_requires_consistent_review(self):
         # This holdout stays within the original arithmetic range. Both reports
         # agreed, but the defect in that evaluator still requires review.
@@ -191,12 +356,7 @@ class HeldOut(unittest.TestCase):
         other = self.measure(right, peer, True)
 
         def compare(a, b, **updates):
-            doc = dict(schema="analysis/1", name="work", revision=1, measurement=a,
-                       reason="Check held-out credit against a fresh execution",
-                       value="count", tolerance="0", treatments=[],
-                       comparison=dict(experiment=right, measurement=b)) | updates
-            ref = self.cli("experiment", "analyze", left, self.g.save(doc))["references"]
-            return ref["analysis"]
+            return self.compare(left, a, right, b, **updates)
 
         def replay(key):
             return self.cli("experiment", "analysis", left, key, "--replay")

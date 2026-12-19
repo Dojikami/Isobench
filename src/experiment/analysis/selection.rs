@@ -110,6 +110,55 @@ fn policy(v: &Value) -> Value {
     p
 }
 
+pub(super) const QUALIFICATION_FIELDS: [&str; 2] = [
+    "evaluation.qualification.conditions",
+    "evaluation.qualification.limitations",
+];
+
+// Compare the proof that applied at the cut, never the latest renewal. Match
+// by logical coordinates because record and reviewer identities are local.
+fn qualifications(data: &Value, spec: &Specification, conditions: &mut Conditions) -> Result<()> {
+    let mut coordinates = BTreeMap::new();
+    let mut executions = BTreeMap::new();
+    for run in array(&data["runs"])? {
+        let c = run["combination"].as_u64().context("combination")? as usize;
+        let n = run["repetition"].as_u64().context("repetition")? as usize;
+        if !spec
+            .exclusions
+            .iter()
+            .any(|x| (x.combination, x.repetition) == (c, n))
+        {
+            // Work snapshots retain execution order. Attempt numbers can
+            // restart on a retry of the same planned repetition.
+            let ordinal = executions.entry((c, n)).or_insert(0_usize);
+            coordinates.insert(text(&run["run"])?, (c, n, *ordinal));
+            *ordinal += 1;
+        }
+    }
+    let mut scopes = BTreeSet::new();
+    let mut limits = BTreeSet::new();
+    for result in array(&data["results"])? {
+        let proof = &result["qualification"];
+        if proof.is_null() || result["applicable"] != true || result["eligible"] != true {
+            continue;
+        }
+        let Some(pair) = coordinates.get(text(&result["run"])?) else {
+            continue;
+        };
+        let key = (
+            pair,
+            text(&result["criterion"])?,
+            text(&result["task"])?,
+            result["number"].as_i64(),
+        );
+        scopes.insert((key, pin(&proof["conditions"])?));
+        limits.insert((key, pin(&proof["limitations"])?));
+    }
+    conditions.insert(QUALIFICATION_FIELDS[0].into(), pin(&json!(scopes))?);
+    conditions.insert(QUALIFICATION_FIELDS[1].into(), pin(&json!(limits))?);
+    Ok(())
+}
+
 fn definitions(
     db: &Connection,
     cut: &Value,
@@ -230,6 +279,9 @@ pub(super) fn snapshot(
     definitions(&s.db, cut, &mut v, &mut conditions)?;
     let input = &cut["input"];
     let work = v["metric"]["reduction"] == "work";
+    if work {
+        qualifications(&input["data"], spec, &mut conditions)?;
+    }
     ensure!(work == (spec.value != "value"), "wrong measurement family");
     let grouping = v["metric"]["group"].clone();
     let group = text(&grouping)?;

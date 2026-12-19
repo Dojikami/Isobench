@@ -16,16 +16,66 @@ impl Links {
         let data = &input["data"];
         links.link("metric", &input["definition_sha"]);
         if let Some(reports) = data["reports"].as_object() {
+            // Declared criteria and selected attempts still matter when no
+            // judgment was published or no result satisfied the selection.
+            let mut criteria = db.prepare_cached(
+                "SELECT j.value FROM metrics m, json_each(CAST(m.definition AS TEXT),'$.work.criteria') j
+                 WHERE m.experiment=? AND m.name=? AND m.revision=? AND m.sha=?")?;
+            for criterion in criteria.query_map(
+                params![
+                    text(&input["experiment"])?,
+                    text(&input["name"])?,
+                    input["revision"].as_i64(),
+                    text(&input["definition_sha"])?
+                ],
+                |row| row.get(0),
+            )? {
+                links.0.insert(("criterion", criterion?));
+            }
+            for attempt in array(&data["attempts"])? {
+                links.link("operation", &attempt["source"]);
+                links.link("target", &attempt["target"]);
+            }
+            let mut original = db.prepare_cached(
+                "SELECT policy,report_sha FROM evaluations WHERE experiment=? AND id=? AND source_run=? AND predecessor IS NULL")?;
+            let results = array(&data["results"])?;
             for run in array(&data["runs"])? {
                 links.link("run", &run["run"]);
                 links.link("manifest", &run["manifest_sha"]);
                 links.link("planned", &run["planned"]);
+                links.link("evaluation", &run["original"]);
+                // The original interval remains material after reassessment.
+                // Never attribute a later report to a still-open evaluation.
+                if run["outcome"].is_string() && run["original"].is_string() {
+                    let (policy, report): (Option<Vec<u8>>, Option<String>) = original.query_row(
+                        params![
+                            text(&input["experiment"])?,
+                            text(&run["original"])?,
+                            text(&run["run"])?
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    if let Some(sha) = report {
+                        links.0.insert(("report", sha));
+                    }
+                    // Without selected judgments the original is the only
+                    // assessment context. Do not credit a superseded method
+                    // as the basis of a corrected result.
+                    if let Some(bytes) = policy
+                        && !results.iter().any(|r| r["run"] == run["run"])
+                    {
+                        let review: crate::evaluation::Review = wire::decode(&bytes)?;
+                        links.0.insert(("method", review.policy.method()?));
+                        links.0.insert(("criterion", review.policy.criterion));
+                    }
+                }
             }
-            for report in reports.values() {
+            for (evaluation, report) in reports {
+                links.0.insert(("evaluation", evaluation.clone()));
                 links.link("method", &report["method_sha"]);
                 links.link("report", &report["report_sha"]);
             }
-            for result in array(&data["results"])? {
+            for result in results {
                 for (kind, key) in [
                     ("result", "id"),
                     ("evaluation", "evaluation"),
@@ -40,6 +90,8 @@ impl Links {
         } else {
             for source in array(&data["sources"])? {
                 links.link("source", &source["registration"]["id"]);
+                links.link("source", &source["registration"]["previous"]);
+                links.link("run", &source["registration"]["run"]);
                 if source["registration"]["capture"].is_string()
                     && !array(&source["records"])?.is_empty()
                 {
@@ -59,6 +111,23 @@ impl Links {
                 links.link("operation", &operation["id"]);
                 links.link("run", &operation["run"]);
             }
+            // Activities in the frozen graph include executions that have
+            // not dispatched yet. Do not include retries added after the cut.
+            let mut activity =
+                db.prepare_cached("SELECT id FROM executions WHERE experiment=? AND activity=?")?;
+            if let Some(edges) = data["dependencies"].as_array() {
+                for edge in edges {
+                    if let Some(run) = activity
+                        .query_row(
+                            params![text(&input["experiment"])?, text(&edge["predecessor"])?],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    {
+                        links.0.insert(("run", run));
+                    }
+                }
+            }
             // The plan is immutable. Associate even unstarted coordinates
             // with this experiment-wide selection without inventing readings.
             for planned in query::rows(
@@ -73,6 +142,8 @@ impl Links {
     }
     pub(crate) fn index(&self, db: &Connection, measurement: &str) -> Result<()> {
         let mut stmt = db.prepare_cached("INSERT INTO measurement_dependencies VALUES(?,?,?)")?;
+        // The marker and every edge commit in the same transaction.
+        stmt.execute(params![measurement, "index", "2"])?;
         for (kind, key) in &self.0 {
             stmt.execute(params![measurement, kind, key])?;
         }
@@ -101,7 +172,7 @@ pub(in crate::experiment) fn impact(
     let mut unverified = vec![];
     let mut stmt=db.prepare("SELECT m.id,
         EXISTS(SELECT 1 FROM measurement_dependencies d WHERE d.measurement=m.id AND d.kind=?2 AND d.reference=?3),
-        EXISTS(SELECT 1 FROM measurement_dependencies d WHERE d.measurement=m.id),
+        EXISTS(SELECT 1 FROM measurement_dependencies d WHERE d.measurement=m.id AND d.kind='index' AND d.reference='2'),
         json_extract(CAST(t.definition AS TEXT),'$.reduction')='work'
         FROM measurements m JOIN metrics t USING(experiment,name,revision)
         WHERE m.experiment=?1 ORDER BY m.id")?;
@@ -109,15 +180,17 @@ pub(in crate::experiment) fn impact(
     while let Some(row) = rows.next()? {
         let cut: String = row.get(0)?;
         let work_cut = row.get::<_, bool>(3)?;
-        if (work && !work_cut) || (work_cut && matches!(kind, "source" | "operation" | "batch")) {
+        if (work && !work_cut) || (work_cut && matches!(kind, "source" | "batch")) {
             continue;
         }
         let matched = if kind == "experiment" {
             key == scope
         } else if kind == "measurement" {
             cut == key
+        } else if row.get::<_, bool>(1)? {
+            true
         } else if row.get::<_, bool>(2)? {
-            row.get::<_, bool>(1)?
+            false
         } else {
             if work_cut {
                 s.permit("evaluate", scope)?;
@@ -149,13 +222,21 @@ pub(in crate::experiment) fn impact(
             related.insert(row?);
         }
     }
-    if kind == "run" {
-        // A later analysis can include a cancelled or unstarted execution
-        // in its denominator even if no operation was present at the cut.
+    // A revision may see a later state than its cut. Match only references
+    // recorded on that side at analysis time, never today's execution state.
+    let field = match kind {
+        "run" => Some("$.run"),
+        "planned" => Some("$.planned"),
+        "evaluation" => Some("$.original"),
+        "operation" => Some("$.operation"),
+        "manifest" => Some("$.manifest_sha"),
+        _ => None,
+    };
+    if let Some(field) = field {
         let mut stmt=db.prepare("SELECT a.id FROM analysis_inputs i JOIN analysis_revisions a ON a.id=i.analysis,
             json_each(CAST(a.body AS TEXT),'$.inputs') p, json_each(p.value,'$.runs') r
-            WHERE i.experiment=?1 AND json_extract(p.value,'$.experiment')=?1 AND json_extract(r.value,'$.run')=?2")?;
-        for row in stmt.query_map(params![scope, key], |r| r.get::<_, String>(0))? {
+            WHERE i.experiment=?1 AND json_extract(p.value,'$.experiment')=?1 AND json_extract(r.value,?2)=?3")?;
+        for row in stmt.query_map(params![scope, field, key], |r| r.get::<_, String>(0))? {
             related.insert(row?);
         }
     }

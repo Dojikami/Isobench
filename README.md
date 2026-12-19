@@ -202,6 +202,7 @@ trusted offline executable. See [historical versions](docs/history.md).
 | `ISOBENCH_VT3`, `ISOBENCH_VT31`, `ISOBENCH_M12`, `ISOBENCH_M131` | 0.11.1, 0.11.2, 0.12.0, 0.13.1 |
 | `ISOBENCH_M14`, `ISOBENCH_VT4`, `ISOBENCH_M15` | 0.14.0, 0.14.1, 0.15.0 |
 | `ISOBENCH_M16`, `ISOBENCH_M161`, `ISOBENCH_M162`, `ISOBENCH_M163`, `ISOBENCH_M164` | 0.16.0, 0.16.1, 0.16.2, 0.16.3, 0.16.4 |
+| `ISOBENCH_M17` | 0.17.0 for partial indexes, original analysis replay and mixed-version recovery |
 
 Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 

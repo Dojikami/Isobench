@@ -80,6 +80,18 @@ collection limits, metric revision, units, precision, timing and selected
 evaluation methods. Source registrations may use the corresponding fresh
 run IDs. The actual definitions and measurement artifacts remain pinned.
 
+For work, the controller also compares the conditions and limitations of
+the applicable, eligible evaluation qualifications at each cutoff. It
+matches them by combination, repetition, execution order within the
+repetition, criterion, task and attempt. Swapping the same conditions
+between repetitions or retries can change the result. The fields
+`evaluation.qualification.conditions` and
+`evaluation.qualification.limitations` report differences without
+disclosing the proof text. The comparison uses exact text. Use consistent
+wording for equivalent qualifications. Reviewer identity, evidence
+references and renewal dates can differ. Each qualification still has
+to satisfy the work metric's selection rules at its own cutoff.
+
 List only the variables intentionally changed in `treatments`. Supported
 fields are `config.FIELD` for one top-level setting,
 `pins.inference.adapter_sha`, `pins.inference.model`,
@@ -178,18 +190,36 @@ Supported keys are `experiment`, `measurement`, `metric` (definition SHA),
 `source`, `batch`, `operation`, `run`, `planned`, `manifest`, `method`,
 `report`, `qualification` (proof SHA), `evaluation`, `target`, `assessment`,
 `criterion` and `result`. Method lookup includes evaluations and targets,
-even before measurement. Links include contextual dependencies. Indexed
-cuts can be located even after evidence loss. Older unindexed cuts are
-read on demand. Inspect `unverified_legacy_cuts` before relying on the
-scope. Withhold use until all evidence is verified.
+even before measurement. Indexed cuts can be located even after evidence
+loss. If an older index cannot answer the query, the controller checks
+the original cut on demand. Inspect `unverified_legacy_cuts` before relying
+on the scope. Withhold use until all evidence is verified.
+
+Impact includes context. A work cut retains the original evaluation that
+sets the time boundary even when a reassessment supplies the judgment.
+An evaluation without selected judgments can still contribute its method
+and report. A registered run can have no observation yet. A later analysis
+of that cut may also refer to a newly recorded operation, manifest or
+original evaluation. In that case the finding can appear in `analyses`
+without a corresponding entry in `measurements`. Follow each link at
+its own cutoff before interpreting what was credited.
 
 To correct an analysis, review affected submissions, comparisons and
 baseline decisions. Reassess and qualify consistently. Compute new cuts,
 then retain the analysis name, value and experiment pair, increment
 `revision`, set `previous` to the prior analysis ID and record a new
 reason. A stale predecessor cannot create a fork. The previous ID always
-addresses the original revision. For a new question or population start
-a new named series.
+addresses the original revision.
+
+Keep the same named metric and quantity on each side. Changes to the
+event, unit, time boundary names, grouping, attribution, selected group,
+source coverage (run, action, resource, capture and multiplicity), work
+criteria or excluded coordinates require a new named series. An
+independently qualified series cannot be downgraded to diagnostic work.
+A revised reduction, corrected evaluator, renewed proof, retrospective
+selection or revised exclusion evidence for the same coordinates can
+support a correction. The controller checks these structured fields.
+Reviewers still need to assess the scientific intent of a change.
 
 ## Authority and limits
 

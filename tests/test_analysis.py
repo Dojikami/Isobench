@@ -120,6 +120,78 @@ class Analysis(unittest.TestCase):
         self.inspect(key, error="missing")
         self.assertEqual(self.cli("experiment", "impact", right, "measurement", peer), impact)
 
+    def test_revision_preserves_quantity_and_allows_method_correction(self):
+        m = self.m
+        m.setup_meter(kinds=dict(energy=meter.fmt(), backup=meter.fmt()))
+        m.batch(m.point(1), m.point(2, value="2.00") | dict(event="backup"))
+        m.close(2)
+        m.compute(meter.metric())
+        doc = specification(m.last)
+        for name, metric in (("different", meter.metric(name="another")),
+                             ("event", meter.metric(revision=2, event="backup")),
+                             ("scope", meter.metric(revision=3, group="run"))):
+            m.compute(metric)
+            with self.subTest(field=name):
+                first = self.make(doc | dict(name=name))["references"]["analysis"]
+                self.make(doc | dict(name=name, previous=first, revision=2, measurement=m.last),
+                          error="analysis question changed")
+                self.assertIsNone(self.inspect(first)["successor"])
+        first = self.make(doc)["references"]["analysis"]
+        change = doc | dict(previous=first, revision=2, reason="Correct the measurement")
+        m.compute(meter.metric(revision=4, reduction="mean"))
+        second = self.make(change | dict(measurement=m.last))["references"]["analysis"]
+        self.assertEqual(self.inspect(first)["successor"], second)
+        self.assertEqual(self.inspect(second, "--replay")["finding"]["status"], "descriptive")
+
+    def test_revision_preserves_selected_group(self):
+        m = self.m
+        m.setup_meter(resource="battery")
+        m.register(name="other", resource="mains")
+        for source, resource in (("probe", "battery"), ("other", "mains")):
+            m.batch(m.point(1, resource=resource, source=source), source=source)
+            m.close(1, source=source)
+        m.compute(meter.metric(sources=["probe", "other"], group="resource", attribution="shared"))
+        doc = specification(m.last, group="battery")
+        key = self.make(doc)["references"]["analysis"]
+        self.make(doc | dict(revision=2, previous=key, group="mains"), error="analysis question changed")
+        self.assertTrue(self.inspect(key)["usable"])
+        self.make(doc | dict(name="grid", group="mains"))
+
+    def test_revision_preserves_observed_population_on_both_sides(self):
+        left = self.cut("2.00")
+        peer = self.peer()
+        cut = self.cut("2.00")
+        doc = specification(left, comparison=dict(experiment=peer, measurement=cut))
+        key = self.make(doc)["references"]["analysis"]
+        self.m.register(name="other", kinds=dict(energy=meter.fmt()), priority="optional")
+        self.m.batch(self.m.point(1, source="other"), source="other")
+        self.m.close(1, source="other")
+        self.m.compute(meter.metric(sources=["probe", "other"], revision=2))
+        self.make(doc | dict(previous=key, revision=2, comparison=dict(
+            experiment=peer, measurement=self.m.last)), error="analysis question changed")
+        self.assertIsNone(self.inspect(key)["successor"])
+
+    def test_revision_preserves_work_population_and_criteria(self):
+        self.cli("catalog", "register", gov.EX / "catalog/definitions.json")
+        self.g.inputs[0] = gov.EX / "catalog/preview.json"
+        self.e = self.m.e = self.g.start()["references"]["experiment"]
+        self.m.action("resume")
+        self.m.compute(meter.work())
+        exclusion = dict(combination=1, repetition=1, rule="downtime",
+                         reason="Maintenance", evidence_sha=evidence("schedule"))
+        doc = specification(self.m.last, value="count", tolerance="0", exclusions=[exclusion])
+        first = self.make(doc)["references"]["analysis"]
+        revised = doc | dict(revision=2, previous=first)
+        self.make(revised | dict(exclusions=[exclusion | dict(repetition=2)]),
+                  error="analysis question changed")
+        other = meter.work(criteria=["unrelated.1"])
+        self.m.compute(other | dict(revision=2))
+        self.make(revised | dict(measurement=self.m.last), error="analysis question changed")
+        self.m.compute(meter.work(perspective="retrospective") | dict(revision=3))
+        updated = self.make(revised | dict(measurement=self.m.last, exclusions=[
+            exclusion | dict(reason="Reviewed outage")]))["references"]["analysis"]
+        self.assertEqual(self.inspect(updated, "--replay")["finding"]["perspective"], "retrospective")
+
     def test_operation_mismatch_and_invalid_cut(self):
         left = self.cut("1.27")
         right = self.peer()
