@@ -27,7 +27,9 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
 
 - Export requires read and export access in the run's scope. Omit
   `--measurement` or repeat it for specific calculations in the same
-  experiment. These require evaluation permission. Summaries omit the
+  experiment. Observation-only cuts require no evaluator role. Each
+  report-based cut also requires evaluation permission. A denied cut
+  blocks the whole selection before writing the package. Summaries omit the
   protected body and carry a new ID and the original revision digest.
 - Supply `manifest_sha`, `release` and the expected identities through
   a trusted channel independent of the package. A new manifest and
@@ -47,6 +49,40 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
   package against the local receipt. Original IDs never become local
   commands, grants, profiles, spending capacity or operational records.
   Failed copies are restricted, even if some files were published.
+
+### Complete an interrupted import
+
+Retain the source package, release receipt and access to the same trusted
+sender checkpoint store. The receiving owner writes and checks a private
+copy outside `imports/` before committing an `import/1` decision. A
+successful decision pins the namespace, sender, release and manifest.
+The controller publishes the entire directory with a no-replace rename.
+The receiving home and `imports/` must share a volume.
+
+If the reply was lost, inspect the receiving owner's restricted audit.
+Match the allowed local administrative decision to the exact release,
+manifest and sender. Use the access entry's digest as `RECEIPT`. Review
+the namespace too, since separate imports of one release are permitted.
+
+```sh
+isobench --home TARGET governance audit --actor local
+isobench --home TARGET portable import PACKAGE --sender SENDER --expect MANIFEST_SHA --origin SOURCE_GUARD --release RELEASE --resume RECEIPT
+```
+
+* With no committed admission and an intact audit store, repeat the
+  original import. Unreceipted scratch remains private and excluded
+  from recovery sets. It never authorizes a read or a transfer.
+* With the matching receipt, repeat the command with `--resume`. It
+  checks current owner permissions and the original release again,
+  rechecks the staged package before publication or verifies the
+  already published copy, and returns the original references. Without
+  `--resume` a successful new import gets a different namespace.
+* Complete outstanding admissions before backup. A missing admitted
+  namespace blocks backup. Do not remove receipts, substitute a package
+  or move an unreceipted directory into place. If either copy conflicts,
+  the original authorization cannot be established, or the audit is
+  incomplete, retain the materials under restriction for operator review.
+  Older unreceipted directories inside `imports/` remain untrusted.
 
 ### Format and repeatability
 
@@ -92,7 +128,9 @@ with `readable=false` and opaque coverage. Unknown envelopes fail closed.
    state, including absent acknowledgements.
 4. Create a set and save its returned `receipt` separately. The local
    owner requires backup, administration, catalog, integrity, read and
-   export permissions, including scoped access and experiment evaluation.
+   export permissions, including scoped read and export grants. Recovery
+   checks evaluation evidence and work measurements for integrity without
+   returning their contents or granting evaluation access.
    The protected receipt authenticates `recovery.json` independently of
    the backup media.
 
@@ -130,12 +168,11 @@ is executed. The final database must agree with the replay.
 Retain the exact executable that created each set. Both verification and
 restoration compare its SHA-256 with the authenticated manifest before
 staging. A different executable fails even at the same version and
-database schema. There is no override. Version 0.16.1 requires a new
-set made with that build. Preserve earlier sets and their original
-executables separately. An older controller cannot restore a version 2
-set. For an interrupted restore begun with an older release, isolate the
-installation and preserve all evidence for operator review. That release
-did not fence every historical writer.
+database schema. There is no override. Make and rehearse a new set for
+each build. Preserve earlier sets and their original executables
+separately. For an interrupted restore begun with an older release,
+isolate the installation and preserve all evidence for operator review.
+The current executable cannot take over that repair.
 
 `verify` performs an isolated, read-only database rehearsal, including
 SQLite and reference checks, under exclusive original session and writer
@@ -193,6 +230,14 @@ This prevents earlier writers that require the exact binding, including
 the installed stores and records a protected resumption decision before
 removing the marker and returning the same lock file to its original
 bytes. Keep the operating account and lock files protected throughout.
+
+During repair, a crash can leave an unpublished file, including a
+read-only copy. The controller recognizes only regular single-link
+staging files named `.stage-` followed by 16 ASCII letters or digits.
+These have no authority and are left untouched. Portable directories
+retain exact inventories, so repair stages their files outside those
+directories. Backups exclude publisher scratch. Keep the installation
+private and allow space for retained scratch after interruption.
 
 After inspecting survivors, retry with the exact executable, set, receipt,
 approval, policy bytes and evidence, even if the process exited between

@@ -111,6 +111,54 @@ class Installation(unittest.TestCase):
         self.cli("integrity", error="Error")
         self.cli("recovery", "verify", *args, error="Error")
 
+    def test_interrupted_file_fill_retains_only_inert_stages(self):
+        self.start()
+        self.resume()
+        point = self.cli("integrity")
+        args = backup(self.cli, self.base / "copy")
+        restore = review(self.cli, args)
+        gate = self.home / "writer.lock"
+        owner = gate.read_bytes()
+        marker = intent(restore, args[-1])
+        fenced = owner + hashlib.sha256(marker).hexdigest().encode()
+        gate.write_bytes(fenced)
+        (self.home / "recovery.pending").write_bytes(marker)
+        lost = next((self.home / "supervisor").glob("*.log"))
+        original = lost.read_bytes()
+        lost.rename(self.base / "log")
+        stages = []
+        for folder in (lost.parent, self.home / "reports", self.guard / "access"):
+            stage = folder / (".stage-" + "aB00"*4)
+            stage.write_bytes(b"partial")
+            stage.chmod(0o400)
+            stages.append(stage)
+        # A lookalike, an alias and an actual conflicting survivor all block.
+        other = lost.parent / ".stage-short"
+        other.touch()
+        self.cli(*restore, error="invalid recovery name")
+        other.rename(self.base / "short")
+        alias = lost.parent / (".stage-" + "b"*16)
+        alias.hardlink_to(self.base / "log")
+        self.cli(*restore, error="linked evidence")
+        alias.unlink()
+        alias.mkdir()
+        self.cli(*restore, error="invalid staging entry")
+        alias.rename(self.base / "unexpected")
+        lost.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        self.cli(*restore, error="surviving object changed")
+        self.assertEqual(gate.read_bytes(), fenced)
+        lost.rename(self.base / "altered")
+        result = self.cli(*restore)
+        self.assertEqual(result["checkpoint"], point)
+        self.assertEqual((result["dispatch"], result["lost_decisions"]), (False, 0))
+        self.assertEqual(gate.read_bytes(), owner)
+        self.assertEqual(lost.read_bytes(), original)
+        self.assertTrue(all(p.read_bytes() == b"partial" for p in stages))
+        self.assertEqual(self.cli("integrity"), point)
+        new = backup(self.cli, self.base / "again")
+        self.cli("recovery", "verify", *new)
+        self.assertNotIn(".stage-", (new[0] / "recovery.json").read_text())
+
     def test_earlier_base_and_late_restrictions(self):
         self.start()
         prior = self.base / "snapshot"
@@ -271,6 +319,63 @@ class Installation(unittest.TestCase):
         dst.cli("show", self.run_id, error="Error")
         (objects / "unlisted").touch()
         dst.cli(*inspect, error="inventory mismatch")
+
+    def test_finish_receipted_import_without_a_second_admission(self):
+        self.start()
+        self.resume()
+        dst = life.Lifecycle("test_missing_targets_do_not_initialize")
+        self.addCleanup(dst.doCleanups)
+        dst.setUp()
+        dst.start()
+        point = dst.cli("integrity")
+        package = self.base / "issue"
+        release = self.cli("portable", "export", self.run_id, package,
+                           "--recipient", point["installation"], "--include-protected")
+        cmd = ["portable", "import", package, "--sender", release["sender"], "--origin",
+               self.guard, "--expect", release["manifest_sha"], "--release", release["release"]]
+        admitted = dst.cli(*cmd)
+        key, name = admitted["receipt"], admitted["namespace"]
+        show = ["portable", "show", name, "--receipt", key]
+        resume = [*cmd, "--resume", key]
+        original = dst.cli(*show)
+        dest = dst.home / "imports" / name
+        stage = dst.home / (".import-" + name)
+        dest.rename(stage)
+        dst.cli(*show, error="Error")
+        dst.cli(*resume[:-1], release["release"], error="Error")
+        dst.cli(*cmd[:-1], "0"*64, "--resume", key, error="Error")
+        dst.cli("--on-behalf-of", "stranger", *resume, error="local_operator_only")
+        missing = stage / "records/run.jsonl"
+        missing.rename(dst.base / "record")
+        dst.cli(*resume, error="Error")
+        self.assertFalse(dest.exists())
+        (dst.base / "record").rename(missing)
+        missing.chmod(0o600)
+        dst.cli(*resume, error="invalid evidence file")
+        self.assertFalse(dest.exists())
+        missing.chmod(0o400)
+        dest.mkdir()
+        dst.cli(*resume, error="Error")
+        self.assertTrue(stage.is_dir())
+        dest.rename(dst.base / "conflict")
+        self.assertEqual(dst.cli(*resume), admitted)
+        self.assertEqual(dst.cli(*resume), admitted)
+        self.assertEqual(dst.cli(*show), original)
+        self.assertFalse(original["authority"])
+        self.assertEqual(dst.cli("integrity"), point)
+        audit = dst.cli("governance", "audit")["access"]
+        receipts = [r["digest"] for r in audit
+                    if (r["record"]["decision"].get("context") or {}).get("schema") == "import/1"]
+        self.assertEqual(receipts, [key])
+        orphan = dest.parent / ("b"*32)
+        orphan.mkdir()
+        dst.cli("recovery", "backup", dst.base / "bad", "--rpo-seconds", "0",
+                "--rto-seconds", "120", error="transfer inventory mismatch")
+        orphan.rename(dst.base / "unowned")
+        args = backup(dst.cli, dst.base / "copy")
+        lose(dst.home, "imports")
+        self.assertFalse(dst.cli(*review(dst.cli, args))["dispatch"])
+        self.assertEqual(dst.cli(*show), original)
 
     def test_restore_fence_survives_marker_boundaries(self):
         self.start()
@@ -468,6 +573,75 @@ class Measurements(unittest.TestCase):
         f.action("measurement", a, "--replay", error="measurement evidence changed")
         f.action("measurement", f.last, "--replay", error="measurement evidence changed")
 
+    def test_observation_export_requires_only_scoped_read_and_export(self):
+        f = meter.Measurement("test_out_of_order_tail_replay_conflict_and_scope")
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.setup_meter()
+        f.batch(f.point(1))
+        f.close(1)
+        f.compute(meter.metric())
+        obs = f.last
+        f.compute(meter.work())
+        work = f.last
+        actor = "meter"  # represented researcher with scoped read
+
+        def export(name, *cuts, error=None):
+            folder = f.root / name
+            result = f.cli("portable", "export", f.run, folder, "--include-protected",
+                           "--recipient", "7"*32, *[a for c in cuts for a in ("--measurement", c)],
+                           actor=actor, error=error)
+            if error:
+                self.assertFalse(folder.exists())
+            return result
+
+        export("no-grant", obs, error="grant_denied")
+        f.g.grant(actor, "export", f.e)
+        export("work", work, error="role_denied")
+        export("mixed", obs, work, error="role_denied")
+        f.action("measurement", work, actor=actor, error="role_denied")
+        result = export("observation", obs)
+        self.assertEqual(result["measurements"], [obs])
+        self.assertFalse(result["authority"])
+        reports = {sha(p) for p in (f.home / "reports").glob("*.json")}
+        self.assertTrue(reports)
+        self.assertTrue(reports.isdisjoint(p.name for p in (f.root / "observation/objects").iterdir()))
+        (f.root / "other").mkdir()
+        export("other/copy", obs, error="copy_destination_denied")
+        f.g.policy("read", "deny", actor=actor, target=f.e)
+        export("revoked", obs, error="policy_denied")
+
+    def test_recovery_checks_reports_without_granting_evaluation(self):
+        f = meter.Measurement("test_out_of_order_tail_replay_conflict_and_scope")
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.setup_meter()
+        f.compute(meter.work())
+        cut = f.last
+        expected = f.action("measurement", cut)
+        self.assertTrue(expected["input"]["data"]["reports"])
+        f.g.policy("evaluate", "deny", target=f.e)
+        f.action("measurement", cut, error="policy_denied")
+        for permission in ("read", "export"):
+            f.g.policy(permission, "deny", target=f.e)
+            dest = f.root / permission
+            f.cli("recovery", "backup", dest, "--rpo-seconds", "0", "--rto-seconds", "120",
+                  error="policy_denied")
+            self.assertFalse(dest.exists())
+            f.g.policy(permission, "allow", target=f.e)
+        point = f.cli("integrity")
+        args = backup(f.cli, f.root / "copy")
+        lose(f.home, "reports", "measurements")
+        restored = f.cli(*review(f.cli, args))
+        self.assertEqual(restored["checkpoint"], point)
+        self.assertFalse(restored["dispatch"])
+        f.action("measurement", cut, error="policy_denied")
+        f.cli("portable", "export", f.run, f.root / "denied", "--include-protected",
+              "--recipient", "7"*32, "--measurement", cut, error="policy_denied")
+        self.assertFalse((f.root / "denied").exists())
+        f.g.policy("evaluate", "allow", target=f.e)
+        self.assertEqual(f.action("measurement", cut), expected)
+
 
 class PreviousController(test_upgrade.Upgrade, AgentFixture):
     source = "ISOBENCH_M15"
@@ -566,3 +740,8 @@ class PreviousRecovery(test_upgrade.Upgrade, service.ServiceFixture):
         self.cli(*resume)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.show(), before)
+
+
+class PreviousFencedRecovery(PreviousRecovery):
+    source = "ISOBENCH_M161"
+    version = "isobench 0.16.1"

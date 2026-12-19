@@ -1,5 +1,6 @@
 """Service boundaries on a frozen release, with real pipes and a counting origin."""
 import json
+import os
 import runpy
 import socket
 import time
@@ -59,22 +60,24 @@ class Direct(Resident, ServiceFixture):
         self.assertFalse(self.server.requests)
 
     def test_session_http_reuse_then_idle_eof(self):
+        retain = os.name == "nt"
         self.setup_origin("--keep-alive", count=3)
         self.cli(*self.resume, "--steps", "8")
-        self.assertEqual(len({s for s, _ in self.server.peers}), 1)
-        self.server.peers[-1][0].shutdown(socket.SHUT_RDWR)
+        self.assertEqual(len({s for s, _ in self.server.peers}), 1 if retain else 2)
+        if retain:
+            self.server.peers[-1][0].shutdown(socket.SHUT_RDWR)
         self.cli(*self.resume)
-        self.assertEqual(len({s for s, _ in self.server.peers}), 2)
+        self.assertEqual(len({s for s, _ in self.server.peers}), 2 if retain else 3)
         self.assertEqual([k for _, k in self.server.peers], ["no-cache", "post"]*3)
         state = self.show()
         self.assertEqual(state["inference_budget"]["consumed"], 3)
         self.assertEqual(state["inference_budget"]["committed"], 0)
         for i, call in enumerate(state["inference_calls"]):
             journal = list(frames(self.home, call["operation"]))
-            self.assertEqual(journal[0]["data"]["adapter_session"], "reused" if i else "fresh")
-            self.assertTrue(journal[-1]["data"]["adapter_retained"])
+            self.assertEqual(journal[0]["data"]["adapter_session"], "reused" if retain and i else "fresh")
+            self.assertEqual(journal[-1]["data"]["adapter_retained"], retain)
             events = json.loads((self.journal / call["operation"] / "trace").read_bytes())["events"]
-            self.assertIn("discovery_reused" if i == 1 else "discovery_connected",
+            self.assertIn("discovery_reused" if retain and i == 1 else "discovery_connected",
                           [e["phase"] for e in events])
         self.cli("integrity")
 
@@ -153,29 +156,62 @@ class Direct(Resident, ServiceFixture):
         self.assertEqual(self.show()["inference_budget"]["available"], 1)
         self.assertFalse(list(self.journal.glob("*/accepted")))
 
-    def test_discovery_expires_during_confirmation(self):
-        # Simulate an aged discovery on the adapter monotonic clock, keeping
-        # the real supervisor deadline and all activation bytes unchanged.
-        source = ADAPTER.read_text().replace("fresh_until = time.monotonic() + 5",
-                                             "fresh_until = time.monotonic()")
-        fixture = self.root / "aged.py"
-        fixture.write_text(source)
+    def check_dispatch_boundary(self, injection, prevented, trace):
+        # Change only the fixture adapter, after genuine activation. Leave
+        # the controller's clock, wire bytes and pinned status path intact.
+        fixture = self.root / "boundary.py"
+        code = ADAPTER.read_text()
+        point = '    trace("activated")' if prevented else '    save(root / "dispatch_intent", raw)'
+        self.assertEqual(code.count(point), 1)
+        fixture.write_text(code.replace(point, point + "\n    " + injection))
         binding = self.binding["inference"]
         binding["dependencies"] = [str(fixture)]
         binding["args"][2] = str(fixture)
-        self.setup_origin(count=1)
+        self.setup_origin(*([] if trace else ["--no-trace"]), count=1)
         self.cli(*self.resume)
-        call, = self.show()["inference_calls"]
+        before = self.show()
+        call, = before["inference_calls"]
         op = call["operation"]
+        self.assertEqual((call["allocation"], call["slot"]), ("unresolved", "held"))
+        self.assertEqual(before["inference_budget"]["committed"], 1)
+        root = self.journal / op
+        self.assertTrue((root / "accepted").is_file())
+        self.assertEqual((root / "prevented").is_file(), prevented)
+        self.assertEqual((root / "dispatch_intent").is_file(), not prevented)
+        self.assertFalse((root / "response").exists())
+        self.assertFalse((root / "finished").exists())
+        self.assertEqual((root / "trace").exists(), trace)
         self.assertEqual(self.server.paths, ["/v1/models"])
-        self.assertEqual(call["allocation"], "unresolved")
-        folder = self.journal / op
-        self.assertTrue((folder / "prevented").exists())
-        self.assertFalse((folder / "dispatch_intent").exists())
-        command = ["experiment", "reconcile", self.e, op, "--command-id", "8"*32]
-        self.assertEqual(self.cli(*command), self.cli(*command))
-        self.assertEqual(self.show()["inference_budget"]["available"], 1)
+        self.stop()
+        self.serve()
+        command = ["experiment", "reconcile", self.e, op, "--command-id", "9"*32]
+        if prevented:
+            receipt = self.cli(*command)
+            self.assertEqual(receipt["references"]["allocation"], "returned")
+            self.assertEqual(receipt, self.cli(*command))
+        else:
+            self.cli(*command, error="inference_evidence_unavailable")
+        state = self.show()
+        budget = state["inference_budget"]
+        self.assertEqual((budget["available"], budget["committed"], budget["consumed"]),
+                         (1, 0, 0) if prevented else (0, 1, 0))
+        after, = state["inference_calls"]
+        self.assertEqual((after["allocation"], after["slot"]),
+                         ("returned", "released") if prevented else ("unresolved", "held"))
         self.assertEqual(self.server.paths, ["/v1/models"])
+        self.cli("integrity")
+
+    def test_discovery_expires_during_confirmation(self):
+        self.check_dispatch_boundary("fresh_until = time.monotonic()", True, True)
+
+    def test_expired_before_intent(self):
+        self.check_dispatch_boundary("deadline = time.monotonic()", True, True)
+
+    def test_disconnect_before_intent_without_trace(self):
+        self.check_dispatch_boundary("disconnected.set()", True, False)
+
+    def test_exit_after_intent_without_trace(self):
+        self.check_dispatch_boundary("os._exit(73)", False, False)
 
     def test_lost_idle_adapter_replaced_before_next_offer(self):
         # Request orderly exit through a fixture-owned sentinel. Never send
@@ -199,7 +235,8 @@ class Direct(Resident, ServiceFixture):
         self.cli(*self.resume)
         calls = self.show()["inference_calls"]
         logs = [list(frames(self.home, c["operation"])) for c in calls]
-        self.assertTrue(logs[0][-1]["data"]["adapter_retained"])
-        self.assertEqual(logs[1][0]["data"]["adapter_session"], "idle_lost")
+        self.assertEqual(logs[0][-1]["data"]["adapter_retained"], os.name == "nt")
+        self.assertEqual(logs[1][0]["data"]["adapter_session"],
+                         "idle_lost" if os.name == "nt" else "fresh")
         self.assertEqual(len(self.server.requests), 2)
         self.assertEqual(self.show()["inference_budget"]["consumed"], 2)

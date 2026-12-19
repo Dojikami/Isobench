@@ -409,7 +409,8 @@ job and leader exit. A reusable adapter must have no other live job member
 when checked. The tool adapter drains at most 32,769 bytes to detect
 output over 32 KiB. It checks expiration and disconnect even if a worker
 blocks input or a descendant inherits output. The Unix process group
-fallback cannot guarantee containment of detached descendants. Process
+fallback cannot guarantee containment of detached descendants. Unix
+adapters are stopped after each reply and never cached for reuse. Process
 containment provides no filesystem, network or VM isolation.
 
 The [journal](../src/inference/supervisor/journal.rs) has a length-prefixed
@@ -602,8 +603,8 @@ decision. Use a new run for a fresh execution.
 | Role boundary | Host import refusal, input projection, reply substitution, exhausted fuel, missing checker and reader | The host, interpreter, installation, OS and operator remain trusted. Guest file, network and environment stubs do not exercise OS containment. |
 | Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
 | Evaluation | [Reassessment, drift, unavailable evidence and conflict](../tests/test_evaluation.py), [report publication recovery](../src/experiment/execution.rs), scoped report access and closed-source replay | Operator-selected local methods. Agreement cannot establish implementation independence. |
-| [Portable records](recovery.md) | Release and recipient checks, data-only import, supported references, opaque revisions and scoped summaries | Private local exchange with independently selected sender and receipt |
-| [Installation recovery](../tests/test_recovery.py) | Isolated full and incremental restoration, unchanged ownership, interruptions, conflicting survivors, revoked access and held commitments | Requires intact locks and independent guard, explicit operator reconciliation, no automated retirement |
+| [Portable records](recovery.md) | Scoped observation and report exports, release and recipient checks, receipted import completion, opaque revisions and summaries | Private local exchange. Resumption requires the original release and matching local receipt |
+| [Installation recovery](../tests/test_recovery.py) | Isolated full and incremental restoration, staged file interruptions, conflicting survivors, scoped backup authority and held commitments | Exact checkpoint only. Requires intact locks, independent guard and explicit operator reconciliation. No automated retirement |
 | Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, remote takeover or hostile storage qualification |
 | Calculation | Offline methods, direct and interactive paths, classification policies, chat response verification and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 

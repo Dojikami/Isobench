@@ -38,7 +38,15 @@ fn walk(base: &Path, rel: &str, paths: &mut Paths) -> Result<()> {
     }
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        ensure!(!evidence::staging(&entry)?, "pending publication");
+        // Keep abandoned publisher scratch private and untouched. Portable
+        // namespaces have exact inventories, including their empty directories.
+        if evidence::staging(&entry)? {
+            ensure!(
+                rel.split('/').next() != Some("imports"),
+                "unexpected import entry"
+            );
+            continue;
+        }
         let name = entry
             .file_name()
             .into_string()
@@ -271,11 +279,14 @@ pub(super) fn fill(stage: &Path, home: &Path, items: &Inventory, absent: &Missin
         let (item, bytes) = load(&stage.join(name))?;
         ensure!(item == items[name], "staging changed");
         let dest = home.join(name);
-        if item.protected {
-            evidence::protected(&dest, &bytes)?;
+        // A portable directory must never contain even a temporary extra
+        // file. Stage those repairs beside the managed trees on this volume.
+        let dir = if name.starts_with("imports/") {
+            home
         } else {
-            evidence::publish_large(&dest, &bytes)?;
-        }
+            dest.parent().context("missing recovery parent")?
+        };
+        evidence::publish_from(dir, &dest, &bytes, item.protected)?;
     }
     Ok(())
 }

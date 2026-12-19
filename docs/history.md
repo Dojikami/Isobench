@@ -40,6 +40,13 @@ A missing input stays missing.
 | milestone-15 | Version 0.15.0, schema 1401. Optional service action selection, mediation reviews and adapter transport controls. |
 | milestone-16 | Version 0.16.0, schema 1401. Versioned measurement inputs, data-only imports, suffix coverage and original-owner recovery. |
 | milestone-16.1 | Version 0.16.1, schema 1401. Recovery sets bind directories and require the recorded controller. Interrupted repairs fence earlier writers through the installation lock. |
+| vertical-test-5.1 | Version 0.16.2, schema 1401. Publication retry, receipted import completion, scoped measurement access and conservative adapter lifecycle checks. |
+
+No SQL upgrade is needed from 0.16.1. Preserve its controller, service
+scripts and recovery sets. Complete pending work with its original pins.
+The revised chat adapter has a new digest. Use fresh bindings for new
+work. Rehearse a new set with the exact 0.16.2 executable before relying
+on it. See [interrupted imports](recovery.md#complete-an-interrupted-import).
 
 Keep the exact 0.16.0 controller and original recovery sets for historical
 inspection. Version 0.16.1 can read the same operational database. Create

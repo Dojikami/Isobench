@@ -148,7 +148,8 @@ with the original `harness` and `executor` digests plus `environment_sha`,
 `instance_sha`, `run` and `operation`. A mismatch blocks activation.
 The supervisor scopes persistent service sessions to the selected
 execution. A transport with additional Windows job members cannot be
-retained. Do not bypass containment to obtain reuse.
+retained. Unix adapters always use a [fresh process](adapters.md#why-reuse-is-conditional).
+Do not bypass containment to obtain reuse.
 
 Inspect `experiment show EXP`. Join `admissions.operation` to
 `operations.id` for the run and assignment, and compare `instance_sha`
@@ -328,6 +329,7 @@ worker on disconnect. The supervisor owns the Windows job or Unix process
 group and checks for termination. A failed activation write skips the
 cooperative delay. A Windows adapter with a surviving descendant is stopped
 before reuse, including when the descendant redirected its output.
+On Unix the supervisor stops the adapter group after each reply.
 Use an independent environment deadline and verify helper cessation,
 including across privilege and process-group boundaries. A stopped launcher,
 nonzero exit, deadline, missing journal or retired VM cannot settle an
@@ -434,10 +436,11 @@ differences and compare like positions in the trajectory across history
 sizes. Use a single longer pair to study growth within a run. Repeated test
 actions here are synthetic load, independent of live agent quality.
 
-Use `--resident` to include supervisor and adapter reuse. One-shot agent
-execution reacquires the writer once for the trajectory. The standalone
-chat path still commits its own one-call activation. Explicit full verification
-is timed separately. Keep measurements and operational records private.
+Use `--resident` to include supervisor reuse and, where containment allows,
+adapter reuse. One-shot agent execution reacquires the writer once for
+the trajectory. The standalone chat path still commits its own one-call
+activation. Explicit full verification is timed separately. Keep
+measurements and operational records private.
 
 [The three-arm control](../tools/measure_matched.py) runs from the release
 under test. Use `python -I -B tools/measure_matched.py agent --pairs 12` or

@@ -58,6 +58,9 @@ pub enum Action {
         origin: PathBuf,
         #[arg(long)]
         release: String,
+        /// Finish this previously receipted import without a new admission.
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Recheck an admitted namespace against its local receipt.
     Show {
@@ -233,8 +236,8 @@ fn exact(dir: &Path, names: &BTreeSet<String>) -> Result<()> {
     ensure!(seen == *names, "transfer inventory mismatch");
     Ok(())
 }
-fn read(path: &Path) -> Result<Vec<u8>> {
-    let (mut f, n) = evidence::open_file(path, wire::LIMIT, false)?;
+fn read(path: &Path, protected: bool) -> Result<Vec<u8>> {
+    let (mut f, n) = evidence::open_file(path, wire::LIMIT, protected)?;
     preservation::single(&f)?;
     let mut raw = vec![0; n as usize];
     use std::io::Read;
@@ -247,13 +250,14 @@ fn check(
     expected: &str,
     sender: &str,
     recipient: &str,
+    protected: bool,
 ) -> Result<(Value, Package, Vec<u8>)> {
     preservation::parents(dir)?;
     exact(
         dir,
         &BTreeSet::from(["export.json".into(), "records".into(), "objects".into()]),
     )?;
-    let raw = read(&dir.join("export.json"))?;
+    let raw = read(&dir.join("export.json"), protected)?;
     ensure!(hash(&raw) == expected, "release digest mismatch");
     let m: Manifest = wire::decode(&raw)?;
     ensure!(
@@ -297,7 +301,7 @@ fn check(
     exact(&dir.join("records"), &records)?;
     let mut pkg = Package::default();
     for (name, pin) in &m.files {
-        let data = read(&dir.join(name))?;
+        let data = read(&dir.join(name), protected)?;
         ensure!(
             data.len() == pin.length && hash(&data) == pin.sha256,
             "file mismatch"
@@ -389,6 +393,53 @@ fn check(
         raw,
     ))
 }
+fn import_context(entry: &Value) -> Result<&Value> {
+    let d = &entry["decision"];
+    let c = &d["context"];
+    ensure!(
+        d["allowed"] == true
+            && d["action"] == "administer"
+            && d["actor"] == "local"
+            && d["target"] == "*"
+            && c["schema"] == "import/1"
+            && c["namespace"].as_str().is_some_and(valid_id)
+            && c["release"].as_str().is_some_and(crate::catalog::sha),
+        "import not authorized"
+    );
+    Ok(c)
+}
+
+// The receipt commits one verified package. Only the owner repeating the
+// original, independently authenticated import can finish its publication.
+fn finish_import(
+    db: &Store,
+    key: &str,
+    sender: &str,
+    local: &str,
+    expect: &str,
+    release: &str,
+) -> Result<Value> {
+    let entry = db.history.read_access(key)?;
+    let c = import_context(&entry)?;
+    ensure!(
+        c["sender"] == sender && c["manifest_sha"] == expect && c["release"] == release,
+        "different import receipt"
+    );
+    let namespace = c["namespace"].as_str().context("namespace")?;
+    let stage = db.root.join(format!(".import-{namespace}"));
+    let imports = db.root.join("imports");
+    let dest = imports.join(namespace);
+    if fs::symlink_metadata(&stage).is_ok() || stage.try_exists()? {
+        check(&stage, expect, sender, local, true)?;
+        preservation::directory(&imports, true)?;
+        evidence::move_new(&stage, &dest)?;
+    }
+    let mut result = check(&dest, expect, sender, local, true)?.0;
+    result["receipt"] = json!(key);
+    result["namespace"] = json!(namespace);
+    Ok(result)
+}
+
 // Import receipts are deliberately outside the operational database. Match
 // both directions, including receipts issued after an older recovery cut.
 pub(crate) fn verify_imports(s: &Store) -> Result<()> {
@@ -403,19 +454,18 @@ pub(crate) fn verify_imports(s: &Store) -> Result<()> {
         let d = &entry["decision"];
         let c = &d["context"];
         if c["schema"] == "import/1" && d["allowed"] == true {
+            import_context(&entry)?;
             let name = c["namespace"].as_str().context("namespace")?;
             ensure!(
-                d["action"] == "administer"
-                    && d["actor"] == "local"
-                    && valid_id(name)
-                    && namespaces.insert(name.to_owned()),
-                "invalid import receipt"
+                namespaces.insert(name.to_owned()),
+                "duplicate import receipt"
             );
             check(
                 &root.join(name),
                 c["manifest_sha"].as_str().context("manifest")?,
                 c["sender"].as_str().context("sender")?,
                 recipient,
+                true,
             )?;
         }
     }
@@ -434,7 +484,7 @@ impl Action {
         } = self
         {
             ensure!(actor.is_none(), "local_operator_only");
-            return Ok(check(&dir, &expect, &sender, &recipient)?.0);
+            return Ok(check(&dir, &expect, &sender, &recipient, false)?.0);
         }
         let db = Store::for_write(home.context("supply --home")?, false)?.acting(actor)?;
         let checkpoint = db.history.status();
@@ -484,7 +534,6 @@ impl Action {
                 line.push(b'\n');
                 pkg.0.insert("records/run.jsonl".into(), line);
                 if !ids.is_empty() {
-                    db.permit("evaluate", &scope)?;
                     let experiment =
                         ExperimentId::try_from(scope.clone()).map_err(anyhow::Error::msg)?;
                     let mut lines = Vec::new();
@@ -546,7 +595,7 @@ impl Action {
                 ensure!(raw.len() <= wire::LIMIT as usize, "manifest limit");
                 pkg.write(&dir, &raw)?;
                 let sha = hash(&raw);
-                let mut result = check(&dir, &sha, local, &recipient)?.0;
+                let mut result = check(&dir, &sha, local, &recipient, true)?.0;
                 let release = governance::decide(
                     &db.db,
                     &db.history,
@@ -565,13 +614,14 @@ impl Action {
                 sender,
                 origin,
                 release,
+                resume,
             } => {
                 ensure!(actor.is_none(), "local_operator_only");
                 db.permit("administer", "*")?;
                 db.permit("read", "*")?;
                 // The protected sender store is selected independently by the
                 // operator. Neither its location nor its release ID comes from the package.
-                let (_, pkg, raw) = check(&dir, &expect, &sender, local)?;
+                let (_, pkg, raw) = check(&dir, &expect, &sender, local, false)?;
                 let m: Manifest = wire::decode(&raw)?;
                 let proof = crate::recovery::receipt(&origin, &release)?;
                 let d = &proof["decision"];
@@ -587,17 +637,21 @@ impl Action {
                             == json!({"schema":"release/1","recipient":local,"manifest_sha":expect}),
                     "unconfirmed export origin"
                 );
+                if let Some(key) = resume {
+                    return finish_import(&db, &key, &sender, local, &expect, &release);
+                }
+                // Unreceipted scratch is never part of the managed inventory.
+                ensure!(
+                    cfg!(any(windows, target_os = "linux")),
+                    "atomic directory publication unavailable"
+                );
                 let namespace = id();
-                let imports = db.root.join("imports");
-                preservation::directory(&imports, true)?;
-                let dest = imports.join(&namespace);
-                pkg.write(&dest, &raw)?;
-                let mut result = check(&dest, &expect, &sender, local)?.0;
+                let stage = db.root.join(format!(".import-{namespace}"));
+                pkg.write(&stage, &raw)?;
+                check(&stage, &expect, &sender, local, true)?;
                 let receipt=governance::decide(&db.db,&db.history,"local","administer","*",
                   json!({"schema":"import/1","namespace":namespace,"sender":sender,"manifest_sha":expect,"release":release}))?.require()?;
-                result["receipt"] = json!(receipt.digest);
-                result["namespace"] = json!(namespace);
-                Ok(result)
+                finish_import(&db, &receipt.digest, &sender, local, &expect, &release)
             }
             Self::Show { namespace, receipt } => {
                 ensure!(
@@ -607,18 +661,14 @@ impl Action {
                 db.permit("administer", "*")?;
                 db.permit("read", "*")?;
                 let access = db.history.read_access(&receipt)?;
-                let context = &access["decision"]["context"];
-                ensure!(
-                    access["decision"]["allowed"] == true
-                        && context["schema"] == "import/1"
-                        && context["namespace"] == namespace,
-                    "import not authorized"
-                );
+                let context = import_context(&access)?;
+                ensure!(context["namespace"] == namespace, "import not authorized");
                 Ok(check(
                     &db.root.join("imports").join(namespace),
                     context["manifest_sha"].as_str().context("manifest")?,
                     context["sender"].as_str().context("sender")?,
                     local,
+                    true,
                 )?
                 .0)
             }

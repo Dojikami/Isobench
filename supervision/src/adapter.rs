@@ -219,3 +219,28 @@ impl Session {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn unix_adapter_never_reuses_a_process_group() -> Result<()> {
+    // The background worker inherits neither the reply pipe nor stdin.
+    // Even an apparently idle, responsive leader cannot prove it is alone.
+    for script in [
+        "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; read -r line",
+        "echo 0; read -r line",
+    ] {
+        let mut session = Session::start(Path::new("/bin/sh"), &["-c".into(), script.into()])?;
+        let pid = session.receive(Instant::now() + Duration::from_secs(5), || Ok(()))?;
+        if script.starts_with("sleep") {
+            let child = i32::try_from(pid.as_i64().unwrap())?;
+            assert!(child > 1);
+            // SAFETY: read the process group without signalling the child.
+            assert_eq!(unsafe { libc::getpgid(child) }, session.id() as i32);
+        } else {
+            assert_eq!(pid, 0);
+        }
+        assert!(!session.retain(true)?);
+        assert!(session.stop_and_wait());
+    }
+    Ok(())
+}

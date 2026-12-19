@@ -142,7 +142,9 @@ mod host {
             }
         }
         pub(crate) fn reusable(&self) -> bool {
-            true
+            // The process group can confirm emptiness after termination,
+            // but cannot establish that the leader is its only member.
+            false
         }
         pub(super) fn empty(&self) -> bool {
             // SAFETY: signal 0 only checks group existence.

@@ -95,6 +95,7 @@ fn legacy_bytes_and_fingerprints() -> Result<()> {
 
 mod decimal;
 mod metric;
+pub(crate) use metric::{read, verify};
 mod stream;
 pub(crate) use stream::portable_event;
 mod work;
@@ -398,13 +399,4 @@ pub(super) fn summary(s: &Store, e: &ExperimentId) -> Result<Value> {
         "measurements":rows("SELECT * FROM measurements WHERE experiment=? ORDER BY rowid")?,
         "qualifications":rows("SELECT q.evaluation,q.report_sha,q.reviewer,q.revision,q.reviewed_at FROM evaluation_qualifications q JOIN evaluations v ON v.id=q.evaluation WHERE v.experiment=? ORDER BY q.rowid")?}),
     )
-}
-pub(crate) fn read(
-    s: &Store,
-    e: &ExperimentId,
-    id: &str,
-    replay: bool,
-    profile: Option<&Path>,
-) -> Result<Value> {
-    metric::read(s, e, id, replay, profile)
 }

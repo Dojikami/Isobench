@@ -377,12 +377,17 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
     require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
     require(request == dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=False,
                             messages=[dict(role="user", content=prompt)]))
-    if time.monotonic() >= fresh_until:
+    now = time.monotonic()
+    expired = now >= deadline or now >= fresh_until
+    if expired or disconnected.is_set():
         # A positive prevention record is possible only before intent.
         # No new discovery or activation may replace the authorized offer.
         save(root / "prevented", raw)
-        trace("discovery_expired")
-        raise TimeoutError("stale discovery")
+        if expired:
+            trace("lease_expired" if now >= deadline else "discovery_expired")
+            raise TimeoutError("expired before dispatch")
+        trace("disconnected")
+        raise ConnectionAbortedError("disconnected before dispatch")
     save(root / "dispatch_intent", raw)
     # A disconnected client cannot establish whether a submitted POST ran.
     done = threading.Event()

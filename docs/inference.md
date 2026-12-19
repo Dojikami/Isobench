@@ -53,11 +53,14 @@ convey no authority to activate, settle or infer service cessation. An
 abrupt loss can still prevent a final trace write. A trace write error
 does not invalidate a saved reply.
 
-If discovery has expired when activation arrives, a separate `prevented`
-entry can preserve the exact activation before any dispatch intent. Only
-the pinned status path may use this positive evidence to return a request.
-An expiry after intent leaves no such proof. Inspect the original operation
-and use [reconciliation](#reconcile-a-terminal-run).
+Immediately before recording dispatch intent, the chat adapter checks
+the activation lease, discovery freshness and controller connection. On
+known expiry or disconnect it saves the exact activation as `prevented`
+and sends no POST. Only the pinned status path may use this evidence to
+return the request during [reconciliation](#reconcile-a-terminal-run).
+An interruption after intent can leave the request committed even if
+the POST never reached the service. Keep the hold until the original
+operation has independently verified evidence.
 
 
 Use a fresh private installation with the [release builds](../README.md#build).

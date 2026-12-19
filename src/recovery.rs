@@ -190,7 +190,7 @@ fn coverage(s: &Store) -> Result<Value> {
         preservation::measurement_file(&s.root, &key, None)?;
     }
     for (e, key) in pairs("SELECT experiment,id FROM measurements")? {
-        measurement::read(s, &experiment(e)?, &key, false, None)?;
+        measurement::verify(s, &experiment(e)?, &key)?;
     }
     let logs = ids("SELECT operation FROM supervisor_checkpoints")?
         .into_iter()
@@ -202,6 +202,9 @@ fn coverage(s: &Store) -> Result<Value> {
         preservation::directory(&dir, false)?;
         for f in fs::read_dir(dir)? {
             let f = f?;
+            if evidence::staging(&f)? {
+                continue;
+            }
             ensure!(f.file_type()?.is_file(), "unexpected supervisor entry");
             seen.insert(f.file_name().to_string_lossy().into_owned());
         }
@@ -234,12 +237,6 @@ fn coverage(s: &Store) -> Result<Value> {
 fn authorize(s: &Store, dir: &Path) -> Result<()> {
     s.permit_backup(dir)?;
     s.permit("integrity", "*")?;
-    for e in
-        s.db.prepare("SELECT id FROM experiments")?
-            .query_map([], |r| r.get::<_, String>(0))?
-    {
-        s.permit("evaluate", &e?)?;
-    }
     Ok(())
 }
 fn stage(home: &Path, root: &Path, lock: &File) -> Result<Store> {

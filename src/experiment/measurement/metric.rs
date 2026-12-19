@@ -276,23 +276,44 @@ pub(super) fn compute(
     })
 }
 
-pub(super) fn read(
+enum Purpose<'a> {
+    Integrity,
+    Read,
+    Replay(Option<&'a Path>),
+}
+
+/// Recovery already requires installation backup, integrity and scoped
+/// read/export authority. Verify every reference without returning the cut.
+pub(crate) fn verify(s: &Store, e: &ExperimentId, id: &str) -> Result<()> {
+    inspect(s, e, id, Purpose::Integrity).map(drop)
+}
+
+pub(crate) fn read(
     s: &Store,
     e: &ExperimentId,
     id: &str,
     replay: bool,
     profile: Option<&Path>,
 ) -> Result<Value> {
+    let purpose = if replay {
+        Purpose::Replay(profile)
+    } else {
+        Purpose::Read
+    };
+    inspect(s, e, id, purpose)
+}
+
+fn inspect(s: &Store, e: &ExperimentId, id: &str, purpose: Purpose<'_>) -> Result<Value> {
     let (name, rev, inputs, artifact): (String, u32, String, String) = s.db.query_row(
         "SELECT name,revision,inputs,artifact FROM measurements WHERE id=? AND experiment=?",
         params![id, e.as_str()],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let m = load(&s.db, e.as_str(), &name, rev)?;
-    if m.work.is_some() {
+    if m.work.is_some() && !matches!(purpose, Purpose::Integrity) {
         s.permit("evaluate", e.as_str())?;
     }
-    if replay {
+    if matches!(purpose, Purpose::Replay(_)) {
         s.permit("administer", e.as_str())?;
     }
     let mut result = super::expand(&measurement_file(&s.root, &artifact, None)?, |sha| {
@@ -302,10 +323,11 @@ pub(super) fn read(
     ensure!(
         digest(input)? == inputs
             && input["definition_sha"] == digest(&m)?
+            && input["data"]["reports"].is_object() == m.work.is_some()
             && input["experiment"] == e.as_str(),
         "measurement binding mismatch"
     );
-    if replay {
+    if let Purpose::Replay(profile) = purpose {
         ensure!(
             reduce(s, e, &m, input, profile)? == result["output"],
             "reduction changed"
@@ -329,7 +351,7 @@ pub(super) fn read(
     }
     result["coverage_changed_since_cutoff"] = json!(changed);
     result["artifact"] = json!(artifact);
-    result["replayed"] = json!(replay);
+    result["replayed"] = json!(matches!(purpose, Purpose::Replay(_)));
     Ok(result)
 }
 fn array(v: &Value) -> Result<&[Value]> {

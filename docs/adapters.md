@@ -89,7 +89,14 @@ replaced before the next offer. No write failure authorizes resending it.
 A Windows launcher with a surviving helper has multiple job members. The
 supervisor stops the tree after receipt and starts a fresh command for the
 next call. Keep this behavior even if the launcher would prefer a persistent
-transport. On Unix the local process group has different containment limits.
+transport.
+
+On Unix every call starts a fresh adapter. A process group can confirm
+that no members remain after termination, but cannot prove a live adapter
+is its only member. Even with `persistent` enabled, the supervisor stops
+the group after the reply and requires confirmed termination. Session
+negotiation and HTTP reuse within a call remain available. Helpers that
+leave the group require independent containment and cessation checks.
 Physical service cessation always requires separate evidence.
 
 Inspect `adapter_session` in direct `received` or child `call_intent`

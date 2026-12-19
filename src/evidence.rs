@@ -34,24 +34,39 @@ pub(super) fn publish_large(path: &Path, data: &[u8]) -> Result<()> {
 // Temporary names never confer authority. A process exit before the
 // no-replace operation may leave a regular staging file for offline cleanup.
 pub fn staging(item: &fs::DirEntry) -> Result<bool> {
-    Ok(item.file_type()?.is_file()
-        && item
-            .file_name()
-            .to_str()
-            .and_then(|s| s.strip_prefix(".stage-"))
-            .is_some_and(|tail| {
-                tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
-            }))
+    let reserved = item
+        .file_name()
+        .to_str()
+        .and_then(|s| s.strip_prefix(".stage-"))
+        .is_some_and(|tail| tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if reserved {
+        ensure!(item.file_type()?.is_file(), "invalid staging entry");
+        let (file, _) = open_file(&item.path(), u64::MAX, false)?;
+        crate::preservation::single(&file)?;
+    }
+    Ok(reserved)
 }
 
 pub fn protected(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("missing checkpoint directory")?;
+    publish_from(dir, path, data, true)
+}
+
+pub(super) fn publish_from(dir: &Path, path: &Path, data: &[u8], readonly: bool) -> Result<()> {
     let tmp = dir.join(format!(".stage-{}", &crate::storage::id()[..16]));
-    let mut file = File::create_new(&tmp)?;
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&tmp)?;
     file.write_all(data)?;
-    let mut permissions = file.metadata()?.permissions();
-    permissions.set_readonly(true);
-    file.set_permissions(permissions)?;
+    if readonly {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions)?;
+    }
     file.sync_all()?;
     drop(file);
     #[cfg(test)]
@@ -60,12 +75,17 @@ pub fn protected(path: &Path, data: &[u8]) -> Result<()> {
     } else if path.file_stem().is_some_and(|s| s.len() == 20) {
         crate::integrity::interrupt("staged_checkpoint");
     }
+    move_new(&tmp, path)
+}
+
+/// Publish a synced file or a verified directory without replacing a survivor.
+pub(super) fn move_new(tmp: &Path, path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let (from, to) = (wide(&tmp), wide(path));
+        let (from, to) = (wide(tmp), wide(path));
         // SAFETY: both NUL-terminated buffers remain live through the call.
         // No REPLACE_EXISTING flag. tempfile persist resets Windows readonly.
         if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
@@ -74,9 +94,41 @@ pub fn protected(path: &Path, data: &[u8]) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        fs::hard_link(&tmp, path)?;
-        fs::remove_file(tmp)?;
-        File::open(dir)?.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            // A link/unlink pair can strand two names for protected evidence.
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let from = CString::new(tmp.as_os_str().as_bytes())?;
+            let to = CString::new(path.as_os_str().as_bytes())?;
+            // Some Linux C libraries do not export a renameat2 wrapper.
+            // SAFETY: both path buffers remain valid until the syscall returns.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            ensure!(!tmp.is_dir(), "atomic directory publication unavailable");
+            fs::hard_link(tmp, path)?;
+            fs::remove_file(tmp)?;
+        }
+        let parent = path.parent().context("no publication directory")?;
+        File::open(parent)?.sync_all()?;
+        if let Some(src) = tmp.parent()
+            && src != parent
+        {
+            File::open(src)?.sync_all()?;
+        }
     }
     Ok(())
 }
