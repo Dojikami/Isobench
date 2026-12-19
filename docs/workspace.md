@@ -1,0 +1,160 @@
+# Governed workspace sessions
+
+An operator selects a session runtime in the installation. The workload
+declares the interface it needs. A single represented agent can edit one
+UTF-8 file and request inference or a tool in any order. The controller
+requires at least one observed generation before accepting the file.
+[The example](../examples/workspace/definitions.json) uses a development
+database. Its protected reference checks exact bytes including the final LF.
+
+## Decision and trust boundary
+
+Prime Agent 0.10.7 supplies the actual agent loop, persistent Python kernel
+and context within a session. The [adapter](../adapters/prime.py) translates
+between its local streaming provider and Isobench's bounded text interface.
+The [second runtime](../tests/fixture/session_runtime.py) uses a different
+strategy and the same interface. Neither is linked into the controller.
+
+| Concern | Decision |
+| --- | --- |
+| Calls and retries | Use a single offline CLI process, a fresh home, an internal loopback provider and a serial pipe. Disable provider retries, automatic compaction, session persistence, skill loading and context files. Count every forwarded invocation, including an unexpected one. A failed exchange ends the session. |
+| Memory and tools | Prime retains its own cell state. The adapter projects instructions and completed cell history up to the configured prompt byte ceiling. Excess context fails closed. Local computation and editing are sandbox activity. Only the separately admitted external tool is charged as an invocation. |
+| Identity and authority | Actor Management supplies the represented identity. The supervisor binds the protected channel to its owner, assignment and revision. It creates child operations and reserves funds before forwarding. Runtime claims cannot select an actor, service, model, budget or assessment. |
+| Isolation and stop | Treat the whole runtime image, kernel and internal endpoint as untrusted. The trusted guest broker runs outside the container. It checks the engine and image, controls the writable mount and can kill the container. An independent environment deadline covers broker or transport loss. |
+| Packaging | Pin the upstream Linux release, its license and notices, kernel dependencies, Python base and adapter in a private offline image. Prime's MIT license and third-party licenses travel with the image. No upstream fork is required. Repeat the adapter checks on every upgrade. |
+| Evidence | Supervisor observations and receipts establish calls. Only the broker reads the file after clean exit. Assessment runs in separate restricted method invocations. An independent Python reader verifies the export. Runtime progress and summaries confer no authority. |
+
+## Check locally
+
+Build the [release and methods](../README.md#build). Run the synthetic
+fixtures in a disposable test location with hard-link support.
+
+```sh
+python -I -B -m unittest discover -s tests -p 'test_workspace*.py' -v
+python -I -B tools/check_prime.py --prime /absolute/prime-agent --kernel /absolute/kernel/bin/python
+```
+
+The first command uses a local process fixture by default. It exercises
+the broker and supervisor with known inputs. It provides no OS isolation.
+The second uses the real CLI and scripted replies. Run it only with
+external containment, offline dependencies and loopback available.
+For the unchanged-controller comparison set both `ISOBENCH_PRIME` and
+`ISOBENCH_KERNEL` to those absolute executable paths before discovery.
+Never attach a live model to these fixtures.
+
+For the optional Linux container tests set `ISOBENCH_LINUX_IMAGE` to
+the local 64-character image ID without its prefix. The test fixture
+requires the local `desktop-linux` Docker context, creates containers by
+ID with no external network and removes only its own test containers.
+It uses Docker Desktop in place of the operational rootless daemon.
+The tests exercise real edits, a blocked kernel, refusal, network and
+mount restrictions, a hidden reference sentinel and sealed readback.
+A passing fixture cannot qualify a deployment.
+
+## Install and run
+
+1. Build a private Linux image from verified inputs. Install the Prime
+   archive with its companion files, the runtime shim, skill packages and
+   kernel dependencies offline. Check the interpreter can start the kernel
+   without fetching packages. Include `prime.py` read-only. Set the
+   entrypoint to `python -I -B /opt/prime.py /opt/prime/prime-agent /opt/kernel/bin/python`
+   using absolute executable paths. Use no declared volumes, credentials,
+   user profiles, external listeners or resident sessions. Verify the archive
+   checksum and the loaded image identity separately on the target engine.
+2. Bind `workspace.1` with `method_workspace.wasm` and `--checker-key`.
+   Save the method-only profile for offline checks. In a separate private
+   installation configure the [represented agent, engine and tool](agents.md#bind-a-private-deployment).
+   Use the matching definitions from `examples/workspace`. Set both
+   adapters to single use. The example uses `examples/repair/query.py`.
+3. Configure the [disposable launcher](agents.md#disposable-instances),
+   a pinned [observer](preservation.md#verify-retirement-of-a-workspace-session)
+   and the following top-level selection, replacing the image placeholder.
+   Bind `workload.harness` to the local copy of
+   [session.py](../adapters/session.py), `bridge` to the trusted transport
+   implementation and dependencies to the files that implement it.
+
+```json
+{
+  "session": {
+    "schema": "agent.session/1",
+    "runtime": "prime-agent",
+    "image_sha": "REPLACE_WITH_LOADED_IMAGE_ID",
+    "context_bytes": 32768
+  }
+}
+```
+
+4. Use a fresh private home and separate checkpoints. Register
+   `definitions.json`, plan with `preview.json --key key.json` and start
+   with the returned fingerprint. The `edit@1` workload requires
+   `session` with contract `agent.session/1` and input `workspace/1`.
+   Provision includes this operation only for a session installation.
+   Changing runtime requires a fresh plan. Keep the workload, environment
+   inventory and method unchanged when testing substitution.
+5. For an authorized assignment, bind one fresh instance and resume once
+   as the represented agent. Use `experiment show EXP` to check progress,
+   calls and commitments. After a verified handoff resume separately with
+   evaluation authority. Export with `--include-protected` only to an
+   approved private destination. Compare `check EXPORT --expect SEAL`
+   with `python -I -B tools/audit_method.py EXPORT --expect SEAL` using
+   the controller's independent record digest. The Python audit checks
+   file capture and judgment. It does not certify runtime behavior.
+6. Verify the full export or independently establish preactivation refusal.
+   Check the ledger, service journals and any ambiguous effects. Follow
+   the [attended retirement procedure](preservation.md#verify-retirement-of-a-workspace-session).
+   A retry requires a new run and a distinct instance. Never retry generation
+   automatically or release capacity from runtime exit alone.
+
+### Operator launcher contract
+
+The supervisor appends run, parent operation and instance digest to the
+installed command. The launcher authenticates the transport and verifies
+the exact instance, ownership, environment and staged bytes against its
+independent receipt. Inside that disposable guest it runs the pinned
+broker in a fresh protected working directory with an absolute path to
+that receipt. Supply `run`, `operation`, `instance_sha`, `environment_sha`,
+`executor` (the method digest) and `images` (allowed loaded image IDs).
+Keep the receipt, container ID, service journals and daemon socket outside
+the workspace. The broker relies on the operator for those bindings.
+
+Use a dedicated rootless engine, a trusted command search path, an
+independent storage quota, bounded lifetime and external reaper. The
+broker requires a read-only root, private writable temporary storage,
+one workspace mount, no network beyond loopback, dropped capabilities,
+no privilege escalation, 128 processes, two CPUs and 1 GiB of memory.
+Verify effective resource limits independently, including cgroup support.
+Verify empty inventory and use one owned disposable guest at a time.
+Keep credentials and assessment inputs off the runtime filesystem.
+
+The supervisor sends `workspace.open/1` containing `session`. Before
+activation the broker must return `workload.ready/3` with the version 2
+identity fields, harness digest and `session_sha`. Hash compact UTF-8 JSON
+in the field order shown above. Activation sends `workspace.start/1` with
+`initial` and `start`. Only the latter reaches runtime stdin. A preparation
+failure retains the instance hold. A journal created during an interrupted
+acceptance with no committed checkpoint still blocks backup. Preserve it
+for investigation. Do not delete it to force recovery.
+
+### Runtime exchange
+
+Use newline-delimited UTF-8 JSON objects under 1 MiB. Unknown fields,
+duplicate keys, unsupported actions and out-of-order calls are rejected.
+
+| Frame | Data and effect |
+| --- | --- |
+| `agent.start/1` | `instructions` up to 8,192 bytes, `file` (a single relative name), `model`, `limit` in generated tokens, `context_bytes` and `tool`. The file is seeded with at most 32,768 bytes. |
+| `agent.progress/1` | `phase` is working, editing or checking. At most 32 notices. Batch them into the next witnessed reservation or finish with the supervisor receive time. A crash can lose pending reports. |
+| `agent.invoke/1` | `seq` starts at 1 across both actions. Send `action` of inference or tool and a nonempty `body` of at most 32,768 bytes. Only one call may be pending. The supervisor also enforces the configured inference prompt bound. |
+| `agent.result/1` | Matching `seq`, `action` and verified text `result`. A failed or uncertain call stops the trajectory. |
+| `agent.stop/1` or EOF | Stop immediately. The supervisor can close the transport and the broker can kill the runtime independently. Verify remote cessation separately. |
+| `agent.done/1` | No payload. Exit successfully and close stdout. Extra data, missing files, links, non-UTF-8 or oversized output invalidate the attempt. |
+
+Only the broker emits `workspace.handoff/1` with the operation, next
+sequence, file, contents and SHA-256. The supervisor checks these against
+the assignment and constructs the submission. The controller seals the
+bytes and adds its own observed events. It never imports runtime code or
+a runtime-supplied verdict. Service deadlines and the existing 64-call,
+ten-second turn and five-minute assignment bounds apply. Progress cannot
+extend them. Contact loss, revoked grants and blocked handoffs fail closed.
+The installation must enforce exclusive access independently of these
+protocol checks.

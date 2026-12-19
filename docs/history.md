@@ -45,6 +45,23 @@ A missing input stays missing.
 | milestone-16-completion.1 | Version 0.16.4, schema 1401. Forward recovery after loss and explicit offline ownership transition. |
 | milestone-17.1 | Schema 1700. Scoped qualification comparison and complete historical impact links. |
 | milestone-18-rc.1 | Version 0.18.0, schema 1700. Direct streams, linked observation windows and original operating ranges. |
+| milestone-18.1 | Version 0.18.1, schema 1700. Targeted offers, version 2 operating ranges, checkpointed direct refusals and offline liveness rules. |
+
+## Moving from 0.18.1 to 0.19.0
+
+Use a fresh installation and independent checkpoints for a new session.
+The schema remains 1700. Exclude older writers. Old definitions and
+allocations omit the optional session fields and retain the earlier
+workload handshake and observer rules. Do not add a session pin to an old
+plan or upgrade an old cessation report. Existing results, refusals,
+commitments and recovery sets remain bound to their original evidence.
+
+Keep the original controller, dependencies, approved access and lifecycle
+records. Resolve pending work under that installation before a separately
+authorized transition. Verify offline readback on copies. Rebuild, pin and
+rehearse a fresh [recovery set](recovery.md) with the exact new binary
+before relying on it. Requalify the environment, image, broker, provider,
+tool and observer together before operational use.
 
 ## Moving from 0.18.0 to 0.18.1
 

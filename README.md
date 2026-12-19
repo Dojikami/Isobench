@@ -49,6 +49,12 @@ one service call at a time.
 Use the [integrated qualification procedure](docs/qualification.md) to check
 the deployment and investigate positions that remain held after completion.
 
+**[Workspace sessions](docs/workspace.md)** Run Prime Agent inside the workload
+environment under a represented agent identity. Select a runtime image
+independently of the workload. The supervisor governs inference and tool
+calls. A separate broker collects the file after exit. Verify the sealed
+bytes and retirement evidence outside the runtime.
+
 **[Governed agent execution](docs/agents.md)** A registered
 workload can alternate model and tool calls under one represented agent.
 The controller activates a bounded assignment before the first turn.
@@ -98,7 +104,7 @@ Use Python 3.11+ for the SQLite worker and agent tests.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --release --locked -p isobench
-cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table -p method-chat -p method-repair
+cargo build --release --locked --target wasm32-unknown-unknown -p method-classification -p method-table -p method-chat -p method-repair -p method-workspace
 ```
 
 ## Choose a workflow

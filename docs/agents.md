@@ -1,5 +1,9 @@
 # Governed single-agent execution
 
+For a workspace-capable runtime, use the [versioned session interface](workspace.md).
+The bounded executor example below shares its authorization, accounting
+and recovery path with workspace sessions.
+
 Each agent trajectory issues its calls in order. Separate trajectories can overlap. The
 [executor module](../methods/repair/src/lib.rs) owns the prompt, action
 grammar, context selection and stopping rule. The

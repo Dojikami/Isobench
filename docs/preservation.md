@@ -165,3 +165,64 @@ for review. A missing or invalid cessation report also leaves the holds in
 place. Service effects, charges and credential retirement require their own
 evidence. An `original_controller_required` error means the binary differs
 from the one bound at dispatch. Resume with the original installation.
+
+### Verify retirement of a workspace session
+
+For a disposable execution with a pinned agent session, bind the independent
+observer before planning. Use `execution.status/2` with the same identity
+fields as [execution status](agents.md#check-delegated-authority-and-parent-cessation).
+The controller withholds its authorization digest and deployment pins.
+The observer must obtain them from protected records. The reply uses
+`execution.ceased/2`, the usual cessation fields including `instance_sha`,
+and a `retirement` object.
+
+| Field | What the independent observer must establish |
+| --- | --- |
+| `authorization` | The original authorization digest presented before teardown, matching this run, operation, instance and preserved record or rejection |
+| `environment_sha`, `session_sha` | The environment and runtime bindings verified at deployment |
+| `inventory_sha` | The SHA-256 of the independently verified retained inventory |
+| `disposed`, `credentials_retired` | Positive boolean confirmations of disposal of this instance and retirement of its credentials |
+
+The controller checks these fields and the authorization against its own
+record. The reconciliation receipt includes the accepted proof. The ledger
+binds the single-use source digest and full report digest to the execution.
+If cessation is established without prior authorization, omit `retirement`
+and report the disappearance. For uncertain status return
+`execution.unknown/2`. A version 1 report cannot release a workspace guest.
+Existing method execution and independent assessment keep version 1.
+
+#### Use the offline observer
+
+Pin [retirement.py](../adapters/retirement.py), [chat.py](../adapters/chat.py)
+beside it and the Python interpreter. Pass `-I -B`, the absolute observer
+script path, then two absolute, disjoint directories for lifecycle records
+and retained evidence. Restrict both to independent trusted control.
+The workload must have no access. Keep the lifecycle records independently
+protected from the archive writer and the operator disposing of the guest.
+
+1. Obtain the retirement decision against the protected sibling export
+   as above. Retain an independent copy of that export under
+   `<retained>/<instance_sha>/export/`. For rejected work omit
+   `export/`. Save the complete returned JSON as `authorization.json`
+   alongside `export/`. Under `evidence/` retain the supervisor and service
+   journals, deployment checks and required diagnostic evidence. Verify
+   origin, coverage and the decision independently **before disposal**.
+2. Freeze the retained directory. Inventory all regular files there by
+   relative name using forward slashes and lowercase SHA-256 of the exact
+   bytes. Hash the UTF-8 JSON object sorted by key with no whitespace.
+   Keep this digest independently. The reader allows three directory
+   levels below the instance, 4,096 files, 4 MiB each and 128 MiB total.
+   Use simple ASCII names and no links or empty directories.
+3. After independent cessation and cleanup checks, the lifecycle authority
+   records the complete `execution.ceased/2` response except `source_sha`
+   as `<control>/<instance_sha>.json`. The observer hashes that file for
+   `source_sha`. It rechecks the inventory, the original authorization
+   and, for successful exports, the record, manifest receipt and objects.
+4. Reconcile the execution operation. A mismatch leaves capacity held.
+   Verify the released positions and any independent service obligations.
+
+This reader checks the supplied protected records. Deployment qualification
+must establish source independence, physical cessation, credential retirement
+and completeness of the retained evidence. The example returns unknown for
+service effects and other execution types. If the deployment requires those
+reports, pin a qualified status router covering them before planning.
