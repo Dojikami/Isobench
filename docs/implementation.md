@@ -482,6 +482,19 @@ The corresponding allocation stays committed.
 
 ### Journal acknowledgements
 
+For a standalone chat offer, the supervisor can close discovery with
+`received` followed by `refused` before activation. The writer checks
+the owner, allocation, offer and terminal digest against that exact
+two-frame journal. A refusal has no activation challenge and permits
+no continuation. Its checkpoint covers evidence only. Always inspect
+the actual allocation and operation when determining settlement.
+
+An interrupted exchange can still leave an unaccounted journal, including
+a lone `received` frame from an older controller. Preserve the entire
+installation and independent checkpoints. A verified backup requires
+complete coverage. Never add a missing event or erase a journal to make
+backup succeed.
+
 Stop the resident controller and reconcile any busy runs first. As the
 installation owner, with the original checkpoint configuration, run
 

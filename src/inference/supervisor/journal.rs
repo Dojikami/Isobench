@@ -178,7 +178,8 @@ fn verify(root: &Path, op: &str, n: u32, head: &str) -> Result<Vec<Value>> {
     let mut src = journal(root, op)?;
     let entries = prefix(&mut src, op, n, head, None)?;
     ensure!(
-        n < 4 || src.read(&mut [0u8])? == 0,
+        (n < 4 && entries.last().is_none_or(|v| v["event"] != "refused"))
+            || src.read(&mut [0u8])? == 0,
         "supervisor checkpoint mismatch"
     );
     Ok(entries)
@@ -355,6 +356,40 @@ pub struct Checkpoint {
     pub(crate) head: String,
 }
 impl Checkpoint {
+    // Separate from acceptance. Only the exact owner's terminal refusal
+    // can cover this journal, and it can never supply an activation cursor.
+    pub(in crate::inference) fn record_refusal(
+        store: &mut Store,
+        op: &str,
+        reply: &Value,
+        offer: &str,
+        owner: &Owner,
+        allocation: &Allocation,
+    ) -> Result<()> {
+        let head = reply["head"].as_str().context("missing refusal head")?;
+        let entries = verify(&store.root, op, 2, head)?;
+        let first = &entries[0];
+        ensure!(
+            reply["sequence"] == 2
+                && reply["value"] == refusal(offer)
+                && first["event"] == "received"
+                && first["data"]["offer"] == offer
+                && first["data"]["owner"] == json!(owner)
+                && first["data"]["allocation"] == json!(allocation)
+                && entries[1]["event"] == "refused"
+                && entries[1]["data"] == json!({"digest": digest(&reply["value"])?}),
+            "invalid supervision refusal"
+        );
+        let tx = store.db.transaction_with_behavior(Immediate)?;
+        Self {
+            seq: 2,
+            head: head.to_owned(),
+        }
+        .commit(&tx, op)?;
+        store.history.commit(tx, "supervision.refused")?;
+        Ok(())
+    }
+
     pub fn read(
         store: &Store,
         op: &str,

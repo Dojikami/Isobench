@@ -72,7 +72,9 @@ impl Prefix {
                 canonical(&v)? == raw
                     && match seq {
                         1 => event == "received",
-                        2 => event == "accepted" && head == self.head,
+                        2 =>
+                            head == self.head
+                                && (event == "accepted" || (event == "refused" && tail.is_empty())),
                         3 => event == "dispatch_intent",
                         4 => match event {
                             "stop" => v["data"] == json!({"cessation":"unconfirmed"}),

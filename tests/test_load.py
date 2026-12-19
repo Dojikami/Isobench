@@ -220,6 +220,48 @@ class Operating(Fixture):
                          prevented=1, uncertain_dispatch=0, sealed_responses=0, quality_passes=0))
         self.assertEqual([r["dispatch"] for r in point["requests"]], ["prevented", "no_offer", "no_offer"])
 
+    def test_refused_discovery_is_recoverable_without_activation(self):
+        import test_recovery as recovery
+        import test_replay as replay
+        from test_adapters import frames
+        self.binding["inference"]["timeout_ms"] = 1000
+        self.begin(2)
+        self.server.accept.clear()
+        self.assertNotEqual(self.driver().returncode, 0)
+        self.server.accept.set()
+        self.assertEqual(self.server.paths, ["/v1/models"] * 2)
+        self.stop()
+        self.cmd = self.offline
+        initial = self.show()
+        call, = initial["inference_calls"]
+        self.assertEqual(call["allocation"], "returned")
+        self.assertIsNone(call["offer_sha"])
+        self.assertEqual(initial["inference_budget"]["consumed"], 0)
+        self.assertFalse(initial["unresolved_operations"])
+        recovery.backup(self.cli, self.root / "unacknowledged")
+        op = call["operation"]
+        self.assertEqual([f["event"] for f in frames(self.home, op)], ["received", "refused"])
+        self.assertEqual(self.cli("integrity", "--acknowledge-journals")["count"], 1)
+        self.assertEqual(self.cli("integrity", "--journal-backup", self.root / "copy")["count"], 1)
+        before = self.show()
+        checkpoint, = before["supervisor_checkpoints"]
+        self.assertEqual((checkpoint["operation"], checkpoint["seq"]), (op, 2))
+        self.assertEqual(checkpoint["processed"]["prefix"], checkpoint["recoverable"]["prefix"])
+        self.assertEqual(checkpoint["processed"]["prefix"]["head"], checkpoint["head"])
+        log = self.home / "supervisor" / (op + ".log")
+        raw = log.read_bytes()
+        log.write_bytes(raw + b"extra")
+        self.cli("recovery", "backup", self.root / "bad", "--rpo-seconds", "3600",
+                 "--rto-seconds", "120", error="supervisor checkpoint mismatch")
+        log.write_bytes(raw)
+        backup = recovery.backup(self.cli, self.root / "set")
+        replay.lose_database(self.home, "records", "supervisor")
+        restored = self.cli(*recovery.review(self.cli, backup))
+        self.assertFalse(restored["dispatch"])
+        self.assertEqual(self.show(), before)
+        self.assertFalse(self.server.requests)
+        self.cli("integrity")
+
     def test_shared_direct_scheduling(self):
         self.binding["admission"] = dict(location="fixture", inference=dict(positions=2, sharing="fixture"))
         self.begin(2, concurrency=2, pattern="waves")

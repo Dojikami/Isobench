@@ -415,6 +415,10 @@ fn contact(input: &mpsc::Receiver<Value>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn refusal(offer: &str) -> Value {
+    json!({"schema":"supervision.refused/1","offer_sha":offer})
+}
+
 pub fn run() -> Result<()> {
     let input = control();
     let mut channels = Channels::default();
@@ -488,12 +492,20 @@ pub fn run() -> Result<()> {
             "requests":b.count("requests"),"calls":b.count("calls"),"adapter_pid":adapter.id(),"supervisor_pid":std::process::id()}))?;
         let check = || contact(&input);
         let offered = Instant::now();
-        adapter.send_checked(offer, deadline, check)?;
-        let accepted = adapter.receive(deadline, check)?;
-        ensure!(
-            accepted["offer_sha"] == sha && accepted["schema"] == format!("{protocol}.accept/1"),
-            "invalid acceptance"
-        );
+        let accepted = adapter
+            .send_checked(offer, deadline, check)
+            .and_then(|_| adapter.receive(deadline, check));
+        let accepted = match accepted {
+            Ok(value) if accepted_challenge(&value, &sha).is_some() => value,
+            _ => {
+                // Seal a normal discovery refusal before leaving. No activation
+                // can follow on this channel, even with a late adapter reply.
+                let value = refusal(&sha);
+                journal.append("refused", json!({"digest":digest(&value)?}))?;
+                journal.reply(value)?;
+                return Ok(());
+            }
+        };
         let started = Instant::now();
         journal.append(
             "accepted",

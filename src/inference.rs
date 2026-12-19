@@ -205,6 +205,16 @@ pub(crate) fn allowed(store: &Store, op: &str, active: bool) -> Result<bool> {
     )?)
 }
 
+// A malformed acceptance cannot supply an activation challenge.
+fn accepted_challenge<'a>(value: &'a Value, offer: &str) -> Option<&'a str> {
+    let challenge = value["challenge"].as_str()?;
+    (crate::valid_id(challenge)
+        && value["schema"] == "chat.accept/1"
+        && value["offer_sha"] == offer
+        && value.as_object()?.len() == 3)
+        .then_some(challenge)
+}
+
 async fn receive(
     writer: &Writer<'_>,
     session: &mut Session,
@@ -591,17 +601,17 @@ async fn dispatch(
         let Ok(accepted) = reply else {
             return fail(Failure::Unavailable);
         };
+        if accepted["value"]["schema"] == "supervision.refused/1" {
+            supervisor::Checkpoint::record_refusal(store, op, &accepted, &sha, &owner, allocation)?;
+            return fail(Failure::Unavailable);
+        }
         let Ok((cursor, accepted)) = supervisor::Checkpoint::read(store, op, accepted, 2, &sha)
         else {
             return fail(Failure::Unavailable);
         };
-        let challenge = accepted["challenge"].as_str().unwrap_or_default();
-        if !crate::valid_id(challenge)
-            || accepted
-                != json!({"schema":format!("{protocol}.accept/1"),"offer_sha":sha,"challenge":challenge})
-        {
+        let Some(challenge) = accepted_challenge(&accepted, &sha) else {
             return fail(Failure::Unavailable);
-        }
+        };
         if let Some(s) = &r.definition.selection
             && s.current(install, &r.definition).is_err()
         {
