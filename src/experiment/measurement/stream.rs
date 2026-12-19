@@ -13,6 +13,8 @@ pub(super) struct Source {
     pub kinds: BTreeMap<String, Option<Format>>,
     pub accuracy_ns: String,
     pub capture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) action: Option<String>,
     pub qualification: Option<Proof>,
     previous: Option<String>,
     break_reason: Option<String>,
@@ -39,6 +41,7 @@ impl Source {
             };
             ensure!(
                 self.run.is_some()
+                    && (self.action.as_deref() != Some("tool") || field == "service_us")
                     && self.collector == "local"
                     && self.clock == "sequence"
                     && self.accuracy_ns == "0"
@@ -54,6 +57,12 @@ impl Source {
             ensure!(
                 integer(&self.accuracy_ns)? > 0 && self.clock != "sequence",
                 "missing clock accuracy"
+            );
+        }
+        if let Some(action) = &self.action {
+            ensure!(
+                matches!(action.as_str(), "inference" | "tool") && self.resource.is_none(),
+                "invalid service action"
             );
         }
         if let Some(run) = &self.run {
@@ -111,18 +120,56 @@ pub(super) fn capture(s: &Store, e: &str, src: &Source) -> Result<String> {
     ensure!(manifest["experiment"] == e, "capture scope");
     let events = &r.submission().context("missing submission")?.0.events;
     let mut data = String::new();
+    let mut selected = 0;
     for (i, ev) in events.iter().enumerate() {
         let pin = &manifest["observations"][i];
         ensure!(
             pin["scope"] == "supervisor" && pin["sha256"] == digest(ev)?,
             "untrusted capture"
         );
-        let amount = ev.data[field]
+        let mut reading = &ev.data;
+        let mut sequence = ev.seq;
+        if let Some(wanted) = &src.action {
+            // Direct generation uses the executor operation. In trajectories
+            // only inference has a provider receipt nested inside the event.
+            let action = match ev.data["schema"].as_str() {
+                Some("chat.observation/1") => "inference",
+                Some("agent.observation/1") if ev.data["action"] == "tool" => "tool",
+                Some("agent.observation/1") if ev.data["action"] == "inference" => {
+                    let nested = &ev.data["inference"];
+                    ensure!(
+                        nested["schema"] == "chat.observation/1"
+                            && ["operation", "offer_sha", "parameters_sha"]
+                                .iter()
+                                .all(|k| nested[*k] == ev.data[*k])
+                            && nested["elapsed_us"] == ev.data["service_us"],
+                        "unbound inference capture"
+                    );
+                    if field != "service_us" {
+                        reading = nested;
+                    }
+                    "inference"
+                }
+                _ => bail!("unsupported service capture"),
+            };
+            if action != wanted {
+                continue;
+            }
+            // No artificial gaps for excluded operations. Pin the original
+            // sequence and digest beside the new stream position.
+            selected += 1;
+            sequence = selected;
+        }
+        let amount = reading[field]
             .as_u64()
             .context("unavailable capture field")?;
-        let row = json!({"schema":"observation/1","source":src.id,"seq":ev.seq.to_string(),
+        let mut row = json!({"schema":"observation/1","source":src.id,"seq":sequence.to_string(),
             "clock":"sequence","run":run,"operation":ev.data["operation"],"event":field,
             "value":amount.to_string(),"unit":src.kinds[field].as_ref().unwrap().unit,"capture_sha":pin["sha256"]});
+        if src.action.is_some() {
+            row["request"] = ev.data["parameters_sha"].clone();
+            row["capture_seq"] = json!(ev.seq.to_string());
+        }
         data.push_str(&serde_json::to_string(&row)?);
         data.push('\n');
     }
@@ -165,6 +212,8 @@ pub(super) struct Event {
     clock: String,
     t_ns: Option<String>,
     capture_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_seq: Option<String>,
     event: String,
     run: Option<String>,
     operation: Option<String>,
@@ -176,6 +225,10 @@ pub(super) struct Event {
 impl Event {
     fn validate(&self, db: &Connection, e: &str, src: &Source) -> Result<i64> {
         let n = seq(&self.seq)?;
+        ensure!(
+            self.capture_seq.is_some() == (src.capture.is_some() && src.action.is_some()),
+            "unbound capture sequence"
+        );
         if src.capture.is_some() {
             ensure!(
                 self.t_ns.is_none() && self.capture_sha.as_deref().is_some_and(crate::catalog::sha),
@@ -216,8 +269,14 @@ impl Event {
             let run = self.run.as_deref().context("run required")?;
             ensure!(self.resource.is_none() && src.run.as_deref().is_none_or(|id|id==run)
                 && db.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN activities a ON a.id=o.activity
-                    WHERE a.experiment=? AND o.id=? AND o.run=? AND (?4 IS NULL OR ?4=o.request_sha OR ?4=o.id))",
-                    params![e,op,run,self.request],|r|r.get::<_,bool>(0))?,"operation binding mismatch");
+                    LEFT JOIN inference_details i ON i.operation=o.id
+                    LEFT JOIN agent_details d ON d.operation=o.id
+                    WHERE a.experiment=?1 AND o.id=?2 AND o.run=?3 AND
+                    CASE ?5
+                      WHEN 'inference' THEN i.operation IS NOT NULL AND ?4 IN (o.id,i.parameters_sha)
+                      WHEN 'tool' THEN o.action='tool' AND ?4 IN (o.id,d.parameters_sha)
+                      ELSE ?4 IS NULL OR ?4=o.request_sha OR ?4=o.id END)",
+                    params![e,op,run,self.request,src.action],|r|r.get::<_,bool>(0))?,"operation binding mismatch");
         }
         Ok(n)
     }

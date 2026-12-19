@@ -54,6 +54,16 @@ fn covers(have: &Capability, need: &Capability) -> bool {
 }
 impl Description {
     pub fn for_installation(pins: &Pins, controller: &str) -> Result<Self> {
+        Self::for_resolution(
+            pins,
+            controller,
+            pins.inference.is_some() && pins.workload_sha.is_none(),
+        )
+    }
+    pub fn declares_mediation(&self) -> bool {
+        self.capabilities.iter().any(|cap| cap.name == "mediation")
+    }
+    pub fn for_resolution(pins: &Pins, controller: &str, executor_mediation: bool) -> Result<Self> {
         // New runners must explicitly declare their own supported guarantees.
         let mut capabilities = match pins.mechanism {
             Mechanism::RestrictedWasm => vec![Capability {
@@ -70,6 +80,33 @@ impl Description {
         };
         if let Some(policy) = &pins.admission {
             capabilities.extend(policy.controls(pins));
+        }
+        // Only the built-in, import-free executor has a closed set of exits.
+        // An operator-supplied workload launcher can expose additional routes.
+        // Even here, a mandatory requirement needs a matching deployment review.
+        if executor_mediation {
+            ensure!(
+                pins.inference.is_some() && pins.workload_sha.is_none(),
+                "unsupported executor mediation"
+            );
+            for (operation, destination) in [
+                ("generate", pins.inference.as_ref().map(|p| &p.destination)),
+                ("invoke", pins.tool.as_ref().map(|p| &p.destination)),
+            ] {
+                if let Some(target) = destination {
+                    capabilities.push(Capability {
+                        operation: operation.into(),
+                        name: "mediation".into(),
+                        scope: "executor".into(),
+                        conditions: [
+                            ("destination".into(), target.clone()),
+                            ("access".into(), "supervisor-only".into()),
+                        ]
+                        .into(),
+                        control: None,
+                    });
+                }
+            }
         }
         let mut operations = vec![Operation {
             name: pins.method.clone(),

@@ -619,7 +619,7 @@ class TransportTiming(unittest.TestCase):
         def activate(*args):
             args[-1](Path("fixture"))
             return body, "c"*64, b"intent", time.monotonic()+3
-        def exchange(*args, trace=None):
+        def exchange(*args, trace=None, **kwargs):
             if trace:
                 result = dict(data=[dict(id=model)])
             else:
@@ -647,7 +647,7 @@ class TransportTiming(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / op
             dest.mkdir()
-            def fail(*args, trace):
+            def fail(*args, trace, **kwargs):
                 trace("sent")
                 raise TimeoutError
             with patch.dict(env, exchange=fail, activate=lambda *a: a[-1](dest)), patch.object(os,"umask"):

@@ -153,6 +153,22 @@ Only use fields present on every captured event that fit one batch. These
 records have no usable time boundary. The caller cannot fill them manually.
 A preserved provider counter still requires evidence of its reliability.
 
+For mixed trajectories set the optional source field `action` to
+`inference` or `tool`. Use one source per action and field. Both kinds
+of child expose `service_us`. Inference also exposes the nested
+`elapsed_us`, `prompt_tokens` and `completion_tokens`. Direct chat uses
+the executor operation and its top-level elapsed time and token fields.
+The service request digest, operation, original `capture_seq` and event
+digest remain linked to each reading. Selected rows receive contiguous
+source sequence numbers. An empty selection or missing field fails capture.
+Omitting `action` preserves the original all-events interpretation.
+
+For externally supplied action readings include `request` with the service
+parameters digest or operation ID. The collector cannot assign a service
+reading to an unrelated parent or a different action. Shared resource
+meters cannot select an action. A source declaration alone provides no
+independent observation guarantee.
+
 ## Define and compute a metric
 
 Apply the following two documents in order. Each new definition of the same
@@ -190,7 +206,8 @@ joules for the board, with no allocation to a user or run.
 - Choose `sum`, `mean`, `count` in events, `duration`, `rate`, `external` or
   `work`. Shared meters group by resource, one meter per resource and one
   reading per clock tick. For `operation` attribution group by `operation`,
-  `run`, `actor` or `experiment`. Use one total per operation and kind.
+  `run`, `actor` or `experiment`. With action-bound sources, use `group`
+  set to `action` for separate totals. Use one total per operation and kind.
   Corroboration counts once. Differing reported totals invalidate a numeric
   reduction. Self-reported operation performance is unsupported.
 - Use `strict` to withhold incomplete values. For untimed reductions,

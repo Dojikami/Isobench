@@ -234,7 +234,7 @@ impl Channels {
         allocation: &Allocation,
         deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
-    ) -> Result<(Session, bool, String)> {
+    ) -> Result<(Session, bool, String, &'static str)> {
         let (program, mut args, persistent, mut sha) = if tool {
             let a: ToolAdapter = serde_json::from_value(config)?;
             let pin = a.pin()?;
@@ -255,13 +255,21 @@ impl Channels {
         } else {
             self.chat.take()
         };
-        if let Some((key, mut s)) = cached
-            && key == sha
-            && persistent
-            && s.idle()
-        {
-            return Ok((s, true, sha));
-        }
+        let mode = if let Some((key, mut s)) = cached {
+            let compatible = key == sha && persistent;
+            if compatible && s.idle() {
+                check()?;
+                return Ok((s, true, sha, "reused"));
+            }
+            // Only replace a lost channel before offering this operation.
+            // Once sent, even a broken write never triggers redelivery.
+            ensure!(s.stop_and_wait(), "unconfirmed idle adapter termination");
+            if compatible { "idle_lost" } else { "changed" }
+        } else if persistent {
+            "fresh"
+        } else {
+            "single_use"
+        };
         check()?;
         let mut session = Session::start(&program, &args)?;
         if tool {
@@ -274,7 +282,7 @@ impl Channels {
                 "adapter session unavailable"
             );
         }
-        Ok((session, persistent, sha))
+        Ok((session, persistent, sha, mode))
     }
 }
 
@@ -466,7 +474,8 @@ pub fn run() -> Result<()> {
         let b = &budget;
         let mut journal = Journal::create(&op)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut adapter, reuse, key) = channels.connect(
+        let setup = Instant::now();
+        let (mut adapter, reuse, key, mode) = channels.connect(
             false,
             start["adapter"].clone(),
             &allocation,
@@ -474,8 +483,10 @@ pub fn run() -> Result<()> {
             || contact(&input),
         )?;
         journal.append("received",json!({"allocation":allocation,"owner":owner,"settings":control::settings(&allocation),"offer":sha,"actor":allocation.actor,
+            "adapter_session":mode,"setup_us":setup.elapsed().as_micros(),
             "requests":b.count("requests"),"calls":b.count("calls"),"adapter_pid":adapter.id(),"supervisor_pid":std::process::id()}))?;
         let check = || contact(&input);
+        let offered = Instant::now();
         adapter.send_checked(offer, deadline, check)?;
         let accepted = adapter.receive(deadline, check)?;
         ensure!(
@@ -483,7 +494,10 @@ pub fn run() -> Result<()> {
             "invalid acceptance"
         );
         let started = Instant::now();
-        journal.append("accepted", json!({"digest":digest(&accepted)?}))?;
+        journal.append(
+            "accepted",
+            json!({"digest":digest(&accepted)?,"accept_us":offered.elapsed().as_micros()}),
+        )?;
         journal.reply(accepted.clone())?;
         let confirmation = input.recv_timeout(Duration::from_secs(10))?;
         ensure!(
@@ -511,10 +525,16 @@ pub fn run() -> Result<()> {
         );
         {
             let request: Value = wire::decode(body.as_bytes())?;
+            let generation = Generation {
+                prompt: request["messages"][0]["content"]
+                    .as_str()
+                    .context("missing prompt")?
+                    .into(),
+                max_tokens: allocation.limit,
+            };
             ensure!(
-                request["model"] == allocation.chat.model
-                    && request["max_tokens"] == allocation.limit
-                    && request["stream"] == false,
+                Call::generation(&allocation.chat, allocation.limit.into(), generation)?
+                    .is_some_and(|call| call.body == body),
                 "invalid model request"
             );
         }
@@ -545,7 +565,7 @@ pub fn run() -> Result<()> {
         let reuse = adapter.retain(reuse)?;
         journal.append(
             "observed",
-            json!({"digest":digest(&value)?,"control":lease.progress()}),
+            json!({"digest":digest(&value)?,"control":lease.progress(),"adapter_retained":reuse}),
         )?;
         journal.reply(value.clone())?;
         if reuse {

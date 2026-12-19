@@ -88,7 +88,7 @@ impl Metric {
                 || (self.attribution == "operation"
                     && matches!(
                         self.group.as_str(),
-                        "operation" | "actor" | "run" | "experiment"
+                        "operation" | "actor" | "run" | "experiment" | "action"
                     )),
             "unsupported attribution"
         );
@@ -96,6 +96,10 @@ impl Metric {
         let mut meters = BTreeSet::new();
         for id in &self.sources {
             let src = stream::source(&s.db, e, id)?;
+            ensure!(
+                self.group != "action" || src.action.is_some(),
+                "service action required"
+            );
             ensure!(shared == src.resource.is_some(), "incompatible scope");
             if let Some(resource) = &src.resource {
                 ensure!(meters.insert(resource.clone()), "ambiguous shared meter");
@@ -428,6 +432,7 @@ fn reduce(
                     unsupported.insert("self_report");
                 }
                 let group = match m.group.as_str() {
+                    "action" => src.action.as_deref().context("service action required")?,
                     "experiment" => e.as_str(),
                     "operation" => id,
                     "actor" => text(&op["actor"])?,

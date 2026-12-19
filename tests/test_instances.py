@@ -155,6 +155,56 @@ class Instances(Resident, AgentFixture):
         self.assertTrue(all(r["released_by"] for r in self.show()["reservations"]))
         self.cli("integrity")
 
+    def test_retirement_binds_published_prefix_across_assessment(self):
+        self.setup_instances(repetitions=1)
+        self.bind(self.run_id, "1"*64)
+        self.cli(*self.run_agent)
+        self.cli(*self.resume, "--steps", "1")
+        op = self.show()["operations"][0]
+        held = self.show()["reservations"]
+        self.assertEqual(sorted(r["kind"] for r in held if not r["released_by"]), ["guest", "method"])
+
+        def export(stage, length):
+            view = self.cli("show", self.run_id)
+            self.assertEqual(view["stage"], stage)
+            folder = self.root / stage
+            self.cli("export", self.run_id, folder, "--include-protected")
+            record = json.loads((folder / "record.json").read_bytes())
+            self.assertEqual(len(record["log"]), length)
+            return record, view["record_sha"]
+
+        sealed, sha = export("sealed", 2)
+        path = self.root / "sealed" / "record.json"
+        raw = path.read_bytes()
+        permit = ["authorize-retirement", self.run_id, "--instance-sha", "1"*64, "--export", path.parent]
+        bad = json.loads(raw)
+        bad["log"][0]["operation"] = "0"*32
+        path.chmod(0o600)
+        path.write_bytes(json.dumps(bad).encode())
+        path.chmod(0o400)
+        self.cli(*permit, error="unverified export")
+        self.assertEqual(self.show()["reservations"], held)
+        path.chmod(0o600)
+        path.write_bytes(raw)
+        path.chmod(0o400)
+        decision = self.cli(*permit)
+        self.assertEqual(decision["record_sha"], sha)
+        self.cli(*self.resume, "--steps", "2")
+        agreed, new_sha = export("agreed", 6)
+        self.assertNotEqual(new_sha, sha)
+        self.assertEqual(dict(agreed, log=agreed["log"][:2]), sealed)
+        self.stop()
+        self.serve()
+        self.assertEqual(self.show()["reservations"][:len(held)], held)
+        self.report.write_text(json.dumps(dict(schema="execution.ceased/1", operation=op["id"],
+            assignment=op["assignment"], request_sha=op["request_sha"], ownership=1,
+            run=self.run_id, terminal="completed", source_sha="6"*64, instance_sha="1"*64)))
+        self.cli("experiment", "reconcile", self.e, op["id"])
+        after = self.show()
+        self.assertTrue(all(r["released_by"] for r in after["reservations"]))
+        self.assertEqual(self.cli("show", self.run_id)["record_sha"], new_sha)
+        self.cli("integrity")
+
     def test_actual_discovery_connection_refused(self):
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
@@ -186,9 +236,16 @@ class Instances(Resident, AgentFixture):
         self.serve()
         after = self.show()
         self.assertEqual(after["disposable_sources"][0]["disposition"], "cessation_without_authorization")
+        publication, = after["publications"]
+        self.assertEqual(publication["retirement"], "cessation_without_authorization")
+        self.assertEqual(dict(publication, retirement="retain_source"), before["publications"][0])
+        self.assertEqual(after["operations"][0]["reconciliation"], "unresolved")
+        self.assertEqual(sorted(r["kind"] for r in after["reservations"] if not r["released_by"]),
+                         ["guest", "method"])
         fact, = after["execution_evidence"]
         self.assertEqual(fact["slot_available"], 0)
-        for field in ("charges","reservations","balances","operations","assignments","publications"):
+        for field in ("charges","reservations","balances","operations","assignments","agent_calls",
+                      "inference_calls", "tool_budget", "inference_budget"):
             self.assertEqual(before[field], after[field])
         self.cli("experiment", "retry", self.e, self.run_id, error="retry_unavailable")
         self.cli("integrity")

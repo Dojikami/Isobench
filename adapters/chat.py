@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import queue
+import select
 import sys
 import threading
 import time
@@ -97,16 +98,37 @@ def save(path, data):
             os.close(fd)
 
 
-def exchange(address, port, timeout, body=None, trace=None):
-    conn = http.client.HTTPConnection(address, port, timeout=timeout)
+class Gateway:
+    """One serial connection owned by this pinned command, never a model cache."""
+    def __init__(self, address, port):
+        self.conn = http.client.HTTPConnection(address, port)
+        self.idle_until = 0
+
+    def acquire(self, timeout):
+        conn = self.conn
+        if conn.sock is not None:
+            # EOF or unsolicited bytes invalidate an idle HTTP/1.1 stream.
+            if time.monotonic() >= self.idle_until or select.select([conn.sock], [], [], 0)[0]:
+                conn.close()
+            else:
+                conn.sock.settimeout(timeout)
+        conn.timeout = timeout
+        return conn
+
+
+def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fresh_until=None):
+    deadline = time.monotonic() + timeout
+    conn = gateway.acquire(timeout) if gateway else http.client.HTTPConnection(address, port, timeout=timeout)
     timer = None
+    keep = False
     try:
-        if body is None:
-            # Socket timeouts alone reset on every read. Bound even a slowly
-            # trickling response on this single-use discovery connection.
-            deadline = time.monotonic() + timeout
+        reused = conn.sock is not None
+        if not reused:
             conn.connect()
-            trace("connected")
+        if trace:
+            trace("reused" if reused else "connected")
+        if body is None:
+            # Socket timeouts alone reset on every read. Bound the entire GET.
             sock = conn.sock
 
             def expire():
@@ -117,8 +139,11 @@ def exchange(address, port, timeout, body=None, trace=None):
 
             timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
             timer.start()
-            conn.request("GET", "/v1/models", headers={"Connection": "close"})
+            conn.request("GET", "/v1/models", headers={
+                "Connection": "keep-alive" if gateway else "close", "Cache-Control": "no-cache"})
         else:
+            require(time.monotonic() < deadline and not disconnected.is_set()
+                    and (fresh_until is None or time.monotonic() < fresh_until))
             conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
         if trace:
             trace("sent")
@@ -126,10 +151,20 @@ def exchange(address, port, timeout, body=None, trace=None):
         if trace:
             trace("headers", res.status)
         require(res.status == 200 and res.headers.get_content_type() == "application/json")
+        if body is None:
+            require(res.headers.get_all("Age", ["0"]) == ["0"])
+        # Only retain a fully framed, unambiguous response on a trusted link.
+        lengths = res.headers.get_all("Content-Length", [])
+        if gateway and lengths:
+            require(len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit()
+                    and not res.headers.get_all("Transfer-Encoding"))
         data = res.read(1048577)
         if body is None and time.monotonic() >= deadline:
             raise TimeoutError
         require(len(data) <= 1048576 and not res.length)
+        if gateway and conn.sock is not None and res.isclosed() and not res.will_close and lengths:
+            gateway.idle_until = time.monotonic() + 5
+            keep = True
         return data
     except (OSError, http.client.HTTPException) as exc:
         if body is None and time.monotonic() >= deadline:
@@ -139,7 +174,8 @@ def exchange(address, port, timeout, body=None, trace=None):
         if timer:
             timer.cancel()
             timer.join()
-        conn.close()
+        if not keep:
+            conn.close()
 
 
 def bounded_count(n):
@@ -184,14 +220,25 @@ def status(root, op, digest):
     require(not root.is_symlink())
     raw = read_entry("assign")
     offer = decode(raw)
-    require(sha(raw) == digest and offer["operation"] == op)
-    if not (root / "finished").exists():
+    require(sha(raw) == digest and offer["operation"] == op and offer["schema"] == "chat.assign/1")
+    prevented = (root / "prevented").exists()
+    if not prevented and not (root / "finished").exists():
         return encode(dict(schema="chat.unknown/1", offer_sha=digest))
     accepted = decode(read_entry("accepted"))
-    intent = decode(read_entry("dispatch_intent"))
-    require(accepted["offer_sha"] == intent["offer_sha"] == digest
+    activation = read_entry("prevented" if prevented else "dispatch_intent")
+    intent = decode(activation)
+    require(accepted["schema"] == "chat.accept/1" and intent["schema"] == "chat.activate/1"
+            and intent["revision"] == 2 and 0 < intent["valid_ms"] <= offer["timeout_ms"]
+            and intent["expires"] <= offer["exchange"]["expires"]
+            and accepted["offer_sha"] == intent["offer_sha"] == digest
+            and re.fullmatch("[a-f0-9]{32}", intent["challenge"])
             and accepted["challenge"] == intent["challenge"]
             and sha(intent["body"].encode()) == offer["parameters_sha"])
+    if prevented:
+        require(not any((root / name).exists() for name in ("dispatch_intent", "response", "finished")))
+        return encode(dict(schema="chat.effect/1", operation=op, offer_sha=digest,
+                           parameters_sha=offer["parameters_sha"], model=offer["model"],
+                           source_sha=sha(activation), terminal="prevented", slot_available=True))
     final = read_entry("finished")
     elapsed = decode(final).get("observation", {}).get("elapsed_us")
     require(encode(observation(read_entry("response"), offer, digest, elapsed)) == final)
@@ -245,7 +292,7 @@ def activate(raw, offer, journal, destination, model=None, discover=None):
     return body, digest, raw, started + active["valid_ms"] / 1000
 
 
-def handle(raw, address, port, destination, model, journal):
+def handle(raw, address, port, destination, model, journal, gateway=None, tracing=True):
     ip = ipaddress.IPv4Address(address)
     require(ip.is_private and not ip.is_unspecified and not ip.is_link_local)
     os.umask(0o077)
@@ -264,21 +311,30 @@ def handle(raw, address, port, destination, model, journal):
     events = []
 
     def trace(phase, status=None):
-        events.append(dict(phase=phase, elapsed_us=(time.monotonic_ns()-started)//1000, status=status))
+        if tracing:
+            events.append(dict(phase=phase, elapsed_us=(time.monotonic_ns()-started)//1000, status=status))
 
     def flush():
         if events:
-            save(root / "trace", encode(dict(schema="transport/1", operation=op, events=events)))
+            try:
+                save(root / "trace", encode(dict(schema="transport/1", operation=op, events=events)))
+            except OSError:
+                pass  # Optional diagnostics cannot invalidate a durable result.
 
     try:
-        result = request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush)
+        result = request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush,
+                               gateway, tracing)
     finally:
         flush()
     send(result)
 
 
-def request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush):
+def request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush,
+                  gateway, tracing):
+    fresh_until = None
+
     def discover(folder):
+        nonlocal fresh_until
         # Separate from generation. Keep both GETs inside a single budget
         # and the offered lease duration. The supervisor fences activation.
         scope = offer["exchange"]
@@ -290,14 +346,15 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
 
             def progress(stage, code=None):
                 nonlocal phase
-                phase = {"connected": "send", "sent": "headers", "headers": "body"}[stage]
+                phase = {"connected": "send", "reused": "send", "sent": "headers", "headers": "body"}[stage]
                 trace("discovery_" + stage, code)
 
             try:
                 remaining = end - time.monotonic()
                 if remaining <= 0 or disconnected.is_set():
                     raise TimeoutError
-                models = exchange(address, port, remaining / (3 - attempt), trace=progress)
+                fresh_until = time.monotonic() + 5
+                models = exchange(address, port, remaining / (3 - attempt), trace=progress, gateway=gateway)
                 phase = "validate"
                 save(folder / "models", models)
                 require(sum(m["id"] == model for m in decode(models)["data"]) == 1)
@@ -320,6 +377,12 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
     require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
     require(request == dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=False,
                             messages=[dict(role="user", content=prompt)]))
+    if time.monotonic() >= fresh_until:
+        # A positive prevention record is possible only before intent.
+        # No new discovery or activation may replace the authorized offer.
+        save(root / "prevented", raw)
+        trace("discovery_expired")
+        raise TimeoutError("stale discovery")
     save(root / "dispatch_intent", raw)
     # A disconnected client cannot establish whether a submitted POST ran.
     done = threading.Event()
@@ -340,7 +403,8 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
         require(timeout > 0 and not disconnected.is_set())
         trace("post_start")
         start = time.monotonic_ns()
-        data = exchange(address, port, timeout, body, trace)
+        data = exchange(address, port, timeout, body, trace if tracing else None,
+                        gateway=gateway, fresh_until=fresh_until)
         elapsed = (time.monotonic_ns() - start) // 1000
         trace("post_complete")
     except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -356,8 +420,14 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
     return finished
 
 
-def run(*args):
-    serve(handle, *args)
+def run(address, port, destination, model, journal, *options):
+    require(set(options) <= {"--keep-alive", "--no-trace"} and len(set(options)) == len(options))
+    gateway = Gateway(address, port) if "--keep-alive" in options else None
+    try:
+        serve(handle, address, port, destination, model, journal, gateway, "--no-trace" not in options)
+    finally:
+        if gateway:
+            gateway.conn.close()
 
 
 if __name__ == "__main__":

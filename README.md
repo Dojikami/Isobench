@@ -48,6 +48,8 @@ repeating it. The [SQL repair example](methods/repair/src/lib.rs) tests a candid
 feedback and submits the last tested query for assessment. For [successive disposable guests](docs/agents.md#disposable-instances),
 bind a fresh instance to each run under the same approved environment definition.
 The existing [single-request workflow](docs/inference.md) remains available.
+For direct sweeps and agent work, configure [adapter reuse and tracing](docs/inference.md#configure-the-path),
+check [service mediation](docs/adapters.md) and select [action-specific readings](docs/measurement.md#use-a-sealed-supervisor-reading).
 
 Inspect a running experiment through a confirmed SQLite snapshot. Use `show RUN` to see
 the workload, evaluation and method evidence together. See the

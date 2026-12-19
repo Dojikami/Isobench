@@ -107,11 +107,17 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
     let schema = crate::storage::version(db)?;
     let ordinal = if schema >= 1000 { "ordinal" } else { "rowid" };
     if schema >= 1200 {
-        v["publications"]=json!(rows(db,"SELECT p.run,p.state,p.access,p.retention,
-            CASE WHEN d.instance_sha IS NULL THEN NULL ELSE coalesce(t.decision,'retain_source') END AS retirement
+        // Both views describe the same parent, even if independent cessation
+        // arrived without a permit. Never infer retirement from a publication.
+        let disposition = "CASE WHEN d.instance_sha IS NULL THEN NULL
+            WHEN EXISTS(SELECT 1 FROM effect_evidence e WHERE e.operation=o.id
+                AND e.slot_available=0 AND e.terminal IS NOT NULL)
+            THEN 'cessation_without_authorization' ELSE coalesce(t.decision,'retain_source') END";
+        v["publications"]=json!(rows(db,&format!("SELECT p.run,p.state,p.access,p.retention,
+            {disposition} AS retirement
             FROM publications p JOIN executions x ON x.id=p.run JOIN operations o ON o.run=x.id AND o.action='execute'
-            JOIN admissions d ON d.operation=o.id LEFT JOIN retirement_authorizations t ON t.run=p.run
-            WHERE x.experiment=? ORDER BY p.rowid",key)?);
+            JOIN admissions d ON d.operation=o.id LEFT JOIN retirement_authorizations t ON t.operation=o.id
+            WHERE x.experiment=? ORDER BY p.rowid"),key)?);
         v["capture_gaps"] = json!(rows(
             db,
             "SELECT g.* FROM capture_gaps g JOIN executions x ON x.id=g.run WHERE x.experiment=? ORDER BY g.rowid",
@@ -119,12 +125,12 @@ pub fn inspect(store: &Store, id: &ExperimentId, only_open: bool) -> Result<Valu
         )?);
         v["disposable_sources"] = json!(rows(
             db,
-            "SELECT o.run,CASE WHEN EXISTS(SELECT 1 FROM effect_evidence e
-                WHERE e.operation=o.id AND e.slot_available=0 AND e.terminal IS NOT NULL)
-                THEN 'cessation_without_authorization' ELSE coalesce(t.decision,'retain_source') END AS disposition
+            &format!(
+                "SELECT o.run,{disposition} AS disposition
             FROM operations o JOIN admissions d ON d.operation=o.id JOIN executions x ON x.id=o.run
-            LEFT JOIN retirement_authorizations t ON t.run=o.run
-            WHERE x.experiment=? AND d.instance_sha IS NOT NULL ORDER BY o.rowid",
+            LEFT JOIN retirement_authorizations t ON t.operation=o.id
+            WHERE x.experiment=? AND d.instance_sha IS NOT NULL ORDER BY o.rowid"
+            ),
             key
         )?);
     }

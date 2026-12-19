@@ -16,24 +16,48 @@ negotiates `session.open/1` and `session.ready/1` on the private pipe
 and can reuse the pinned adapter, including its command transport, across
 operations. Omit the field for a single-use command. Each call retains
 its own discovery, challenge, deadline and journal. The supplied HTTP
-adapter opens a fresh HTTP connection per request. A changed pin requires
+adapter defaults to a fresh HTTP connection per request. A changed pin requires
 a new binding and plan.
 
 Discovery uses a separate monotonic budget bounded by five seconds,
 the offered timeout and the offered lease duration. The delegated
 supervisor also fences acceptance by the remaining child and parent
-deadlines and a ten-second setup ceiling. Each discovery GET requests
-connection close. Half the budget is reserved for one fresh GET if
+deadlines and a ten-second setup ceiling. Each offer requires a new
+model-list GET with cache revalidation. Half the budget is reserved for one fresh GET if
 the first times out or disconnects waiting for headers. A refused
 connection, invalid response, wrong model or failed validation stops
-discovery. No generation, activation or tool dispatch is retried.
+discovery. A nonzero or ambiguous Age header also fails discovery. The
+adapter checks a five-second freshness limit from the successful GET's
+start through the fence immediately before sending. This bounds local
+observation age. Only a trusted origin can attest the served deployment.
+No generation, activation or tool dispatch is retried.
+
+Append either or both options **after the journal path** in the private
+chat command before planning. Tool commands keep their existing arguments.
+
+- `--keep-alive` permits one serial HTTP connection per adapter process.
+  The adapter can use the discovery connection for generation. With a
+  persistent command, later calls can reuse it after checking for idle EOF,
+  unexpected input and a five-second idle cutoff. Only a complete response
+  with an explicit, unambiguous length is retained. A server can require
+  close. A dropped request after intent can leave a hold.
+- `--no-trace` suppresses optional transport events. Discovery deadlines,
+  intent, controller and supervisor decisions, raw service evidence and
+  settlement remain mandatory. Treat a missing trace as a diagnostic gap.
 
 The private transport trace records the budget in milliseconds on
 `discovery_start`, elapsed microseconds, phase, exception class and
 attempt on `discovery_error`. The supervisor retains its own phase,
 failure category and elapsed time on a trajectory error. These diagnostics
 convey no authority to activate, settle or infer service cessation. An
-abrupt loss can still prevent a final trace write.
+abrupt loss can still prevent a final trace write. A trace write error
+does not invalidate a saved reply.
+
+If discovery has expired when activation arrives, a separate `prevented`
+entry can preserve the exact activation before any dispatch intent. Only
+the pinned status path may use this positive evidence to return a request.
+An expiry after intent leaves no such proof. Inspect the original operation
+and use [reconciliation](#reconcile-a-terminal-run).
 
 
 Use a fresh private installation with the [release builds](../README.md#build).
@@ -292,10 +316,22 @@ memory and writes one `transport/1` trace after receipt or on a controlled
 error. A hard kill may leave no diagnostic trace. Missing diagnostics
 cannot establish prevention. The saved result and status checks remain
 independent of this trace. Reported generation time includes the HTTP
-exchange through body receipt and connection close. It excludes discovery,
+exchange through body receipt and connection retention or close. It excludes discovery,
 intent, response and trace writes. Earlier adapters timed synchronous
 phase writes inside the exchange. Keep the original method with each
 observation.
+
+Run `python -I -B tools/measure_adapters.py` for a direct seven-coordinate
+loopback sweep with equal request budgets and the same authorization
+checks. It compares single-use commands, persistent commands with fresh
+connections and persistent commands with HTTP reuse. Each arm first
+exercises policy denial. The first row includes startup. The next six
+rotate order. Compare signed differences at matching limits. The counting
+origin records actual connections. Setup includes pin checks, process
+launch and any session handshake. Without a handshake, interpreter startup
+can continue into offer acceptance. Acceptance includes discovery and
+journal persistence. The exchange is nested in wall time through sealing.
+Never add these intervals or infer live throughput from this control.
 
 For a migrated held reservation with a missing resource column, an
 operation-specific availability report must still match the frozen

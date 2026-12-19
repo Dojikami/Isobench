@@ -108,15 +108,19 @@ impl Work<'_> {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
             );
             let discovery = (Instant::now() + remaining.min(Duration::from_secs(10))).min(self.end);
-            let (mut session, reuse, key) =
+            let setup = Instant::now();
+            let (mut session, reuse, key, mode) =
                 channels.connect(tool, self.frame[protocol].clone(), &plan, discovery, || {
                     self.check()
                 })?;
+            let setup_us = setup.elapsed().as_micros();
             self.check()?;
             self.phase = "offer";
+            let offered = Instant::now();
             session.send_checked(&offer, discovery, || self.check())?;
             self.phase = if tool { "tool_accept" } else { "discovery" };
             let accepted = session.receive(discovery, || self.check())?;
+            let accept_us = offered.elapsed().as_micros();
             let challenge = accepted["challenge"]
                 .as_str()
                 .context("missing challenge")?;
@@ -140,6 +144,7 @@ impl Work<'_> {
             self.check()?;
             let lease = &self.lease;
             let data = json!({"operation":op,"offer_sha":sha,"challenge":challenge,"adapter_pid":session.id(),
+                "adapter_session":mode,"setup_us":setup_us,"accept_us":accept_us,
                 "valid_ms":valid.as_millis(),"discovery_us":self.elapsed()-reserved});
             self.phase = "activation";
             self.journal.admit("call_intent", data, || {
@@ -166,7 +171,7 @@ impl Work<'_> {
                 "assignment":child.assignment,"destination":call.destination,"parameters_sha":call.parameters,
                 "offer_sha":sha,"result_sha":hash(result.text.as_bytes()),"service_us":result.elapsed,
                 "inference":result.chat,"tool_result":(tool && permitted).then_some(&result.text),"revision":self.authority.revision,
-                "admission_hold_us":self.journal.hold_us,"supervisor_us":[begin,invoked,reserved,received,self.elapsed()]});
+                "adapter_retained":reuse,"admission_hold_us":self.journal.hold_us,"supervisor_us":[begin,invoked,reserved,received,self.elapsed()]});
             self.journal.append("call_observed", event)?;
             if !permitted {
                 return Ok(json!({"failure":Failure::Restricted}));

@@ -50,6 +50,10 @@ struct Resolution {
     definitions: Graph,
     combinations: Vec<Row>,
     reviews: Vec<Qualification>,
+    // Capability declarations participate in both configuration and preview
+    // digests. Never silently add a declaration to an archived resolution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    executor_mediation: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,8 +207,8 @@ impl Resolution {
 
 impl Selection {
     pub fn verify(&self, d: &Definition) -> Result<()> {
-        let desc = Description::for_installation(&d.pins, &d.controller)?;
         let p = &self.resolution;
+        let desc = Description::for_resolution(&d.pins, &d.controller, p.executor_mediation)?;
         p.check_reviews(&desc)?;
         let (rows, w) = p.expand(&desc, &d.key)?;
         ensure!(
@@ -222,7 +226,11 @@ impl Selection {
         Ok(())
     }
     pub fn contract(&self, d: &Definition) -> Result<(String, String, Option<i64>)> {
-        let desc = Description::for_installation(&d.pins, &d.controller)?;
+        let desc = Description::for_resolution(
+            &d.pins,
+            &d.controller,
+            self.resolution.executor_mediation,
+        )?;
         let scope = &self.selected()?.configuration;
         let reviews: Vec<_> = self
             .resolution
@@ -242,7 +250,11 @@ impl Selection {
             .context("excluded or unknown combination or repetition")
     }
     pub fn current(&self, install: &Installation, d: &Definition) -> Result<()> {
-        let desc = Description::for_installation(&install.pins, &d.controller)?;
+        let desc = Description::for_resolution(
+            &install.pins,
+            &d.controller,
+            self.resolution.executor_mediation,
+        )?;
         let now: Vec<_> = install
             .reviews(&desc)?
             .into_iter()
@@ -375,6 +387,7 @@ pub fn prepare_input(
         definitions,
         combinations: vec![],
         reviews: install.reviews(&desc)?,
+        executor_mediation: desc.declares_mediation(),
     };
     let at = crate::governance::now()?;
     ensure!(

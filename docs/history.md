@@ -36,6 +36,19 @@ A missing input stays missing.
 | milestone-13.1 | Version 0.13.1, schema 1300. Governed cancellation of an evaluation after handoff. No migration or retroactive result selection. |
 | milestone-14 | Version 0.14.0, schema 1400. Ordered observations, metric definitions, measurement receipts and independent result qualification. |
 | milestone-14.1 | Version 0.14.1, schema 1401. Essential evidence holds, independent qualification revisions and complete-criteria work decisions. |
+| vertical-test-4, vertical-test-4.1 | Schema 1401. Preserve the original 0.14.1 work selection and the 0.14.2 scope-aware selection separately. |
+| milestone-15 | Version 0.15.0, schema 1401. Optional service action selection, mediation reviews and adapter transport controls. |
+
+No database migration is required from 0.14.2. Keep the original executable,
+launch dependencies, checkpoint store, observer and service journals for
+existing work. Authorize and reconcile retirement with the original
+controller. Use a new binding and plan for changed commands or dependencies.
+New local plans with inference record `executor_mediation` in the
+resolution. Earlier resolutions retain their original capability list and
+fingerprints. Older readers cannot interpret that marker or newly selected
+action streams. Existing source registrations and event digests omit the
+new fields when absent.
+Never substitute a rebuilt controller for a pinned operational binary.
 
 ## Identify the historical executable
 
