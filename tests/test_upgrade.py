@@ -40,7 +40,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1400,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1401,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         after = self.show()
         for key in ("operations", "runs", "tasks", "assignments", "activities", "accounting",
@@ -226,4 +226,47 @@ class M131InferenceUpgrade(FromM131, InferenceUpgrade):
 
 
 class M131ToolUpgrade(FromM131, ToolUpgrade):
+    pass
+
+
+class FromM14:
+    source = "ISOBENCH_M14"
+    version = "isobench 0.14.0"
+
+
+class M14InferenceUpgrade(FromM14, InferenceUpgrade):
+    def test_preserve_evidence_and_apply_missing_essential_holds(self):
+        cases = []
+        path = self.root / "change"
+        def apply(schema, **kw):
+            path.write_text(json.dumps(dict(schema=schema+"/1", **kw)))
+            self.cli("experiment", "measure", self.e, path)
+        for priority, cause in [("essential", "conflict"), ("essential", "break"),
+                                ("optional", "conflict"), ("optional", "break")]:
+            self.start()
+            apply("collection", maximum=4096, reserve=512)
+            src = dict(id="meter", collector="local", clock="ticks", resource="board",
+                       accuracy_ns="1", priority=priority, kinds={"sample":None})
+            apply("source", registration=src)
+            if cause=="break":
+                apply("source", registration=dict(src, id="next", previous="meter",
+                      break_reason="restart", priority="optional" if priority=="essential" else "essential"))
+            else:
+                for ts in ["1","2"]:
+                    path.write_text(json.dumps(dict(schema="observation/1", source="meter", clock="ticks",
+                        event="sample", resource="board", seq="1", t_ns=ts)))
+                    self.cli("experiment","ingest", self.e,"meter",path)
+            old = self.cli("experiment", "measurements", self.e)
+            self.assertIsNone(old["collection"]["blocked"])
+            cases.append((self.e, priority, old))
+        self.upgrade()
+        for exp, priority, old in cases:
+            new = self.cli("experiment", "measurements", exp)
+            self.assertEqual(new["sources"], old["sources"])
+            self.assertEqual(new["collection"]["blocked"], "essential_loss" if priority=="essential" else None)
+            self.assertEqual(self.cli("experiment", "show", exp)["operations"], [])
+        self.cli("integrity")
+
+
+class M14ToolUpgrade(FromM14, ToolUpgrade):
     pass

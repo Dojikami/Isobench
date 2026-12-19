@@ -71,6 +71,70 @@ class Controller(Resident, ServiceFixture):
         self.assertEqual(self.show()["inference_budget"]["consumed"], 0)
         self.cli("integrity")
 
+    def test_essential_conflict_after_dispatch(self):
+        self.interrupt_source("conflict")
+
+    def test_essential_continuity_break_before_dispatch(self):
+        self.interrupt_source("break")
+
+    def test_optional_conflict_preserves_execution(self):
+        self.interrupt_source("optional")
+
+    def interrupt_source(self, cause):
+        import struct
+        self.start()
+        path = self.root / "change"
+        src = dict(id="probe", collector="local", clock="ticks", resource="board",
+                   accuracy_ns="1", priority="optional" if cause == "optional" else "essential",
+                   kinds={"sample":None})
+        for doc in [dict(schema="collection/1", maximum=4096, reserve=512),
+                    dict(schema="source/1", registration=src)]:
+            path.write_text(json.dumps(doc))
+            self.cli("experiment", "measure", self.e, path)
+        def ingest(ts):
+            path.write_text(json.dumps(dict(schema="observation/1", source="probe", clock="ticks",
+                event="sample", resource="board", seq="1", t_ns=ts)))
+            return self.cli("experiment", "ingest", self.e, "probe", path)["references"]
+        original = ingest("1")
+        preparing = cause == "break"
+        gate = self.server.accept if preparing else self.server.release
+        gate.clear()
+        worker = self.background(*self.resume, "--steps", "1")
+        self.assertTrue((self.server.discovered if preparing else self.server.post).wait(6))
+        if preparing:
+            change = dict(schema="source/1", registration=dict(src, id="replacement",
+                          previous="probe", break_reason="restart", priority="optional"))
+            body = json.dumps(dict(command_id="6"*32, request=dict(schema="measurement.apply/1",
+                              experiment=self.e, change=change))).encode()
+            p = subprocess.run([*self.cmd, "command", "submit"], env=self.env, timeout=10,
+                               input=struct.pack(">I", len(body))+body, capture_output=True, check=True)
+            self.assertEqual(json.loads(p.stdout[4:])["references"]["source"], "replacement")
+        else:
+            conflict = ingest("2")
+            self.assertEqual(conflict["records"][0]["status"], "conflict")
+            for ack in (original, conflict):
+                raw = (self.home / "measurements" / ack["batch_sha"]).read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), ack["batch_sha"])
+        if cause == "optional":
+            gate.set()
+        # Essential failure must stop the supervisor before the service unblocks.
+        _, err = worker.communicate(timeout=3)
+        self.assertEqual(worker.returncode, 0, err)
+        gate.set()
+        self.stop()
+        self.serve()
+        inventory = self.cli("experiment", "measurements", self.e)
+        self.assertEqual(inventory["collection"]["blocked"], None if cause=="optional" else "essential_loss")
+        coverage = inventory["sources"][0]["coverage"]
+        self.assertEqual((coverage["broken"],coverage["conflicts"]), (preparing,int(not preparing)))
+        view = self.show()
+        self.assertEqual(len(self.server.requests), int(not preparing))
+        self.assertEqual(view["inference_budget"]["consumed"], int(cause=="optional"))
+        if cause=="conflict":
+            self.assertEqual(view["inference_budget"]["committed"],1)
+            self.assertEqual(view["inference_calls"][0]["slot"],"held")
+        self.cli("integrity")
+
     def test_disconnect_keeps_execution_and_receipt(self):
         self.start()
         self.server.release.clear()

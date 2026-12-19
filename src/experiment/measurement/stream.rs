@@ -82,6 +82,10 @@ impl Source {
         if let Some(previous) = &self.previous {
             ensure!(db.execute("UPDATE observation_sources SET broken=1 WHERE experiment=? AND id=? AND broken=0 AND collector=?",
                 params![e,previous,self.collector])?==1,"unknown or superseded source");
+            // The successor cannot downgrade the obligation it interrupts.
+            if source(db, e, previous)?.priority == "essential" {
+                block(db, e)?;
+            }
         }
         db.execute("INSERT INTO observation_sources(experiment,id,collector,previous,definition) VALUES(?,?,?,?,?)",
             params![e,self.id,self.collector,self.previous,serde_json::to_vec(self)?])?;
@@ -382,6 +386,7 @@ impl Delivery {
                 params![self.bytes as i64, e],
             )?;
         }
+        let conflict = self.entries.iter().any(|v| v.state == "conflict");
         let mut delivered = vec![];
         let mut lost = BTreeSet::new();
         for entry in self.entries {
@@ -416,7 +421,7 @@ impl Delivery {
             }
             delivered.push(json!({"seq":entry.n.to_string(),"status":state,"sha":entry.sha}));
         }
-        if self.loss.is_some() && priority == "essential" {
+        if priority == "essential" && (self.loss.is_some() || conflict) {
             block(db, e)?;
         }
         let mut result = advance(db, e, src)?;

@@ -257,16 +257,21 @@ pub(super) fn apply(
             ..
         } => {
             proof.validate()?;
-            tx.execute(
-                "INSERT INTO evaluation_qualifications VALUES(?,?,?,?)",
+            let revision: i64 = tx.query_row(
+                "INSERT INTO evaluation_qualifications
+                 (evaluation,reviewer,report_sha,proof,revision,reviewed_at)
+                 SELECT ?1,?2,?3,?4,coalesce(max(revision),0)+1,?5
+                 FROM evaluation_qualifications WHERE evaluation=?1 RETURNING revision",
                 params![
                     evaluation,
                     history.actor(),
                     report_sha,
-                    serde_json::to_vec(&proof)?
+                    serde_json::to_vec(&proof)?,
+                    governance::now()?
                 ],
+                |r| r.get(0),
             )?;
-            json!({"evaluation":evaluation,"report_sha":report_sha,"qualification":digest(&proof)?})
+            json!({"evaluation":evaluation,"report_sha":report_sha,"qualification":digest(&proof)?,"revision":revision})
         }
     };
     result["experiment"] = json!(key);
@@ -308,7 +313,7 @@ pub(super) fn summary(s: &Store, e: &ExperimentId) -> Result<Value> {
         json!({"schema":"measurements/1","experiment":key,"sources":sources,"metrics":metrics,
         "collection":rows("SELECT * FROM collection_profiles WHERE experiment=?")?.pop(),
         "measurements":rows("SELECT * FROM measurements WHERE experiment=? ORDER BY rowid")?,
-        "qualifications":rows("SELECT q.evaluation,q.report_sha,q.reviewer FROM evaluation_qualifications q JOIN evaluations v ON v.id=q.evaluation WHERE v.experiment=? ORDER BY q.rowid")?}),
+        "qualifications":rows("SELECT q.evaluation,q.report_sha,q.reviewer,q.revision,q.reviewed_at FROM evaluation_qualifications q JOIN evaluations v ON v.id=q.evaluation WHERE v.experiment=? ORDER BY q.rowid")?}),
     )
 }
 pub(super) fn read(

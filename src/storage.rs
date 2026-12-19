@@ -14,7 +14,7 @@ use std::{
 };
 use wire::digest;
 
-const SCHEMA: i64 = 1400;
+const SCHEMA: i64 = 1401;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -104,20 +104,23 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 1300 {
         db.execute_batch(include_str!("evaluation.sql"))?;
     }
-    db.execute_batch(include_str!("measurement.sql"))?;
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM actors WHERE id='local')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        // Only the installation owner receives the new local actions.
-        for action in ["collect", "qualify"] {
-            db.execute(
-                "INSERT INTO grants VALUES(?,1,'local','local',?,'*',NULL,0,NULL,NULL)",
-                params![id(), action],
-            )?;
+    if from < 1400 {
+        db.execute_batch(include_str!("measurement.sql"))?;
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM actors WHERE id='local')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            // Only the installation owner receives the new local actions.
+            for action in ["collect", "qualify"] {
+                db.execute(
+                    "INSERT INTO grants VALUES(?,1,'local','local',?,'*',NULL,0,NULL,NULL)",
+                    params![id(), action],
+                )?;
+            }
         }
     }
+    db.execute_batch(include_str!("measurement_revision.sql"))?;
     db.pragma_update(None, "user_version", SCHEMA)?;
     Ok(())
 }
@@ -130,7 +133,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
     ensure!(
         matches!(
             v,
-            0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | SCHEMA
+            0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400 | SCHEMA
         ),
         "incompatible controller schema"
     );
@@ -157,6 +160,10 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
             expected == present.query_row([name], |r| r.get::<_, bool>(0))?,
             "incompatible controller schema"
         );
+    }
+    if v >= 1400 {
+        let revised:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('evaluation_qualifications') WHERE name='revision' AND pk=2)",[],|r|r.get(0))?;
+        ensure!(revised == (v >= 1401), "incompatible controller schema");
     }
     Ok(v)
 }
@@ -419,13 +426,19 @@ impl Store {
             (!exists && version == 0)
                 || version == SCHEMA
                 || (maintenance
-                    && matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300)),
-            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101, 1200 or 1300 requires integrity --upgrade before writes"
+                    && matches!(
+                        version,
+                        9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400
+                    )),
+            "schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101, 1200, 1300 or 1400 requires integrity --upgrade before writes"
         );
         ensure!(
             mode != Write::Upgrade
-                || matches!(version, 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300),
-            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101, 1200 or 1300"
+                || matches!(
+                    version,
+                    9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400
+                ),
+            "expected schema 9, 901, 902, 903, 904, 905, 906, 907, 908, 1000, 1100, 1101, 1200, 1300 or 1400"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         if !exists {

@@ -171,6 +171,38 @@ class Measurement(unittest.TestCase):
         self.action("cancel")
         self.cli("integrity")
 
+    def test_break_uses_original_source_priority_and_experiment_scope(self):
+        self.setup_meter(resource="board", resume=False)
+        a = self.point(1, resource="board")
+        self.batch(a)
+        self.batch(a)
+        self.assertIsNone(self.action("measurements")["collection"]["blocked"])
+        self.register("next", previous="probe", break_reason="clock_reset",
+                      priority="optional", resource="board")
+        self.action("resume", error="essential_capture_unavailable")
+        self.assertEqual(self.action("show")["operations"], [])
+        # The hold is scoped to this experiment.
+        peer = self.g.start()["references"]["experiment"]
+        self.cli("experiment", "resume", peer)
+        self.assertTrue(self.cli("experiment", "show", peer)["operations"])
+        self.action("cancel")
+        self.cli("integrity")
+
+    def test_conflicting_batch_blocks_once_and_remains_inspectable(self):
+        self.setup_meter(resource="board", resume=False)
+        a = self.point(1, resource="board")
+        b = dict(a, value="3.01")
+        ack = self.batch(a, b, command="8"*32)
+        self.assertEqual(ack["records"][1]["status"], "conflict")
+        self.assertEqual(ack, self.batch(a, b, command="8"*32))
+        self.assertEqual(self.batch(b)["records"][0]["status"], "duplicate")
+        self.action("resume", error="essential_capture_unavailable")
+        self.assertEqual(self.action("show")["operations"], [])
+        self.assertEqual(self.close(1)["conflicts"], 1)
+        self.assertEqual(self.compute(metric(attribution="shared", group="resource"))["status"], "invalid")
+        self.action("cancel")
+        self.cli("integrity")
+
     def test_gap_declared_before_late_delivery_and_rotation(self):
         self.setup_meter(priority="optional")
         self.batch(self.point(1),self.point(4,"sent"))
@@ -182,6 +214,7 @@ class Measurement(unittest.TestCase):
         self.assertEqual(self.batch(self.point(2))["records"][0]["status"],"conflict")
         self.register("next",previous="probe",break_reason="restart")
         self.assertTrue(self.action("measurements")["sources"][0]["coverage"]["broken"])
+        self.assertIsNone(self.action("measurements")["collection"]["blocked"])
         self.batch(self.point(3),error="source continuity lost")
         self.assertEqual(self.batch(self.point(1,source="next"),source="next")["through"],"1")
 

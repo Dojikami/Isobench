@@ -390,7 +390,8 @@ impl Store {
                     )
                     && !matches!(&input,Ok((wire::commands::Command{
                         request:wire::commands::Action::Measure{change,..},..
-                    },_)) if matches!(change["schema"].as_str(),Some("batch/1"|"gap/1"|"close/1")))
+                    },_)) if matches!(change["schema"].as_str(),Some("batch/1"|"gap/1"|"close/1"))
+                      || (change["schema"]=="source/1" && change["registration"]["previous"].is_string()))
                 {
                     bail!("inference_in_progress")
                 }

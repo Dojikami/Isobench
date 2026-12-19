@@ -120,6 +120,91 @@ class Evaluations(unittest.TestCase):
         self.assertEqual(compute()[1]["count"], "2")
         self.assertEqual(self.action("measurement", key, "--replay")["output"]["groups"], [approved])
 
+    def test_renew_expired_qualification_keeps_measurement_cutoffs(self):
+        from test_measurement import work, proof
+        self.prepare()
+        self.approve()
+        before = self.start()
+        first, = before["evaluations"]
+        def doc(schema, **kw):
+            return fixture.save(self.root / "change", dict(schema=schema+"/1", **kw))
+        def govern(schema, **kw):
+            return self.cli("governance", "apply", doc(schema, **kw))
+        def qualify(actor, evidence, command, ok=True, **kw):
+            args = dict(evaluation=first["id"], report_sha=first["report_sha"],
+                        method_sha=first["method_sha"], proof=evidence) | kw
+            return self.cli("--on-behalf-of", actor, "experiment", "measure", self.e,
+                            doc("qualification", **args), "--command-id", command*32, ok=ok)
+        def compute():
+            key = self.action("measure", doc("compute", name="credit", revision=1))["references"]["measurement"]
+            return key, self.action("measurement", key, "--replay")
+        def check(result, revision, issuer, count):
+            self.assertEqual(result["output"]["groups"][0]["count"], count)
+            rows = result["input"]["data"]["results"]
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertEqual(row["reviewer"], issuer)
+                self.assertEqual(row["qualification"]["revision"], revision)
+                self.assertEqual(row["reviewed"], first["report_sha"])
+
+        self.action("measure", doc("metric", metric=work(criteria=["fixture.1"], eligibility="independent")))
+        until = int(time.time())+600
+        for actor in ["auditor", "successor"]:
+            govern("actor.create", actor=actor, roles=["evaluator"], kind="human")
+            govern("representation.issue", actor=actor, action="*", target="*", expires=until)
+            for action in ["read", "evaluate", "qualify"]:
+                grant = govern("grant.issue", subject=actor, action=action, target=self.e,
+                               parent=None, delegable=False, expires=until)
+        expires = int(time.time())+4
+        prior = dict(proof("auditor"), expires=expires)
+        first_receipt = qualify("auditor", prior, "1")
+        self.assertEqual(first_receipt["references"]["revision"], 1)
+        key, original = compute()
+        check(original, 1, "auditor", "2")
+        while int(time.time()) < expires:
+            time.sleep(.05)
+        expired_key, expired = compute()
+        check(expired, 1, "auditor", "0")
+        self.assertEqual(expired["output"]["groups"][0]["status"], "unsupported")
+        renewal = proof("successor")
+        qualify("successor", renewal, "2", False, method_sha="0"*64)
+        qualify("successor", prior, "3", False)
+        govern("grant.revoke", grant=grant["grant"], revision=grant["revision"])
+        qualify("successor", renewal, "4", False)
+        govern("grant.issue", subject="successor", action="qualify", target=self.e,
+               parent=None, delegable=False, expires=until)
+        receipt = qualify("successor", renewal, "5")
+        self.assertEqual(receipt["references"]["revision"], 2)
+        self.assertEqual(qualify("successor", renewal, "5"), receipt)
+        self.assertEqual(qualify("auditor", prior, "1"), first_receipt)
+        check(compute()[1], 2, "successor", "2")
+        rows = self.action("measurements")["qualifications"]
+        self.assertEqual([(r["revision"], r["reviewer"]) for r in rows], [(1,"auditor"), (2,"successor")])
+        for k, result in [(key, original), (expired_key, expired)]:
+            self.assertEqual(self.action("measurement", k, "--replay"), result)
+        after = self.show()
+        for field in ("evaluations", "operations", "assessments", "result_revisions", "charges", "reservations"):
+            self.assertEqual(after[field], before[field])
+        self.cli("integrity")
+
+    def test_missing_required_criterion_prevents_failure(self):
+        from test_measurement import work
+        self.prepare()
+        fixture.save(self.root / "key", fixture.keys(left=[[9]], right=[[2]]))
+        self.scope = self.cli("plan", *self.inputs)["evaluation_scope"]
+        self.approve()
+        self.assertEqual({a["verdict"] for a in self.start()["assessments"]}, {"pass","fail"})
+        for n, criteria in enumerate([["fixture.1"], ["fixture.1", "missing"]], 1):
+            path = self.root / "change"
+            self.action("measure", fixture.save(path, dict(schema="metric/1",
+                        metric=dict(work(criteria=criteria), revision=n))))
+            key = self.action("measure", fixture.save(path, dict(schema="compute/1",
+                              name="credit",revision=n)))["references"]["measurement"]
+            row, = self.action("measurement", key, "--replay")["output"]["groups"]
+            self.assertEqual(row["tasks"], {"left":"fail","right":"pass"} if n==1 else
+                             {"left":"inconclusive","right":"inconclusive"})
+            self.assertEqual(row["count"], "1" if n==1 else "0")
+
     def test_correct_repeat_explore_and_preserve(self):
         self.prepare(fault="misgrade")
         before = self.start()

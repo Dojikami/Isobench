@@ -40,9 +40,11 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
         WHERE x.experiment=? ORDER BY x.rowid")?;
     let mut selected=rows("SELECT r.id,r.predecessor,r.perspective,r.criterion,r.selected,r.target,
           a.run,a.task,a.number,a.verdict,a.limitation,v.id AS evaluation,v.input_sha,v.report_sha,
-          q.reviewer,q.report_sha AS reviewed,CAST(q.proof AS TEXT) AS proof,t.clock,t.t_ns
+          q.reviewer,q.report_sha AS reviewed,q.revision AS qualification_revision,q.reviewed_at,
+          CAST(q.proof AS TEXT) AS proof,t.clock,t.t_ns
         FROM result_revisions r JOIN assessments a ON a.id=r.selected JOIN evaluations v ON v.id=a.evaluation
-        LEFT JOIN evaluation_qualifications q ON q.evaluation=v.id
+        LEFT JOIN evaluation_qualifications q ON q.evaluation=v.id AND q.revision=(
+            SELECT max(revision) FROM evaluation_qualifications WHERE evaluation=v.id)
         LEFT JOIN controller_times t ON t.activity=v.activity AND t.event='result_received'
         WHERE v.experiment=? AND r.perspective<>'exploratory' AND a.task IS NOT NULL ORDER BY r.rowid")?;
     let mut targets = BTreeSet::new();
@@ -61,6 +63,11 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
             reports.insert(id.clone(),json!({"method_sha":report["method_sha"],"qualification":report["qualification"],
                 "scope":report["approval"]["scope"],"limitations":report["approval"]["limitations"],"report_sha":row["report_sha"]}));
         }
+        let revision = row
+            .as_object_mut()
+            .unwrap()
+            .remove("qualification_revision")
+            .unwrap();
         let proof = row.as_object_mut().unwrap().remove("proof").unwrap();
         let mut qualified = false;
         if let Some(raw) = proof.as_str() {
@@ -68,7 +75,7 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
             qualified = q.expires > at
                 && row["report_sha"] == row["reviewed"]
                 && reports[&id]["qualification"] == "operator_evidence";
-            row["qualification"] = json!({"issuer":q.issuer,"evidence_sha":q.evidence_sha,"expires":q.expires,
+            row["qualification"] = json!({"revision":revision,"issuer":q.issuer,"evidence_sha":q.evidence_sha,"expires":q.expires,
                 "conditions":q.conditions,"limitations":q.limitations,"proof_sha":digest(&q)?});
         }
         row["eligible"] = json!(rule.eligibility == "diagnostic" || qualified);
@@ -79,7 +86,7 @@ pub(super) fn snapshot(s: &Store, e: &ExperimentId, rule: &Rule, at: i64) -> Res
         |r| r.get(0),
     )?;
     Ok(
-        json!({"workload_revision":preview,"runs":runs,"reports":reports,"results":selected,
+        json!({"verdict_rule":"complete_criteria/1","workload_revision":preview,"runs":runs,"reports":reports,"results":selected,
         "tasks":rows("SELECT t.* FROM planned_tasks t JOIN executions x ON x.id=t.run WHERE x.experiment=? ORDER BY t.rowid")?,
         "attempts":rows("SELECT t.*,a.target FROM attempts t JOIN executions x ON x.id=t.run
             LEFT JOIN assessment_targets a USING(run,task,number) WHERE x.experiment=? ORDER BY t.rowid")?,
@@ -92,6 +99,38 @@ pub(super) fn verify(s: &Store, e: &ExperimentId, data: &Value) -> Result<()> {
             digest(&assessment::read(s, e, id)?)? == report["report_sha"],
             "evaluation evidence changed"
         );
+    }
+    // Historical M14 cuts predate revision numbers. Their only proof is
+    // preserved as revision one by the upgrade. Never reselect on replay.
+    if crate::storage::current(&s.db)? {
+        let mut lookup = s.db.prepare_cached(
+            "SELECT proof FROM evaluation_qualifications
+            WHERE evaluation=? AND revision=? AND report_sha=? AND reviewer=?",
+        )?;
+        for row in array(&data["results"])? {
+            if let Some(q) = row.get("qualification") {
+                let revision = if data.get("verdict_rule").is_some() {
+                    q["revision"]
+                        .as_i64()
+                        .context("missing qualification revision")?
+                } else {
+                    1
+                };
+                let proof: Vec<u8> = lookup.query_row(
+                    params![
+                        text(&row["evaluation"])?,
+                        revision,
+                        text(&row["report_sha"])?,
+                        text(&row["reviewer"])?
+                    ],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    wire::hash(&proof) == q["proof_sha"],
+                    "qualification evidence changed"
+                );
+            }
+        }
     }
     for r in array(&data["runs"])? {
         if r["manifest_sha"].is_string() {
@@ -134,6 +173,12 @@ pub(super) fn reduce(data: &Value, rule: &Rule, format: &Format) -> Result<Value
     for run in array(&data["runs"])? {
         planned.entry(text(&run["planned"])?).or_default().push(run);
     }
+    // Only already sealed M14 snapshots use the earlier fail-first rule.
+    let complete_criteria = match data.get("verdict_rule") {
+        None => false,
+        Some(rule) if rule == "complete_criteria/1" => true,
+        _ => bail!("unknown work verdict rule"),
+    };
     let results = array(&data["results"])?;
     let mut groups = vec![];
     for (plan, runs) in planned {
@@ -171,14 +216,14 @@ pub(super) fn reduce(data: &Value, rule: &Rule, format: &Format) -> Result<Value
                     .filter(|a| a["selected"] == 1)
                 {
                     found = true;
-                    let mut passed = true;
+                    let mut incomplete = false;
                     let mut failed = false;
                     for criterion in &rule.criteria {
                         let Some(j) = results
                             .iter()
                             .find(|v| v["target"] == a["target"] && v["criterion"] == *criterion)
                         else {
-                            passed = false;
+                            incomplete = true;
                             continue;
                         };
                         if rule.perspective == "actual" {
@@ -192,15 +237,18 @@ pub(super) fn reduce(data: &Value, rule: &Rule, format: &Format) -> Result<Value
                         }
                         if j["eligible"] != true {
                             t.unsupported = true;
-                            passed = false;
+                            incomplete = true;
                             continue;
                         }
-                        passed &= j["verdict"] == "pass";
-                        failed |= j["verdict"] == "fail";
+                        match j["verdict"].as_str() {
+                            Some("pass") => {}
+                            Some("fail") => failed = true,
+                            _ => incomplete = true,
+                        }
                     }
-                    t.pass |= passed;
+                    t.pass |= !failed && !incomplete;
                     t.fail |= failed;
-                    t.unknown |= !passed && !failed;
+                    t.unknown |= incomplete && (complete_criteria || !failed);
                 }
                 if !found
                     && (row["disposition"] != "unattempted"
@@ -238,4 +286,87 @@ pub(super) fn reduce(data: &Value, rule: &Rule, format: &Format) -> Result<Value
     Ok(
         json!({"groups":groups,"format":format,"policy":rule,"counting_unit":"planned_run_revision_task"}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Each pair is one selected target. A second row is another attempt
+    // on the same run or a retry of the same planned task.
+    fn outcome(pairs: &[(&str, &str)], retry: bool) -> Result<Value> {
+        let rule: Rule = serde_json::from_value(
+            json!({"criteria":["a","b"],"eligibility":"independent","perspective":"original",
+            "rate":{"unit":"tasks_per_hour","precision":18,"scale":0,"rounding":"exact"}}),
+        )?;
+        let format: Format = serde_json::from_value(
+            json!({"unit":"tasks","precision":10,"scale":0,"rounding":"exact"}),
+        )?;
+        let mut data = json!({"verdict_rule":"complete_criteria/1","runs":[],"tasks":[],"attempts":[],"results":[],"gaps":[]});
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            let run = if retry { i } else { 0 };
+            if retry || i == 0 {
+                data["runs"].as_array_mut().unwrap().push(json!({"run":run,"planned":"plan","state":"completed","manifest_sha":"verified"}));
+                data["tasks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"run":run,"task":"one","disposition":"produced"}));
+            }
+            data["attempts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"run":run,"task":"one","target":i,"selected":1}));
+            for (criterion, verdict) in [("a", *a), ("b", *b)] {
+                if verdict != "missing" {
+                    data["results"].as_array_mut().unwrap().push(json!({"target":i,"criterion":criterion,
+                        "eligible":verdict!="unsupported","verdict":if verdict=="unsupported"{"pass"}else{verdict}}));
+                }
+            }
+        }
+        Ok(reduce(&data, &rule, &format)?["groups"][0].clone())
+    }
+
+    #[test]
+    fn complete_failure_requires_every_required_verdict() -> Result<()> {
+        for (other, status) in [
+            ("fail", "fail"),
+            ("pass", "fail"),
+            ("missing", "inconclusive"),
+            ("inconclusive", "inconclusive"),
+            ("unsupported", "unsupported"),
+        ] {
+            for pair in [("fail", other), (other, "fail")] {
+                let row = outcome(&[pair], false)?;
+                assert_eq!(row["tasks"]["one"], status, "{pair:?}");
+                assert_eq!(row["count"], "0");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attempts_and_retries_never_combine_partial_targets_or_multiply_credit() -> Result<()> {
+        for retry in [false, true] {
+            for (second, status) in [
+                (("fail", "pass"), "fail"),
+                (("pass", "missing"), "inconclusive"),
+                (("inconclusive", "fail"), "inconclusive"),
+                (("unsupported", "fail"), "unsupported"),
+                (("pass", "pass"), "pass"),
+            ] {
+                let row = outcome(&[("pass", "fail"), second], retry)?;
+                assert_eq!(row["tasks"]["one"], status);
+                assert_eq!(row["count"], if status == "pass" { "1" } else { "0" });
+            }
+            let disjoint = outcome(&[("pass", "missing"), ("missing", "pass")], retry)?;
+            assert_eq!(disjoint["tasks"]["one"], "inconclusive");
+            let row = outcome(
+                &[("unsupported", "fail"), ("pass", "pass"), ("pass", "pass")],
+                retry,
+            )?;
+            assert_eq!(row["tasks"]["one"], "pass");
+            assert_eq!(row["count"], "1");
+        }
+        Ok(())
+    }
 }
