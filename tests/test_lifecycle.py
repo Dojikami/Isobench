@@ -7,6 +7,7 @@ import sqlite3
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -167,7 +168,7 @@ class Lifecycle(unittest.TestCase):
         out = self.base / "out"
         exported = self.cli("export", self.run_id, out, "--include-protected")
         self.assertEqual(self.cli("check", out, "--expect", exported["record_sha"])["semantic_recheck"], "agreed")
-        subprocess.run(["python", "-I", "-B", ROOT / "tools/audit_method.py", out,
+        subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/audit_method.py", out,
                         "--expect", exported["record_sha"]], capture_output=True, check=True)
 
     def test_failed_publication_and_retry(self):

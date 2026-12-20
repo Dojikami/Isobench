@@ -80,6 +80,8 @@ class GuestCapacity(Custody, SharedGuests):
         self.start()
         second = self.assignment()
         gate = threading.Event()
+        # The fixture must not open the gate before the client's own deadline.
+        self.server.reply_wait_seconds = 1 + self.binding["inference"]["timeout_ms"] / 1000
         self.server.gates = {1: gate}
         self.addCleanup(gate.set)
         self.select(second, 2, "2"*64)

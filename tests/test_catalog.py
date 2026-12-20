@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -205,7 +206,7 @@ class Catalog(unittest.TestCase):
         self.assertNotIn("wasm32-unknown-unknown", path.read_text())
         seal = done["record_sha"]
         self.cli("--profile", self.profile, "check", out, "--expect", seal)
-        audit = subprocess.check_output(["python", "-I", "-B", ROOT / "tools/audit_method.py",
+        audit = subprocess.check_output([sys.executable, "-I", "-B", ROOT / "tools/audit_method.py",
                                         out, "--expect", seal], cwd=self.root)
         self.assertEqual(json.loads(audit)["verification"], "independent_reference_replay")
         self.assertFalse(self.home.exists())

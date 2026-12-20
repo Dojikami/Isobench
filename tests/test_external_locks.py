@@ -248,7 +248,15 @@ class ExternalLocks(unittest.TestCase):
         with held(self.home / "inference.lock"):
             self.cli("integrity", "--migrate-locks", error="another writer")
         self.assertFalse((self.guard / "control").exists())
-        shutil.copytree(self.home, self.base / "old")
+        # The stopped legacy controller may leave a Unix socket. Keep every
+        # durable file, including any regular file with the same name.
+        def transient(root, names):
+            endpoint = Path(root) / "controller.sock"
+            if Path(root) == self.home and not endpoint.is_symlink() and endpoint.is_socket():
+                return ["controller.sock"]
+            return []
+
+        shutil.copytree(self.home, self.base / "old", ignore=transient)
         self.assertEqual(self.cli("integrity", "--migrate-locks"), point)
         self.home.rename(self.base / "current")
         (self.base / "old").rename(self.home)
