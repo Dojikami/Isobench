@@ -1,5 +1,6 @@
 """Controller lifetimes, integrity invalidation and concurrent commands."""
 import json
+import os
 import time
 import hashlib
 import sqlite3
@@ -321,6 +322,8 @@ class Governed(Resident, AgentFixture):
                     supervisors.add(item["data"]["supervisor_pid"])
                 if kind == "call_intent":
                     adapters.add(item["data"]["adapter_pid"])
+                if kind == "call_observed" and os.name == "posix":
+                    self.assertFalse(item["data"]["adapter_retained"])
             self.assertFalse(data)
             self.assertEqual((self.root / "checkpoints" / "allocations" / path.name).read_bytes(), chain + b"!")
             calls = [row for row in rows if row["parent"] == op]
@@ -329,7 +332,7 @@ class Governed(Resident, AgentFixture):
             self.assertEqual(calls[0]["observed_revision"] - calls[0]["reserved_revision"], 1)
         self.assertEqual(len(supervisors), 1)
         self.assertNotIn(self.controller.pid, supervisors)
-        self.assertEqual(len(adapters), 2)
+        self.assertEqual(len(adapters), 2 if os.name == "nt" else len(rows))
         with sqlite3.connect(self.home / "controller.sqlite") as db:
             self.assertEqual(db.execute("SELECT seq,count(*) FROM supervisor_checkpoints WHERE revision IS NOT NULL GROUP BY seq").fetchall(), [(22, 2)])
         db.close()
