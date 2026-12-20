@@ -115,26 +115,34 @@ impl Owner {
 // No disconnected authority. Renewal confirms ongoing contact. It cannot
 // replace the original grant, extend expiry or change any allocation.
 const LEASE: Duration = Duration::from_millis(1500);
+// One terminal budget: a stop write (40 ms), a possible failed-write
+// abort (500 ms), parallel launcher/service grace (850/160 ms), tree
+// confirmation (500 ms), then scheduling and persistence margin.
+pub(super) const CLEANUP: Duration = Duration::from_millis(2200);
+pub(crate) const OBSERVE: Duration = Duration::from_millis(2500);
 // A blocked journal flush must not allow an owned job to survive contact
 // loss. Normal cancellation cooperates first. Closing this process releases
 // the non-inheritable Windows job handles even if the main thread is stuck.
-fn watchdog(since: Instant, expiry: i64) -> Result<mpsc::Sender<Instant>> {
+fn watchdog(since: Instant, end: Instant) -> mpsc::Sender<Option<Instant>> {
     let (tx, rx) = mpsc::channel();
-    let remaining = Duration::from_secs(expiry.try_into()?)
-        .saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?);
-    let end = Instant::now() + remaining;
     std::thread::spawn(move || {
         let mut start = since;
         loop {
             let bound = end.min(start + LEASE) + Duration::from_millis(200);
             match rx.recv_timeout(bound.saturating_duration_since(Instant::now())) {
-                Ok(next) => start = next,
+                Ok(Some(next)) => start = next,
+                // Only the irrevocably fenced terminal path can enter
+                // this state. Never accept another renewal or reset its timer.
+                Ok(None) => match rx.recv_timeout(CLEANUP) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    _ => std::process::exit(1),
+                },
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => std::process::exit(1),
             }
         }
     });
-    Ok(tx)
+    tx
 }
 pub(super) struct Lease<'a> {
     input: &'a mpsc::Receiver<Value>,
@@ -144,7 +152,8 @@ pub(super) struct Lease<'a> {
     since: Cell<Instant>,
     round: Cell<u32>,
     fenced: Cell<bool>,
-    watchdog: mpsc::Sender<Instant>,
+    end: Instant,
+    watchdog: mpsc::Sender<Option<Instant>>,
 }
 impl<'a> Lease<'a> {
     pub fn activate(
@@ -166,6 +175,11 @@ impl<'a> Lease<'a> {
                 && expiry > governance::now()?,
             "stale activation"
         );
+        let start = Instant::now();
+        let remaining = Duration::from_secs(expiry.try_into()?)
+            .saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?);
+        ensure!(!remaining.is_zero(), supervision::Deadline);
+        let end = start + remaining;
         Ok(Self {
             input,
             owner: id,
@@ -174,13 +188,23 @@ impl<'a> Lease<'a> {
             since: Cell::new(requested),
             round: Cell::new(0),
             fenced: Cell::new(false),
-            watchdog: watchdog(requested, expiry)?,
+            end,
+            watchdog: watchdog(requested, end),
         })
+    }
+    pub fn end_execution(&self) {
+        self.fenced.set(true);
+        let _ = self.watchdog.send(None);
+    }
+    fn remaining(&self) -> Duration {
+        self.end
+            .min(self.since.get() + LEASE)
+            .saturating_duration_since(Instant::now())
     }
     pub fn fast(&self) -> Result<()> {
         ensure!(!self.fenced.replace(true), "fenced authority");
         ensure!(
-            self.since.get().elapsed() < LEASE && governance::now()? < self.expiry,
+            !self.remaining().is_zero() && governance::now()? < self.expiry,
             supervision::Deadline
         );
         contact(self.input)?;
@@ -202,18 +226,14 @@ impl<'a> Lease<'a> {
             out.write_all(b"\n")?;
             out.flush()?;
         }
-        let reply = self
-            .input
-            .recv_timeout(LEASE.saturating_sub(self.since.get().elapsed()))?;
+        let reply = self.input.recv_timeout(self.remaining())?;
         let mut expected = request;
         expected["schema"] = json!("supervision.renew/1");
         ensure!(
-            reply == expected
-                && self.since.get().elapsed() < LEASE
-                && governance::now()? < self.expiry,
+            reply == expected && !self.remaining().is_zero() && governance::now()? < self.expiry,
             "lost renewal"
         );
-        self.watchdog.send(start)?;
+        self.watchdog.send(Some(start))?;
         self.since.set(start);
         self.round.set(self.round.get() + 1);
         self.fenced.set(false);
@@ -290,6 +310,62 @@ pub(super) fn settings(plan: &Allocation) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tight_expiry_fences_dispatch_but_allows_terminal_cleanup() -> Result<()> {
+        // Exercise the actual watchdog in a subprocess: a stuck supervisor
+        // must die, including one stuck after the one-way cleanup transition.
+        const CASE: &str = "ISOBENCH_WATCHDOG_TEST";
+        if let Ok(scenario) = std::env::var(CASE) {
+            let (_tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            let end = start + Duration::from_millis(40);
+            let lease = Lease {
+                input: &rx,
+                owner: crate::id(),
+                revision: 1,
+                expiry: governance::now()? + 30,
+                since: Cell::new(start),
+                round: Cell::new(0),
+                fenced: Cell::new(false),
+                end,
+                watchdog: watchdog(start, end),
+            };
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(lease.fast().is_err());
+            if scenario != "stalled" {
+                lease.end_execution();
+                assert!(lease.check().is_err());
+                assert_eq!(lease.round.get(), 0);
+            }
+            std::thread::sleep(if scenario == "cleanup" {
+                Duration::from_millis(600)
+            } else {
+                OBSERVE + Duration::from_secs(1)
+            });
+            return Ok(());
+        }
+        for scenario in ["cleanup", "stalled", "stalled_cleanup"] {
+            let start = Instant::now();
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .arg("tight_expiry_fences_dispatch_but_allows_terminal_cleanup")
+                .env(CASE, scenario)
+                .output()?;
+            let elapsed = start.elapsed();
+            if scenario == "cleanup" {
+                assert!(output.status.success());
+            } else {
+                assert_eq!(output.status.code(), Some(1));
+                let budget = if scenario == "stalled" {
+                    Duration::from_millis(200)
+                } else {
+                    CLEANUP
+                };
+                assert!(elapsed >= budget && elapsed < budget + Duration::from_secs(1));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn activation_bound_to_original_generation_operation_and_owner() -> Result<()> {
         let now = governance::now()?;

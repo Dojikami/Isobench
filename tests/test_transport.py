@@ -2,6 +2,8 @@
 import hashlib
 from http.server import ThreadingHTTPServer
 import json
+import os
+import signal
 from pathlib import Path
 import queue
 import runpy
@@ -138,6 +140,18 @@ class Transport(unittest.TestCase):
         result = subprocess.run([*PYTHON, "-c", code, TRANSPORT], input=b"", capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"invalid service transport", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX transport signals")
+    def test_signal_reaps_foreground_worker_without_receipt(self):
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            self.launch(*PYTHON, "-c", "import os,time; print(os.getpid(),flush=True); time.sleep(30)")
+            self.write(line(START))
+            pid = self.receive()
+            self.proc.send_signal(sig)
+            self.assertNotEqual(self.proc.wait(timeout=3), 0)
+            self.assertEqual(self.frames.get(timeout=2), b"")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
     def exchange(self, service, n, body, fault=None):
         op = f"{n:032x}"

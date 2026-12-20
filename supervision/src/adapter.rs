@@ -46,7 +46,7 @@ pub struct Session {
     replies: Receiver<Vec<u8>>,
     unread: Arc<AtomicUsize>,
     transport: Transport,
-    cooperative_stop: bool,
+    cooperative_stop: Duration,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -54,14 +54,29 @@ impl Drop for Session {
     }
 }
 impl Session {
+    /// Start independent service and workload stops before collecting any
+    /// result. Do not short-circuit on an unconfirmed tree or a lost worker.
+    pub fn stop_all(sessions: impl IntoIterator<Item = Self>) -> bool {
+        thread::scope(|scope| {
+            let jobs: Vec<_> = sessions
+                .into_iter()
+                .map(|mut s| scope.spawn(move || s.stop_and_wait()))
+                .collect();
+            let mut ceased = true;
+            for job in jobs {
+                ceased &= job.join().unwrap_or(false);
+            }
+            ceased
+        })
+    }
     /// Confirm the owned local tree independently of the state of its pipes.
     pub fn stop_and_wait(&mut self) -> bool {
         if let Some(b) = self.stopped {
             return b;
         }
         self.input.take();
-        if self.cooperative_stop {
-            let until = Instant::now() + Duration::from_millis(160);
+        if !self.cooperative_stop.is_zero() {
+            let until = Instant::now() + self.cooperative_stop;
             while Instant::now() < until {
                 if self.child.try_wait().is_ok_and(|s| s.is_some()) {
                     break;
@@ -214,7 +229,7 @@ impl Session {
             replies,
             unread,
             transport: Transport::Ordinary,
-            cooperative_stop: false,
+            cooperative_stop: Duration::ZERO,
         })
     }
 
@@ -222,7 +237,12 @@ impl Session {
         self.child.id()
     }
     pub fn enable_cooperative_stop(&mut self) {
-        self.cooperative_stop = true;
+        self.cooperative_stop = Duration::from_millis(160);
+    }
+
+    /// Only for the terminated workload launcher to report exit timing.
+    pub fn allow_launcher_exit(&mut self) {
+        self.cooperative_stop = Duration::from_millis(850);
     }
 
     pub fn send(&mut self, message: &Value, deadline: Instant) -> Result<()> {
@@ -271,7 +291,7 @@ impl Session {
             Ok(())
         })();
         if result.is_err() {
-            self.cooperative_stop = false;
+            self.cooperative_stop = Duration::ZERO;
             self.stop_and_wait();
         }
         result
@@ -407,6 +427,29 @@ mod transport_tests {
             assert_eq!(request(&mut s, "spawn")?, n);
         }
         Ok(s)
+    }
+
+    #[test]
+    fn stalled_trees_share_grace_and_failed_stop_is_sticky() -> Result<()> {
+        // Force an unconfirmed stop after the real containment operation.
+        // A repeat observation (including Drop) must never upgrade it.
+        let mut failed = launch(0)?;
+        assert!(failed.stop_and_wait());
+        failed.stopped = Some(false);
+        assert!(!failed.stop_and_wait());
+        let mut sessions = vec![failed];
+        let args = ["--exact", FIXTURE, "--skip", "transport_child"].map(String::from);
+        for _ in 0..3 {
+            let mut stalled = Session::start(&env::current_exe()?, &args)?;
+            stalled.cooperative_stop = Duration::from_millis(500);
+            sessions.push(stalled);
+        }
+        let start = Instant::now();
+        assert!(!Session::stop_all(sessions));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(500));
+        assert!(elapsed < Duration::from_millis(1300), "{elapsed:?}");
+        Ok(())
     }
 
     #[test]

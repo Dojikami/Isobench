@@ -152,7 +152,7 @@ impl Work<'_> {
             );
             let discovery = (Instant::now() + remaining.min(Duration::from_secs(10))).min(self.end);
             let setup = Instant::now();
-            let (mut session, reuse, key, mode) =
+            let (session, reuse, mode) =
                 channels.connect(tool, self.frame[protocol].clone(), &plan, discovery, || {
                     self.check()
                 })?;
@@ -251,12 +251,8 @@ impl Work<'_> {
             if !permitted {
                 return Ok(json!({"failure":Failure::Restricted}));
             }
-            if reuse || transport {
-                *(if tool {
-                    &mut channels.tool
-                } else {
-                    &mut channels.chat
-                }) = Some((key, session));
+            if !reuse && !transport {
+                channels.retire(tool)?;
             }
             generated |= !tool;
             message = json!({"seq":seq,"action":call.action,"result":result.text});
@@ -274,6 +270,7 @@ pub(super) fn run(
     channels: &mut Channels,
     input: &mpsc::Receiver<Value>,
     owner: &Owner,
+    cleaning: &AtomicBool,
 ) -> Result<()> {
     let plan = &budget.plan;
     if let Some(rt) = &plan.runtime {
@@ -429,10 +426,16 @@ pub(super) fn run(
             json!({"failure":reason})
         }
     };
+    let runtime = budget.plan.runtime.is_some();
+    if runtime {
+        work.lease.end_execution();
+        cleaning.store(true, Ordering::Release);
+    }
     let mut stop_sent = None;
     if budget.plan.runtime.is_some() && result.get("failure").is_some() {
         // No acknowledgement can release a remote hold. Bound the attempt
         // even when the runtime is stuck or its transport is broken.
+        work.harness.allow_launcher_exit();
         stop_sent = Some(
             work.harness
                 .send(
@@ -442,12 +445,12 @@ pub(super) fn run(
                 .is_ok(),
         );
     }
-    let mut transport_ceased = work.harness.stop_and_wait();
-    if budget.plan.runtime.is_some() {
-        transport_ceased &= channels.close();
-    }
+    let transport_ceased = if runtime || result.get("failure").is_some() {
+        channels.close(work.harness)
+    } else {
+        work.harness.stop_and_wait()
+    };
     let local_ceased = transport_ceased && budget.plan.workload_sha.is_none();
-    drop(work.harness);
     let elapsed = budget.started.elapsed().as_micros();
     let mut finish = json!({"digest":digest(&result)?,"control":work.lease.progress(),"elapsed_us":elapsed,"local_ceased":local_ceased,"failure":result.get("failure")});
     if budget.plan.runtime.is_some() {

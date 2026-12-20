@@ -413,9 +413,17 @@ A stop, wrong owner, expired challenge or mismatched revision prevents
 dispatch. Active supervisors request contact after 400 ms. Each renewal
 echoes a fresh challenge and ordered round. Its 1.5 second allowance starts
 at request time and cannot extend the original permission or budget.
-The local watchdog adds 200 ms for cleanup before exiting a stalled
-supervisor. Loss of the private controller pipe also has a 500 ms exit
-fallback. These are configured thresholds under a functioning local OS.
+The supervisor caps each renewal wait by the earlier of its monotonic
+grant deadline and its contact deadline. The local watchdog exits a stalled
+supervisor 200 ms after that bound. Loss of the private controller pipe
+also has a 500 ms exit fallback. A workspace assignment gets additional
+cleanup time only after the supervisor permanently fences its lease.
+The watchdog then allows 2.2 seconds for shutdown and witness persistence.
+On controller loss the EOF fallback caps this at 2.2 seconds from EOF.
+The controller observes a failed session for up to 2.5 seconds after its
+stop request, without renewing or accepting a result. These are configured
+thresholds under a functioning local OS. A crash or stalled flush can
+still leave shutdown unobserved.
 
 The supervisor records requested, sent and locally checked settings.
 Effective local limits cover permitted calls and their reservations.

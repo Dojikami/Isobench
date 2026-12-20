@@ -264,7 +264,7 @@ pub async fn run(
         // open through nested service and broker cleanup. Never renew or
         // import a reply here. Its lease watchdog remains independent.
         link.stop(&mut session);
-        let until = Instant::now() + Duration::from_millis(1500);
+        let until = Instant::now() + supervisor::OBSERVE;
         while Instant::now() < until && session.poll().is_ok() {
             crate::runtime::turn().await;
         }

@@ -275,6 +275,21 @@ elapsed time, stop and local transport observations and pending progress.
 This leaves the admitted head unchanged. No new call, response, handoff
 or settlement can be imported from the observation.
 
+Read `transport_ceased` as an aggregate observation of local processes.
+The supervisor owns each service tree from startup, including during
+discovery, active calls and receipt checks. It retires a one-use tree
+only after confirmed termination. At shutdown it stops the workload,
+chat and tool trees in parallel and includes prior failed stops in the
+result. False means at least one tree lacked confirmation. A missing
+observation is unknown.
+
+After fencing its lease, the supervisor can spend 40 ms sending a stop,
+allow a failed workload launcher 850 ms to report exit and give service
+launchers 160 ms to cooperate. Local tree termination polls for up to
+500 ms. A failed write can trigger a separate immediate abort and tree
+check. These attempts share the [watchdog budget](implementation.md).
+Retain missing launcher times as gaps even with a clean local stop.
+
 Preserve both the journal and its separate witness. Once the supervisor
 has exited, acknowledge and back up the exact pair using the offline
 integrity commands. Verification rejects changes to covered observations.

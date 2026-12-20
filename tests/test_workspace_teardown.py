@@ -3,10 +3,11 @@ import hashlib
 import json
 import os
 import time
+import unittest
 
 import test_delegation
 from test_adapters import frames
-from test_workspace import WorkspaceFixture
+from test_workspace import FIXTURE, WorkspaceFixture
 
 
 class Teardown(WorkspaceFixture):
@@ -27,6 +28,18 @@ class Teardown(WorkspaceFixture):
         return exited
 
     def start_blocked(self, phase="workspace"):
+        if phase == "tool":
+            # Hold an active one-use tool alongside an already used chat
+            # transport. Track both jobs independently from the launcher.
+            adapter = self.binding["inference"]
+            peer = str(FIXTURE.with_name("transport_peer.py"))
+            adapter["run_transport"] = True
+            adapter["dependencies"].append(peer)
+            adapter["args"] = ["-I", "-B", peer, "normal", *adapter["args"][4:]]
+            marker = self.root / "tool-ready"
+            self.binding["tool"]["args"][-1:] = [
+                "-c", "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ok'); time.sleep(15)",
+                str(marker)]
         self.launch("ignore" if phase == "workspace" else "normal")
         if phase == "post":
             self.server.release.clear()
@@ -39,7 +52,8 @@ class Teardown(WorkspaceFixture):
         elif phase == "discovery":
             self.assertTrue(self.server.discovered.wait(10))
         else:
-            marker = self.directory / "running"
+            if phase == "workspace":
+                marker = self.directory / "running"
             until = time.monotonic() + 10
             while not marker.exists() or not marker.stat().st_size:
                 self.assertLess(time.monotonic(), until)
@@ -57,6 +71,10 @@ class Teardown(WorkspaceFixture):
         if phase == "post":
             self.assertEqual(rows[-1]["event"], "call_intent")
             self.exited.append(self.watch(rows[-1]["data"]["adapter_pid"]))
+        if phase == "tool":
+            intents = [row["data"] for row in rows if row["event"] == "call_intent"]
+            self.assertEqual([i["adapter_session"] for i in intents], ["transport_opened", "single_use"])
+            self.exited.extend(self.watch(i["adapter_pid"]) for i in intents)
         self.assertNotIn(b"!", self.pins)
 
     def wait_for_stop(self, started, lost=False):
@@ -151,11 +169,24 @@ class Teardown(WorkspaceFixture):
         self.assertEqual(call["allocation"], "returned")
 
     def test_controller_loss(self):
+        # A launcher writing exit timing after the old 500 ms EOF fallback.
+        marker = self.root / "launcher-exited"
+        self.binding["workload"]["args"][2:2] = [
+            "-c", """import pathlib,runpy,sys,time
+marker = pathlib.Path(sys.argv[1])
+sys.argv = sys.argv[2:]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+finally:
+    time.sleep(.55)
+    marker.touch()
+""", str(marker)]
         self.start_blocked()
         started = time.monotonic()
         self.controller.kill()
         self.controller.wait(5)
         self.wait_for_stop(started, lost=True)
+        self.assertTrue(marker.exists())
         self.serve()
         self.cli(*self.resume)
         self.assertEqual(self.held()["agent_calls"], [])
@@ -165,6 +196,18 @@ class Teardown(WorkspaceFixture):
         self.assertEqual([r["event"] for r in rows[3:]], ["finished"])
         self.assertFalse(rows[-1]["data"]["local_ceased"])
         self.assertTrue(rows[-1]["data"]["transport_ceased"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows job containment")
+    def test_cancel_active_tool_and_cached_chat(self):
+        self.start_blocked("tool")
+        started = time.monotonic()
+        self.cli("experiment", "cancel", self.e)
+        self.wait_for_stop(started)
+        self.fenced()
+        state = self.held()
+        self.assertEqual(state["inference_budget"]["consumed"], 1)
+        self.assertEqual(state["tool_budget"]["committed"], 1)
+        self.assertEqual(self.server.paths, ["/v1/models", "/v1/chat/completions"])
 
     def test_cancel_during_post_never_delivers_late_reply(self):
         self.start_blocked("post")

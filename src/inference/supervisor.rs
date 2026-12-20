@@ -8,7 +8,11 @@ use crate::installation::{Adapter, ToolAdapter};
 use std::{
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 use wire::commands::canonical;
 
@@ -238,7 +242,7 @@ mod acknowledgements;
 pub use acknowledgements::acknowledge;
 pub(crate) use acknowledgements::check_coverage;
 mod control;
-pub(crate) use control::{Link, Owner};
+pub(crate) use control::{Link, OBSERVE, Owner};
 mod journal;
 use journal::Journal;
 pub(crate) use journal::segment;
@@ -250,12 +254,31 @@ struct Channels {
     tool: Option<(String, Session)>,
 }
 impl Channels {
-    fn close(&mut self) -> bool {
-        let mut ceased = true;
-        for (_, mut channel) in [self.chat.take(), self.tool.take()].into_iter().flatten() {
-            ceased &= channel.stop_and_wait();
+    fn slot(&mut self, tool: bool) -> &mut Option<(String, Session)> {
+        if tool { &mut self.tool } else { &mut self.chat }
+    }
+    fn session(&mut self, tool: bool) -> Result<&mut Session> {
+        Ok(&mut self.slot(tool).as_mut().context("missing adapter")?.1)
+    }
+    // Keep the owner in its slot from spawn through handshake, dispatch
+    // and close receipt. A failed stop stays there with its negative result.
+    fn retire(&mut self, tool: bool) -> Result<()> {
+        let slot = self.slot(tool);
+        if let Some((_, session)) = slot {
+            ensure!(session.stop_and_wait(), "unconfirmed adapter termination");
+            *slot = None;
         }
-        ceased
+        Ok(())
+    }
+    fn close(&mut self, harness: Session) -> bool {
+        Session::stop_all(
+            std::iter::once(harness).chain(
+                [self.chat.take(), self.tool.take()]
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, s)| s),
+            ),
+        )
     }
     fn connect(
         &mut self,
@@ -264,7 +287,7 @@ impl Channels {
         allocation: &Allocation,
         deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
-    ) -> Result<(Session, bool, String, &'static str)> {
+    ) -> Result<(&mut Session, bool, &'static str)> {
         let (program, mut args, persistent, transport, mut sha) = if tool {
             let a: ToolAdapter = serde_json::from_value(config)?;
             let pin = a.pin()?;
@@ -300,28 +323,23 @@ impl Channels {
             allocation.bind_instance(&mut args)?;
             sha = digest(&(&sha, instance, &allocation.parent))?;
         }
-        let cached = if tool {
-            self.tool.take()
-        } else {
-            self.chat.take()
-        };
-        let mode = if let Some((key, mut s)) = cached {
+        let mode = if let Some((key, s)) = self.slot(tool) {
             if transport {
                 ensure!(
-                    key == sha && s.transport_idle(),
+                    *key == sha && s.transport_idle(),
                     "lost or changed transport"
                 );
                 check()?;
-                return Ok((s, false, sha, "transport_reused"));
+                return Ok((self.session(tool)?, false, "transport_reused"));
             }
-            let compatible = key == sha && persistent;
+            let compatible = *key == sha && persistent;
             if compatible && s.idle() {
                 check()?;
-                return Ok((s, true, sha, "reused"));
+                return Ok((self.session(tool)?, true, "reused"));
             }
             // Only replace a lost channel before offering this operation.
             // Once sent, even a broken write never triggers redelivery.
-            ensure!(s.stop_and_wait(), "unconfirmed idle adapter termination");
+            self.retire(tool)?;
             if compatible { "idle_lost" } else { "changed" }
         } else if transport {
             "transport_opened"
@@ -331,7 +349,10 @@ impl Channels {
             "single_use"
         };
         check()?;
-        let mut session = Session::start(&program, &args)?;
+        let session = &mut self
+            .slot(tool)
+            .insert((sha, Session::start(&program, &args)?))
+            .1;
         if tool || allocation.runtime.is_some() {
             session.enable_cooperative_stop();
         }
@@ -352,11 +373,11 @@ impl Channels {
                 "adapter session unavailable"
             );
         }
-        Ok((session, persistent, sha, mode))
+        Ok((session, persistent, mode))
     }
 }
 
-fn control() -> mpsc::Receiver<Value> {
+fn control(cleaning: Arc<AtomicBool>) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -381,7 +402,11 @@ fn control() -> mpsc::Receiver<Value> {
         }
         drop(tx);
         // Fallback for a stuck preparatory call before the first lease.
+        let until = Instant::now() + control::CLEANUP;
         std::thread::sleep(Duration::from_millis(500));
+        if cleaning.load(Ordering::Acquire) {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
         std::process::exit(1);
     });
     rx
@@ -489,7 +514,8 @@ pub(super) fn refusal(offer: &str) -> Value {
 }
 
 pub fn run() -> Result<()> {
-    let input = control();
+    let cleaning = Arc::new(AtomicBool::new(false));
+    let input = control(cleaning.clone());
     let mut channels = Channels::default();
     let mut controller = None;
     while let Ok(start) = input.recv() {
@@ -528,7 +554,15 @@ pub fn run() -> Result<()> {
             started: Instant::now(),
         };
         if start["schema"] == "agent.assign/1" {
-            allocation::run(&start, &mut budget, &mut channels, &input, &owner)?;
+            allocation::run(
+                &start,
+                &mut budget,
+                &mut channels,
+                &input,
+                &owner,
+                &cleaning,
+            )?;
+            cleaning.store(false, Ordering::Release);
             if budget.plan.instance_sha.is_some() {
                 channels = Channels::default();
             }
@@ -549,7 +583,7 @@ pub fn run() -> Result<()> {
         let mut journal = Journal::create(&op)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let setup = Instant::now();
-        let (mut adapter, reuse, key, mode) = channels.connect(
+        let (adapter, reuse, mode) = channels.connect(
             false,
             start["adapter"].clone(),
             &allocation,
@@ -650,8 +684,8 @@ pub fn run() -> Result<()> {
             json!({"digest":digest(&value)?,"control":lease.progress(),"adapter_retained":reuse}),
         )?;
         journal.reply(value.clone())?;
-        if reuse {
-            channels.chat = Some((key, adapter));
+        if !reuse {
+            channels.retire(false)?;
         }
     }
     Ok(())

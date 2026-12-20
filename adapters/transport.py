@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -53,19 +54,39 @@ def control(reply, deadline):
         timer.cancel()
 
 
+starting = False
+interrupted = False
+
+
+def stop(signum, frame):
+    # Defer unwinding until Popen has returned an owned process handle.
+    global interrupted
+    if not interrupted:
+        interrupted = True
+        if not starting:
+            raise SystemExit(128 + signum)
+
+
 def worker(command, deadline):
     # On older POSIX Python, wait(timeout) polls and delays every short call.
     # Block on the child instead. The pinned service has its own tighter lease.
     require(time.monotonic() < deadline)
-    proc = subprocess.Popen(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
-    timer = threading.Timer(deadline - time.monotonic(), proc.kill)
-    timer.daemon = True
+    global starting
+    starting = True
+    proc = timer = None
     try:
+        proc = subprocess.Popen(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+        starting = False
+        require(not interrupted)
+        timer = threading.Timer(deadline - time.monotonic(), proc.kill)
+        timer.daemon = True
         timer.start()
         require(proc.wait() == 0 and time.monotonic() < deadline)
     finally:
-        timer.cancel()
-        if proc.poll() is None:
+        starting = False
+        if timer is not None:
+            timer.cancel()
+        if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=1)
     return proc.pid
@@ -93,6 +114,9 @@ def run(service, run_id, parent, instance, program, *args):
 
 
 if __name__ == "__main__":
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGHUP, stop)
     try:
         run(*sys.argv[1:])
     except (TypeError, ValueError, OSError, subprocess.SubprocessError, RecursionError):

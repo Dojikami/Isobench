@@ -70,7 +70,10 @@ class WorkspaceTransport(WorkspaceFixture):
         self.assertEqual((self.directory / "report.txt").read_bytes(), b"latest=51\n")
 
     def refused(self, fault, posts):
-        state, _ = self.exercise(fault)
+        state, journal = self.exercise(fault)
+        self.assertEqual(journal[-1]["event"], "finished")
+        self.assertTrue(journal[-1]["data"]["transport_ceased"])
+        self.assertTrue(any(r["kind"] == "guest" and not r["released_by"] for r in state["reservations"]))
         self.assertEqual(len(self.server.requests), posts)
         self.assertFalse(state["publications"])
         self.assertEqual(state["tool_budget"]["consumed"], 0)
