@@ -191,6 +191,9 @@ fn arm(store: &Store, e: &str) -> Result<Value> {
     for a in ["read", "evaluate", "analyze"] {
         store.permit(a, e)?;
     }
+    // Each authorization publishes an audit file. Drain and verify the live
+    // watch between arms while preserving the enclosing decision transaction.
+    store.history.check_live_session(db)?;
     let (run,eval,report):(String,String,String)=db.query_row("SELECT x.id,v.id,v.report_sha FROM executions x
         JOIN evaluations v ON v.source_run=x.id JOIN experiments e ON e.id=x.experiment
         WHERE e.id=?1 AND e.state<>'cancelled' AND v.outcome='assessed' AND v.report_sha IS NOT NULL

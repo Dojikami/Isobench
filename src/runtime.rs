@@ -447,7 +447,12 @@ impl Store {
         };
         let result = process();
         self.history.represent(&actor)?;
-        self.check_session()?;
+        if let Err(integrity) = self.check_session() {
+            return Err(match result {
+                Ok(_) => integrity,
+                Err(command) => integrity.context(format!("command failed: {command:#}")),
+            });
+        }
         let rt = self.runtime.as_mut().context("missing runtime")?;
         if let Some(launch) = rt.launch.take() {
             ensure!(rt.pending.is_none(), "undelivered resume");

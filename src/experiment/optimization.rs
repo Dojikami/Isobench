@@ -587,6 +587,7 @@ pub(super) fn authorize_family(db: &Connection, h: &History, search: &str) -> Re
             for action in ["read", "evaluate", "analyze"] {
                 governance::authorize(db, h, action, &e)?;
             }
+            h.check_live_session(db)?;
         }
     }
     Ok(())

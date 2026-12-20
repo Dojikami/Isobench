@@ -6,6 +6,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -92,7 +93,7 @@ pub(crate) struct Entry {
 pub struct History {
     pub(crate) live: Option<crate::storage::Live>,
     actor: String,
-    checks: std::cell::RefCell<Vec<String>>,
+    checks: RefCell<Vec<String>>,
     dirty: Arc<Mutex<Dirty>>,
     binding: Binding,
     guard: PathBuf,
@@ -100,8 +101,8 @@ pub struct History {
     seq: i64,
     head: String,
     index: Index,
-    failed: bool,
-    watch: Option<(i64, watch::Watch)>,
+    failed: Cell<bool>,
+    watch: Option<(i64, RefCell<watch::Watch>)>,
 }
 
 fn fingerprint(v: &Value) -> Result<String> {
@@ -109,22 +110,30 @@ fn fingerprint(v: &Value) -> Result<String> {
 }
 
 impl History {
-    pub fn check_session(&mut self, db: &Connection) -> Result<()> {
+    pub(crate) fn check_live_session(&self, db: &Connection) -> Result<()> {
+        if self.watch.is_some() {
+            self.check_session(db)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_session(&self, db: &Connection) -> Result<()> {
         if let Some(live) = &self.live {
             live.validate(None)?;
         }
-        if let Some((version, watch)) = &mut self.watch {
+        if let Some((version, watch)) = &self.watch {
             ensure!(
                 *version
                     == db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
                 "outcome_unknown: external database change"
             );
-            ensure!(!self.failed, "outcome_unknown: reopen writer");
-            self.failed = true;
+            ensure!(!self.failed.get(), "outcome_unknown: reopen writer");
+            self.failed.set(true);
             // NTFS can report an attribute write after a successful rename.
             // Check every such object against its independent digest.
             let mut checked = std::collections::BTreeSet::new();
             for (kind, name) in watch
+                .borrow_mut()
                 .check(self.seq)
                 .context("outcome_unknown: changed integrity store")?
             {
@@ -170,10 +179,10 @@ impl History {
                     )?;
                 }
             }
-            self.failed = false;
+            self.failed.set(false);
         }
         ensure!(
-            !self.failed && !present(&self.archive.join("publishing"))?,
+            !self.failed.get() && !present(&self.archive.join("publishing"))?,
             "outcome_unknown: publication unfinished"
         );
         if self.seq == 0 {
@@ -354,7 +363,7 @@ impl History {
         let watch = if matches!(access, Access::Resident(..)) {
             Some((
                 db.pragma_query_value(None, "data_version", |row| row.get(0))?,
-                watch::Watch::new(&archive, &guard)?,
+                RefCell::new(watch::Watch::new(&archive, &guard)?),
             ))
         } else {
             None
@@ -371,7 +380,7 @@ impl History {
             seq: 0,
             head,
             index: Index::default(),
-            failed: false,
+            failed: Cell::new(false),
             watch,
         };
         match access {
@@ -812,11 +821,9 @@ impl History {
         decision: &str,
         abandoned: Option<&str>,
     ) -> Result<()> {
-        if self.watch.is_some() {
-            self.check_session(&tx)?;
-        }
-        ensure!(!self.failed, "outcome_unknown: reopen writer");
-        self.failed = true;
+        self.check_live_session(&tx)?;
+        ensure!(!self.failed.get(), "outcome_unknown: reopen writer");
+        self.failed.set(true);
         let dirty = std::mem::take(&mut *self.dirty.lock().expect("history tracking"));
         let all = self.seq == 0 || decision.starts_with("schema.upgrade");
         let (changes, rowids) =
@@ -885,7 +892,7 @@ impl History {
             self.publish(&bytes, Publication::Pending, &expected, &rowids)
         };
         finish().context("outcome_unknown: publication incomplete")?;
-        self.failed = false;
+        self.failed.set(false);
         Ok(())
     }
 }
