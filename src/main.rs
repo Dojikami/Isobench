@@ -123,7 +123,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Upgrade a verified, idle installation through schema 2000 to 2001 in place.
+        /// Upgrade a verified, idle installation through schema 2001 to 2100 in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.

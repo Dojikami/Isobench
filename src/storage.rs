@@ -17,7 +17,7 @@ use wire::digest;
 pub(crate) mod locks;
 pub(crate) use locks::{Live, RecoveryLocks, home_path};
 
-const SCHEMA: i64 = 2001;
+const SCHEMA: i64 = 2100;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -120,7 +120,10 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 2000 {
         db.execute_batch(include_str!("organization.sql"))?;
     }
-    db.execute_batch(include_str!("exchange.sql"))?;
+    if from < 2001 {
+        db.execute_batch(include_str!("exchange.sql"))?;
+    }
+    db.execute_batch(include_str!("optimization.sql"))?;
     // Only the installation owner receives newly introduced actions.
     // Fresh installations receive all grants from governance::bootstrap.
     if db.query_row(
@@ -150,7 +153,18 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         matches!(
             v,
             0 | 9 | 901
-                ..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400 | 1401 | 1700 | 2000 | SCHEMA
+                ..=908
+                    | 1000
+                    | 1100
+                    | 1101
+                    | 1200
+                    | 1300
+                    | 1400
+                    | 1401
+                    | 1700
+                    | 2000
+                    | 2001
+                    | SCHEMA
         ),
         "incompatible controller schema"
     );
@@ -175,6 +189,9 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("teams", v >= 2000),
         ("seats", v >= 2000),
         ("exchanges", v >= 2000),
+        ("searches", v >= 2100),
+        ("baseline_head", v >= 2100),
+        ("search_trials", v >= 2100),
         ("measurement_dependencies", v >= 1700),
         ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
@@ -789,6 +806,7 @@ impl Store {
     ) -> Result<()> {
         ensure!(record.verify()? == Stage::Pending, "expected pending work");
         let sha = if self.run_scope(&record.run)? == record.run {
+            crate::experiment::optimization::unreserved(&self.db, &record.definition)?;
             evidence::save(&self.path(&record.run, 0), record)?
         } else {
             ensure!(

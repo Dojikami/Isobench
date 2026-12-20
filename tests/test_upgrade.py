@@ -41,7 +41,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2001,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2100,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT subject,target FROM grants WHERE action='analyze'").fetchall(),
                              [("local", "*")])
@@ -144,19 +144,19 @@ class FromM192:
             prior = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             retained = records(db)
             teams = {}
-            if self.schema == 2000:
+            if self.schema >= 2000:
                 for table in ("teams", "seats", "exchanges"):
                     teams[table] = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
         view = super().upgrade()
         with closing(sqlite3.connect(store)) as db:
             history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             self.assertEqual(history[:-1], prior)
-            self.assertEqual(json.loads(history[-1][1])["decision"], f"schema.upgrade {self.schema} 2001")
+            self.assertEqual(json.loads(history[-1][1])["decision"], f"schema.upgrade {self.schema} 2100")
             self.assertEqual(records(db), retained)
             for table in ("teams", "seats", "exchanges"):
                 rows = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                 untouched = teams.get(table, [])
-                if table == "exchanges":
+                if table == "exchanges" and self.schema == 2000:
                     untouched = [row + (None,)*8 for row in untouched]
                 self.assertEqual(rows, untouched)
         return view
@@ -207,6 +207,24 @@ class M20ToolUpgrade(FromM20RC1, ToolUpgrade):
 
 
 class M20GuestUpgrade(FromM20RC1, M192GuestUpgrade):
+    pass
+
+
+class FromM201(FromM192):
+    source = "ISOBENCH_M201"
+    version = "isobench 0.20.1"
+    schema = 2001
+
+
+class M201InferenceUpgrade(FromM201, InferenceUpgrade):
+    pass
+
+
+class M201ToolUpgrade(FromM201, ToolUpgrade):
+    pass
+
+
+class M201GuestUpgrade(FromM201, M192GuestUpgrade):
     pass
 
 
@@ -451,7 +469,7 @@ class CompletionUpgrade(Upgrade, ServiceFixture):
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
             history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             self.assertEqual(history[:-1], prior)
-            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 2001")
+            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 2100")
             for table in ("replications", "analysis_revisions", "analysis_inputs"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
         checkpoint = self.cli("integrity")

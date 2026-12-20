@@ -183,6 +183,8 @@ impl Cli {
             Command::Experiment {
                 action:
                     experiment::Cli::Measure { file, .. }
+                    | experiment::Cli::Optimize { file }
+                    | experiment::Cli::Propose { file }
                     | experiment::Cli::Ingest { file, .. }
                     | experiment::Cli::Analyze { file, .. },
                 ..
@@ -242,6 +244,7 @@ pub fn client(mut cli: Cli) -> Result<()> {
                 | experiment::Cli::Load { .. }
                 | experiment::Cli::Range { .. }
                 | experiment::Cli::Lineage { .. }
+                | experiment::Cli::Search { .. }
                 | experiment::Cli::Analysis { .. }
                 | experiment::Cli::Impact { .. }
                 | experiment::Cli::Measurement { .. }

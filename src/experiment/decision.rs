@@ -155,6 +155,7 @@ pub fn apply(
             Ok(json!({"experiment":e,"planned":planned,"run":next,"predecessor":run}))
         }
         Action::Measure { .. } => bail!("measurement preparation required"),
+        Action::Optimize { .. } => bail!("optimization preparation required"),
         Action::Analyze { .. } => bail!("analysis preparation required"),
         Action::Reassess { .. } => bail!("evaluation approval required"),
         Action::Evaluate {

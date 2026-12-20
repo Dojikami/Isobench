@@ -113,6 +113,8 @@ pub enum Action {
         experiment: ExperimentId,
         change: Value,
     },
+    #[serde(rename = "optimization.apply/1")]
+    Optimize { change: Value },
     #[serde(rename = "analysis.create/1")]
     Analyze {
         experiment: ExperimentId,

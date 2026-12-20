@@ -5,6 +5,7 @@ pub(crate) mod assessment;
 mod decision;
 pub mod execution;
 pub(crate) mod measurement;
+pub(crate) mod optimization;
 pub mod query;
 mod replication;
 use crate::{
@@ -55,6 +56,18 @@ pub enum Cli {
     Measure {
         experiment: ExperimentId,
         file: PathBuf,
+    },
+    /// Apply a governed search, trial or baseline command.
+    Optimize {
+        file: PathBuf,
+    },
+    /// Import only a strategy reply. No other command is accepted here.
+    Propose {
+        file: PathBuf,
+    },
+    /// Inspect the protected audit history and distinct charge ledger.
+    Search {
+        search: String,
     },
     /// Record a revision from a complete plan and one or two measurement cuts.
     Analyze {
@@ -259,6 +272,21 @@ impl Cli {
                 experiment,
                 change: wire::decode(&evidence::bytes(&file)?)?,
             },
+            Self::Search { search } => {
+                let s = session.open(actor, || Store::inspect(home))?;
+                return optimization::history(s, &search);
+            }
+            Self::Optimize { file } => Action::Optimize {
+                change: wire::decode(&evidence::bytes(&file)?)?,
+            },
+            Self::Propose { file } => {
+                let change: Value = wire::decode(&evidence::bytes(&file)?)?;
+                ensure!(
+                    change["schema"] == "search.propose/1",
+                    "expected strategy proposal"
+                );
+                Action::Optimize { change }
+            }
             Self::Analyze { experiment, file } => Action::Analyze {
                 experiment,
                 specification: wire::decode(&evidence::bytes(&file)?)?,
@@ -519,6 +547,10 @@ pub(super) fn receipt(
         )?
         .require()?;
         let value: Value = wire::decode(&body)?;
+        if let Some(search) = value["references"]["search"].as_str() {
+            optimization::access(db, h)?;
+            optimization::authorize_family(db, h, search)?;
+        }
         if let Some(id) = value["references"]["analysis"].as_str() {
             analysis::authorize_revision(db, h, &target, id)?;
         }
@@ -557,6 +589,7 @@ fn accept(
         return Ok(Acceptance::Done(v, false));
     }
     let (action, scope) = match &cmd.request {
+        Action::Optimize { .. } => ("administer", "*"),
         Action::Analyze { experiment, .. } => ("analyze", experiment.as_str()),
         Action::Measure { experiment, change } => {
             (measurement::authority(change), experiment.as_str())
@@ -581,7 +614,12 @@ fn accept(
     let mut commission = None;
     let mut measurement = None;
     let mut analysis = None;
+    let mut optimization = None;
     let prepared = match &cmd.request {
+        Action::Optimize { change } => {
+            optimization = Some(optimization::prepare(store, change, profile)?);
+            None
+        }
         Action::Analyze {
             experiment,
             specification,
@@ -699,7 +737,9 @@ fn accept(
         }
         _ => None,
     };
-    let tx = store.db.transaction_with_behavior(Immediate)?;
+    // Read sealed local run records through Store while the transaction
+    // pins their current evidence, grants and baseline head.
+    let tx = rusqlite::Transaction::new_unchecked(&store.db, Immediate)?;
     ensure!(
         receipt(&tx, &store.history, &cmd.command_id, Some(sha))?.is_none(),
         "concurrent_delivery"
@@ -720,7 +760,15 @@ fn accept(
     for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event, None)?;
     }
-    let references = if let Some(prepared) = analysis {
+    if let Some(p) = &prepared {
+        optimization::unreserved(&tx, &p.definition)?;
+    }
+    if let Action::Retry { experiment, .. } | Action::Reassess { experiment, .. } = &cmd.request {
+        optimization::ordinary(&tx, experiment.as_str())?;
+    }
+    let references = if let Some(change) = optimization {
+        optimization::apply(store, &tx, change, &cmd.command_id)?
+    } else if let Some(prepared) = analysis {
         prepared.commit(&tx, &store.history)?
     } else if let Some((e, prepared)) = measurement {
         crate::governance::authorize(&tx, &store.history, "read", scope)?;
@@ -746,9 +794,13 @@ fn accept(
         "INSERT INTO receipts VALUES(?,?,?,?)",
         params![owner, cmd.command_id.as_str(), sha, bytes],
     )?;
-    let target = result["references"]["experiment"]
-        .as_str()
-        .context("missing experiment reference")?;
+    let target = if matches!(cmd.request, Action::Optimize { .. }) {
+        "*"
+    } else {
+        result["references"]["experiment"]
+            .as_str()
+            .context("missing experiment reference")?
+    };
     tx.execute(
         "INSERT INTO receipt_access VALUES(?,?,?,?)",
         params![
@@ -943,6 +995,12 @@ pub fn framed(
 }
 pub fn public_error(e: anyhow::Error) -> Value {
     let code = e.to_string();
+    if let Some(head) = code
+        .strip_prefix("baseline_changed ")
+        .filter(|s| crate::record::valid_id(s))
+    {
+        return json!({"schema":"error/1","code":"baseline_changed","current":head});
+    }
     let public = if code.starts_with("outcome_unknown") {
         "outcome_unknown"
     } else if code.starts_with("capability_unverified ") {
