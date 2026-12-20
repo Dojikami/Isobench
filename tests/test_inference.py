@@ -332,6 +332,10 @@ class Inference(ServiceFixture):
         p = self.pending()
         p.kill()
         p.communicate()
+        # Keep the response unavailable through recovery. Releasing it at
+        # process exit can let the supervisor witness a valid late answer.
+        self.cli(*self.resume)
+        self.unresolved()
         self.server.release.set()
         self.cli(*self.resume)
         self.unresolved()
