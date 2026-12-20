@@ -286,6 +286,7 @@ fn start(install: &Installation, pin: &Inference) -> Result<Session> {
 
 fn checked_reply(
     r: &Record,
+    native: bool,
     op: &str,
     offer: &str,
     parameters: &str,
@@ -299,6 +300,7 @@ fn checked_reply(
         .context("no inference")?;
     let reply = validate_chat(
         pin,
+        native,
         r.definition.plan.config["limit"]["value"]
             .as_u64()
             .context("invalid limit")?,
@@ -317,6 +319,7 @@ fn checked_reply(
 }
 fn validate_chat(
     pin: &Inference,
+    session: bool,
     limit: u64,
     op: &str,
     offer: &str,
@@ -338,7 +341,8 @@ fn validate_chat(
             && wire::id(&obs.provider_id)
             && crate::catalog::sha(&obs.response_sha)
             && obs.elapsed_us <= u64::from(pin.timeout_ms) * 1000
-            && matches!(obs.finish.as_str(), "stop" | "length")
+            && (matches!(obs.finish.as_str(), "stop" | "length")
+                || (session && !pin.stream && obs.finish == "tool_calls"))
             && u64::from(obs.completion_tokens) <= limit,
         "invalid adapter receipt"
     );
@@ -356,7 +360,7 @@ fn result(
     data: Value,
     checkpoint: Option<supervisor::Checkpoint>,
 ) -> Result<Event> {
-    let mut answer = checked_reply(r, op, offer, parameters, data)?;
+    let mut answer = checked_reply(r, false, op, offer, parameters, data)?;
     answer.observation.supervisor = checkpoint;
     let obs = &answer.observation;
     let task = &r.definition.plan.tasks[0];
@@ -463,9 +467,15 @@ impl<'a> Call<'a> {
                 .as_u64()
                 .context("missing limit")?,
             g,
+            false,
         )
     }
-    fn generation(pin: &'a Inference, limit: u64, g: Generation) -> Result<Option<Self>> {
+    fn generation(
+        pin: &'a Inference,
+        limit: u64,
+        g: Generation,
+        native: bool,
+    ) -> Result<Option<Self>> {
         if g.prompt.trim().is_empty()
             || g.prompt.len() > 32768
             || !(1..=pin.max_tokens).contains(&g.max_tokens)
@@ -473,8 +483,24 @@ impl<'a> Call<'a> {
         {
             return Ok(None);
         }
+        // Only conversational data comes from the runtime. Never forward
+        // provider options, model selection or request limits from a prompt.
         let mut request = json!({"model":pin.model,"max_tokens":g.max_tokens,"temperature":0,
-                    "stream":pin.stream,"messages":[{"role":"user","content":g.prompt}]});
+                    "stream":pin.stream});
+        if native {
+            let input: Value = wire::decode(g.prompt.as_bytes())?;
+            ensure!(
+                !pin.stream
+                    && input.as_object().is_some_and(|obj| obj.len() == 2)
+                    && input["messages"].as_array().is_some_and(|m| !m.is_empty())
+                    && input["tools"].as_array().is_some_and(|t| t.len() == 1),
+                "invalid native chat"
+            );
+            request["messages"] = input["messages"].clone();
+            request["tools"] = input["tools"].clone();
+        } else {
+            request["messages"] = json!([{"role":"user","content":g.prompt}]);
+        }
         if pin.stream {
             request["stream_options"] = json!({"include_usage":true});
         }

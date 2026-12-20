@@ -47,13 +47,34 @@ def send(stream, obj):
     stream.flush()
 
 
-def collect(path):
+def binding(session):
+    # Match the typed controller serialization, including omissions. The
+    # supervisor owns call and time limits; the broker also bounds file I/O.
+    require(session["schema"] == "agent.session/1"
+            and re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}", session["runtime"])
+            and re.fullmatch("[0-9a-f]{64}", session["image_sha"]))
+    fields = {k: session[k] for k in ("schema", "runtime", "image_sha", "context_bytes")}
+    for name, maximum in (("context_bytes", 32768), ("workspace_bytes", 32768),
+                          ("max_calls", 64), ("duration_ms", 300000),
+                          ("turn_ms", session.get("duration_ms", 300000))):
+        if name in session:
+            value = session[name]
+            require(type(value) is int and 1 <= value <= maximum)
+            fields[name] = value
+    if "inference_format" in session:
+        require(session["inference_format"] == "native")
+        fields["inference_format"] = "native"
+    require(fields == session)
+    return fields
+
+
+def collect(path, limit):
     # Only after the container exits. Never traverse an output tree.
     info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 32768)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= limit)
     with path.open("rb") as src:
         require(os.path.samestat(info, os.fstat(src.fileno())))
-        data = src.read(32769)
+        data = src.read(limit + 1)
     require(len(data) == info.st_size)
     return data.decode()
 
@@ -185,16 +206,14 @@ def relay(process, events, stopped, sink, start):
 def run(deployment, root, factory=Container):
     source, sink = os.fdopen(os.dup(0), "rb"), sys.stdout.buffer
     request = receive(source)
-    session = request["session"]
-    require(request["schema"] == "workspace.open/1" and session["schema"] == "agent.session/1"
-            and re.fullmatch("[0-9a-f]{64}", session["image_sha"]))
-    binding = {k: session[k] for k in ("schema", "runtime", "image_sha", "context_bytes")}
-    require(binding == session and session["image_sha"] in deployment["images"])
+    session = binding(request["session"])
+    require(request["schema"] == "workspace.open/1" and session["image_sha"] in deployment["images"])
+    limit = session.get("workspace_bytes", 32768)
     container = factory(session["image_sha"])
     directory = root / "workspace"
     directory.mkdir(mode=0o700)
     ready = {k: deployment[k] for k in ("run", "operation", "instance_sha", "environment_sha", "executor")}
-    send(sink, dict(ready, schema="workload.ready/3", session_sha=sha(encode(binding)),
+    send(sink, dict(ready, schema="workload.ready/3", session_sha=sha(encode(session)),
                     harness=sha(Path(__file__).read_bytes())))
     frame = receive(source)
     require(frame["schema"] == "workspace.start/1")
@@ -202,8 +221,10 @@ def run(deployment, root, factory=Container):
     name = start["file"]
     require(re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}", name) and not name.endswith("."))
     path = directory / name
+    initial = frame["initial"].encode()
+    require(len(initial) <= limit)
     with path.open("xb") as file:
-        file.write(frame["initial"].encode())
+        file.write(initial)
     stopped, events = threading.Event(), Queue(4)
     threading.Thread(target=pump, args=(events, "host", source, stopped), daemon=True).start()
     process = container.launch(directory, stopped)
@@ -217,7 +238,7 @@ def run(deployment, root, factory=Container):
             process.kill()
             process.wait(timeout=4)
         raise
-    contents = collect(path)
+    contents = collect(path, limit)
     send(sink, dict(schema="workspace.handoff/1", operation=ready["operation"], seq=seq,
                     file=name, contents=contents, sha256=sha(contents.encode())))
 

@@ -76,7 +76,12 @@ impl Allocation {
 
     pub(super) fn call(&self, output: wire::Output) -> Result<Option<Call<'_>>> {
         Ok(match output {
-            wire::Output::Generate(g) => Call::generation(&self.chat, self.limit.into(), g)?,
+            wire::Output::Generate(g) => Call::generation(
+                &self.chat,
+                self.limit.into(),
+                g,
+                self.runtime.as_ref().is_some_and(|rt| rt.native()),
+            )?,
             wire::Output::Tool(body) if !body.is_empty() && body.len() <= 32768 => {
                 let tool = self.tool.as_ref().context("missing tool")?;
                 Some(Call {
@@ -563,7 +568,7 @@ pub fn run() -> Result<()> {
                 max_tokens: allocation.limit,
             };
             ensure!(
-                Call::generation(&allocation.chat, allocation.limit.into(), generation)?
+                Call::generation(&allocation.chat, allocation.limit.into(), generation, false)?
                     .is_some_and(|call| call.body == body),
                 "invalid model request"
             );

@@ -353,7 +353,9 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
     }
     // A complete synchronous reply proves the end of this single call
     // and its usage. Do not attach the late text as a method submission.
-    let o = checked_reply(&record, op, &offer, &parameters, value)?.observation;
+    let native = value["observation"]["finish"] == "tool_calls"
+        && Installation::native_status(profile, pins)?;
+    let o = checked_reply(&record, native, op, &offer, &parameters, value)?.observation;
     Ok(Evidence {
         digest,
         revision,

@@ -15,20 +15,41 @@ import time
 
 
 ADAPTER = Path(__file__).resolve().parents[1] / "adapters" / "prime.py"
-CELL = """PYTHON
-from pathlib import Path
+CELL = """from pathlib import Path
 path = Path("report.txt")
 value = tool("sample")
 print(value)
 """
-EDIT = """PYTHON
-path.write_bytes(path.read_bytes().replace(b"unknown", value.encode()))
-"""
+EDIT = 'path.write_bytes(path.read_bytes().replace(b"unknown", value.encode()))'
 
 
 def check(valid, case):
     if not valid:
         raise RuntimeError(f"Prime session check failed for {case}")
+
+
+def reply(frame, case, seq):
+    if seq == 2:
+        check(frame["action"] == "tool" and frame["body"] == "sample", case)
+        return "fixture-value"
+    request = json.loads(frame["body"])
+    check(frame["action"] == "inference" and set(request) == {"messages", "tools"}
+          and request["tools"][0]["function"]["name"] == "python_repl"
+          and "127.0.0.1" not in frame["body"] and "harness-digest" not in frame["body"], case)
+    messages = request["messages"]
+    check([m["role"] for m in messages] ==
+          ["system", "user"] + ["assistant", "tool"] * {1: 0, 3: 1, 4: 2}[seq], case)
+    if seq >= 3:
+        check("fixture-value" in messages[3]["content"] and messages[3]["tool_call_id"] == "cell_1"
+              and json.loads(messages[2]["tool_calls"][0]["function"]["arguments"]) == {"code": CELL}, case)
+    if seq == 4:
+        return json.dumps(dict(finish_reason="stop", message=dict(role="assistant", content="Done.")))
+    if case == "refusal":
+        return json.dumps(dict(finish_reason="stop", message=dict(role="assistant", content=None, refusal="No.")))
+    call = dict(id=f"cell_{seq}", type="function",
+                function=dict(name="python_repl", arguments=json.dumps(dict(code=CELL if seq == 1 else EDIT))))
+    message = dict(role="assistant", content="Checking." if seq == 1 else None, tool_calls=[call])
+    return json.dumps(dict(message=message, finish_reason="length" if case == "truncated" else "tool_calls"))
 
 
 def run(case, command):
@@ -69,11 +90,7 @@ def run(case, command):
                     if case == "eof":
                         process.stdin.close()
                         continue
-                    if seq == 2:
-                        check(frame["body"] == "sample", case)
-                    if seq == 3:
-                        check("fixture-value" in frame["body"], case)
-                    result = [CELL, "fixture-value", EDIT, "FINAL\nDone"][seq - 1]
+                    result = reply(frame, case, seq)
                     send(schema="agent.result/1", seq=seq + int(case == "wrong-sequence"),
                          action=frame["action"], result="invalid" if case == "malformed" else result)
                 code = process.wait(timeout=5)
@@ -99,5 +116,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not all(file.is_absolute() and file.is_file() for file in (args.prime, args.kernel)):
         parser.error("expected two absolute executable paths")
-    for scenario in ("stop", "eof", "malformed", "context", "wrong-sequence", "edit"):
+    for scenario in ("stop", "eof", "malformed", "context", "wrong-sequence", "refusal", "truncated", "edit"):
         run(scenario, [sys.executable, "-I", "-B", ADAPTER, args.prime, args.kernel])

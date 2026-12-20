@@ -3,7 +3,16 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 use wire::{Artifact, Generation, Item, Output, Plan, State, Submission, digest, hash};
+
+// Omission preserves the original session/1 pin. An explicit null must
+// never silently select a more permissive default.
+fn supplied<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -12,15 +21,68 @@ pub struct Runtime {
     runtime: String,
     image_sha: String,
     context_bytes: usize,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    workspace_bytes: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_calls: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    duration_ms: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    turn_ms: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    inference_format: Option<String>,
 }
 
 impl Runtime {
+    pub fn native(&self) -> bool {
+        self.inference_format.as_deref() == Some("native")
+    }
+    fn workspace_bytes(&self) -> usize {
+        self.workspace_bytes.unwrap_or(32768)
+    }
+    pub fn max_calls(&self) -> usize {
+        self.max_calls.unwrap_or(64)
+    }
+    pub fn duration(&self) -> Duration {
+        Duration::from_millis(self.duration_ms.unwrap_or(300_000))
+    }
+    pub fn turn(&self) -> Duration {
+        self.turn_ms
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_secs(10).min(self.duration()))
+    }
     pub fn pin(&self) -> Result<String> {
         ensure!(
             self.schema == "agent.session/1"
                 && wire::id(&self.runtime)
                 && crate::catalog::sha(&self.image_sha)
-                && (1..=32768).contains(&self.context_bytes),
+                && (1..=32768).contains(&self.context_bytes)
+                && (1..=32768).contains(&self.workspace_bytes())
+                && (1..=64).contains(&self.max_calls())
+                && self.duration() <= Duration::from_secs(300)
+                && !self.turn().is_zero()
+                && self.turn() <= self.duration()
+                && (self.inference_format.is_none() || self.native()),
             "invalid runtime binding"
         );
         digest(self)
@@ -64,18 +126,33 @@ impl<'a> Workspace<'a> {
         })
     }
 
-    pub fn start(&self, runtime: &Runtime, model: &str, limit: u32, tool: &str) -> Value {
-        json!({"schema":"workspace.start/1","initial":self.initial,
+    pub fn check_seed(&self, runtime: &Runtime) -> Result<()> {
+        ensure!(
+            self.initial.len() <= runtime.workspace_bytes(),
+            "workspace seed exceeds limit"
+        );
+        Ok(())
+    }
+
+    pub fn start(&self, runtime: &Runtime, model: &str, limit: u32, tool: &str) -> Result<Value> {
+        self.check_seed(runtime)?;
+        Ok(json!({"schema":"workspace.start/1","initial":self.initial,
             "start":{"schema":"agent.start/1","instructions":self.instructions,"file":self.file,
-            "model":model,"limit":limit,"context_bytes":runtime.context_bytes,"tool":tool}})
+            "model":model,"limit":limit,"context_bytes":runtime.context_bytes,"tool":tool}}))
     }
 
     // Only the independent workspace collector can send this frame.
     // The runtime's done indication carries neither bytes nor a verdict.
-    pub fn handoff(&self, reply: &Value, operation: &str, seq: usize) -> Result<Output> {
+    pub fn handoff(
+        &self,
+        runtime: &Runtime,
+        reply: &Value,
+        operation: &str,
+        seq: usize,
+    ) -> Result<Output> {
         let body = reply["contents"].as_str().context("missing file")?;
         ensure!(
-            body.len() <= 32768
+            body.len() <= runtime.workspace_bytes()
                 && *reply
                     == json!({"schema":"workspace.handoff/1",
             "operation":operation,"seq":seq,"file":self.file,"contents":body,"sha256":hash(body.as_bytes())}),
@@ -148,14 +225,39 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn runtime() -> Runtime {
+        serde_json::from_value(json!({"schema":"agent.session/1","runtime":"fixture",
+            "image_sha":hash(b"fixture"),"context_bytes":8}))
+        .unwrap()
+    }
+
+    #[test]
+    fn session_defaults_preserve_the_original_pin() -> Result<()> {
+        let r = runtime();
+        let original = format!(
+            r#"{{"schema":"agent.session/1","runtime":"fixture","image_sha":"{}","context_bytes":8}}"#,
+            hash(b"fixture")
+        );
+        assert_eq!(r.pin()?, hash(original.as_bytes()));
+        assert_eq!((r.workspace_bytes(), r.max_calls()), (32768, 64));
+        assert_eq!(r.turn(), Duration::from_secs(10));
+        assert_eq!(r.duration(), Duration::from_secs(300));
+        assert!(!r.native());
+        let mut limited = r.clone();
+        limited.duration_ms = Some(100);
+        assert_eq!(limited.turn(), Duration::from_millis(100));
+        assert_ne!(r.pin()?, limited.pin()?);
+        limited.turn_ms = Some(101);
+        assert!(limited.pin().is_err());
+        let mut body = serde_json::to_value(r)?;
+        body["duration_ms"] = Value::Null;
+        assert!(serde_json::from_value::<Runtime>(body).is_err());
+        Ok(())
+    }
+
     #[test]
     fn channel_selects_identity_and_service() {
-        let r = Runtime {
-            schema: "agent.session/1".into(),
-            runtime: "fixture".into(),
-            image_sha: hash(b"fixture"),
-            context_bytes: 8,
-        };
+        let r = runtime();
         let call = json!({"schema":"agent.invoke/1","seq":1,"action":"inference","body":"hello"});
         assert!(matches!(
             r.invoke(&call, 1, 4),
@@ -184,11 +286,17 @@ mod tests {
     fn handoff_is_scoped_and_data_only() -> Result<()> {
         let plan = serde_json::from_value(
             json!({"schema":"workload/2","method":"method","objective":"edit","config":{},
-            "tasks":[{"id":"edit","needs":[],"outputs":["file"],"input":{"instructions":"edit","initial":""}}]}),
+            "tasks":[{"id":"edit","needs":[],"outputs":["file"],"input":{"instructions":"edit","initial":"éé"}}]}),
         )?;
         let ws = Workspace::open(&plan)?;
+        let mut r = runtime();
+        r.workspace_bytes = Some(3);
         let frame = json!({"schema":"workspace.handoff/1","operation":"op","seq":2,"file":"file","contents":"done","sha256":hash(b"done")});
-        assert!(ws.handoff(&frame, "op", 2).is_ok());
+        assert!(ws.start(&r, "model", 10, "tool").is_err());
+        assert!(ws.handoff(&r, &frame, "op", 2).is_err());
+        r.workspace_bytes = Some(4);
+        assert!(ws.start(&r, "model", 10, "tool").is_ok());
+        assert!(ws.handoff(&r, &frame, "op", 2).is_ok());
         for key in [
             "operation",
             "file",
@@ -200,7 +308,7 @@ mod tests {
         ] {
             let mut changed = frame.clone();
             changed[key] = json!("other");
-            assert!(ws.handoff(&changed, "op", 2).is_err());
+            assert!(ws.handoff(&r, &changed, "op", 2).is_err());
         }
         Ok(())
     }

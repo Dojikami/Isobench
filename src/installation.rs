@@ -331,6 +331,18 @@ impl Installation {
         Ok(Some(instance.instance_sha.clone()))
     }
 
+    // A late structured result still requires the original session pin.
+    // The retired environment and its launcher need not remain installed.
+    pub fn native_status(path: &Path, original: &Pins) -> Result<bool> {
+        let Some(pin) = &original.session_sha else {
+            return Ok(false);
+        };
+        let profile: Profile = wire::decode(&evidence::bytes(path)?)?;
+        let runtime = profile.session.context("missing original session")?;
+        ensure!(&runtime.pin()? == pin, "installation_changed");
+        Ok(runtime.native())
+    }
+
     pub fn status_channel(
         path: &Path,
         original: &Pins,
@@ -398,6 +410,11 @@ impl Installation {
         };
         pins.validate()?;
         if pins.session_sha.is_some() {
+            ensure!(
+                !profile.session.as_ref().is_some_and(|rt| rt.native())
+                    || pins.inference.as_ref().is_some_and(|chat| !chat.stream),
+                "native chat requires a synchronous adapter"
+            );
             ensure!(
                 profile.tool.as_ref().is_some_and(|t| !t.persistent)
                     && profile.inference.as_ref().is_some_and(|a| !a.persistent),

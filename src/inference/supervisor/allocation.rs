@@ -1,7 +1,7 @@
 //! Only this private pipe binds a workload to the assignment. Workload
 //! replies carry neither authority nor destinations, sequence selects the call.
 use super::*;
-use crate::harness::{Progress, Workspace};
+use crate::harness::{Progress, Runtime, Workspace};
 use wire::Output;
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +56,10 @@ impl Work<'_> {
             supervision::Deadline
         );
         let runtime = budget.plan.runtime.clone();
+        let max_calls = runtime.as_ref().map_or(64, Runtime::max_calls);
+        let turn = runtime
+            .as_ref()
+            .map_or(Duration::from_secs(10), Runtime::turn);
         let plan = runtime
             .as_ref()
             .map(|_| serde_json::from_value(request.body.clone()))
@@ -72,21 +76,24 @@ impl Work<'_> {
                     .as_ref()
                     .context("missing tool")?
                     .destination,
-            )
+            )?
         } else {
             json!({"scope":self.scope,"request":request,"admitted_at":admitted})
         };
         let mut generated = false;
-        for seq in 1..=65 {
+        // The final response may hand off the workspace after the last
+        // authorized call. It cannot start another service operation.
+        for seq in 1..=max_calls + 1 {
             self.phase = "workload";
             self.check()?;
             let begin = self.elapsed();
-            let deadline = (Instant::now() + Duration::from_secs(10)).min(self.end);
+            let deadline = (Instant::now() + turn).min(self.end);
             self.harness
                 .send_checked(&message, deadline, || self.lease.check())?;
             let reply = loop {
                 let value = self.harness.receive(deadline, || self.check())?;
                 self.check()?;
+                ensure!(Instant::now() < deadline, supervision::Deadline);
                 if runtime.is_none() || value["schema"] != "agent.progress/1" {
                     break value;
                 }
@@ -97,7 +104,7 @@ impl Work<'_> {
             let output = if let (Some(ws), Some(rt)) = (&workspace, &runtime) {
                 if reply["schema"] == "workspace.handoff/1" {
                     self.phase = "handoff";
-                    ws.handoff(&reply, &budget.plan.parent, seq)?
+                    ws.handoff(rt, &reply, &budget.plan.parent, seq)?
                 } else {
                     rt.invoke(&reply, seq, budget.plan.limit)?
                 }
@@ -117,7 +124,7 @@ impl Work<'_> {
                 return Ok(json!({"failure":Failure::InvalidReply}));
             };
             let tool = call.action == "tool";
-            if seq > 64 || !budget.fits(tool)? {
+            if seq > max_calls || !budget.fits(tool)? {
                 return Ok(json!({"failure":Failure::BudgetExhausted}));
             }
             let mut child = self.scope.clone();
@@ -173,7 +180,7 @@ impl Work<'_> {
                 .min(Duration::from_millis(call.timeout_ms.into()))
                 .min(self.end.saturating_duration_since(Instant::now()));
             ensure!(valid.as_millis() > 0, supervision::Deadline);
-            let deadline = Instant::now() + valid;
+            let deadline = (Instant::now() + valid).min(self.end);
             let activation = json!({"schema":format!("{protocol}.activate/1"),"revision":2,"offer_sha":sha,
                 "challenge":challenge,"valid_ms":valid.as_millis(),"expires":child.expires,
                 "execution":self.authority.execute,"authority":child.authorization,"body":call.body});
@@ -209,6 +216,9 @@ impl Work<'_> {
                 "inference":result.chat,"tool_result":(tool && permitted).then_some(&result.text),"revision":self.authority.revision,
                 "adapter_retained":reuse,"admission_hold_us":self.journal.hold_us,"supervisor_us":[begin,invoked,reserved,received,self.elapsed()]});
             self.journal.append("call_observed", event)?;
+            if !tool && runtime.as_ref().is_some_and(|rt| rt.native()) && result.text.is_empty() {
+                return Ok(json!({"failure":Failure::InvalidReply}));
+            }
             if !permitted {
                 return Ok(json!({"failure":Failure::Restricted}));
             }
@@ -237,6 +247,13 @@ pub(super) fn run(
     owner: &Owner,
 ) -> Result<()> {
     let plan = &budget.plan;
+    if let Some(rt) = &plan.runtime {
+        rt.pin()?;
+    }
+    let duration = plan
+        .runtime
+        .as_ref()
+        .map_or(Duration::from_secs(300), Runtime::duration);
     let dir: PathBuf = serde_json::from_value(frame["workspace"].clone())?;
     let scope: Exchange = serde_json::from_value(frame["scope"].clone())?;
     ensure!(
@@ -262,13 +279,12 @@ pub(super) fn run(
         );
         plan.bind_instance(&mut binding.args)?;
         let mut channel = Session::start(&binding.program, &binding.args)?;
-        let until = Instant::now() + Duration::from_secs(8);
+        let until = (Instant::now() + Duration::from_secs(8)).min(budget.started + duration);
         if let Some(rt) = &plan.runtime {
             ensure!(
                 plan.instance_sha.is_some() && !chat.persistent && !tool.persistent,
                 "session requires fresh transport"
             );
-            rt.pin()?;
             channel.enable_cooperative_stop();
             channel.send_checked(
                 &json!({"schema":"workspace.open/1","session":rt}),
@@ -347,7 +363,7 @@ pub(super) fn run(
         "dispatch_intent",
         json!({"authority":authority,"request":scope.request_sha,"control":lease.progress()}),
     )?;
-    let end = (budget.started + Duration::from_secs(300))
+    let end = (budget.started + duration)
         .min(Instant::now() + Duration::from_secs((authority.expires - now) as u64));
     let mut work = Work {
         lease,

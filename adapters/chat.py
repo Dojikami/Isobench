@@ -116,7 +116,7 @@ class Gateway:
         return conn
 
 
-def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fresh_until=None, timing=None):
+def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fresh_until=None, timing=None, route=""):
     deadline = time.monotonic() + timeout
     conn = gateway.acquire(timeout) if gateway else http.client.HTTPConnection(address, port, timeout=timeout)
     timer = None
@@ -139,12 +139,12 @@ def exchange(address, port, timeout, body=None, trace=None, *, gateway=None, fre
 
             timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
             timer.start()
-            conn.request("GET", "/v1/models", headers={
+            conn.request("GET", route + "/v1/models", headers={
                 "Connection": "keep-alive" if gateway else "close", "Cache-Control": "no-cache"})
         else:
             require(time.monotonic() < deadline and not disconnected.is_set()
                     and (fresh_until is None or time.monotonic() < fresh_until))
-            conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            conn.request("POST", route + "/v1/chat/completions", body, {"Content-Type": "application/json"})
             if timing is not None:
                 timing["sent_ns"] = str(time.monotonic_ns())
         if trace:
@@ -305,7 +305,76 @@ def streaming(data, offer, timing, models_sha):
     return dict(id=provider, model=offer["model"], choices=[choice], usage=usage), stream
 
 
-def observation(data, offer, digest, elapsed, timing=None, models_sha=None):
+def function_call(call, spec):
+    name, argument, seen = spec
+    require(set(call) == {"type", "id", "function"} and call["type"] == "function"
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", call["id"]) and call["id"] not in seen)
+    fn = call["function"]
+    require(set(fn) == {"name", "arguments"} and fn["name"] == name and type(fn["arguments"]) is str)
+    args = decode(fn["arguments"].encode())
+    require(type(args) is dict and set(args) == {argument}
+            and type(args[argument]) is str and args[argument].strip())
+    return call["id"]
+
+
+def conversation(request):
+    # One local function with one string argument. This describes the
+    # runtime's interface to the model. It grants no service capability.
+    history, tools = request["messages"], request["tools"]
+    require(not request["stream"] and type(history) is list and type(tools) is list
+            and len(encode(dict(messages=history, tools=tools))) <= 32768
+            and 2 <= len(history) <= 128 and len(history) % 2 == 0)
+    tool, = tools
+    fn = tool["function"]
+    name = fn["name"]
+    argument, = fn["parameters"]["properties"]
+    require(all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", label) for label in (name, argument))
+            and type(fn["description"]) is str
+            and tool == dict(type="function", function=dict(name=name, description=fn["description"],
+                parameters=dict(type="object", properties={argument:dict(type="string")},
+                                required=[argument], additionalProperties=False)))
+            and fn["parameters"]["additionalProperties"] is False)
+    for role, msg in zip(("system", "user"), history):
+        require(set(msg) == {"role", "content"} and msg["role"] == role
+                and type(msg["content"]) is str and msg["content"].strip())
+    seen = set()
+    spec = name, argument, seen
+    for i in range(2, len(history), 2):
+        assistant, result = history[i:i+2]
+        require(set(assistant) == {"role", "content", "tool_calls"} and assistant["role"] == "assistant"
+                and (assistant["content"] is None or type(assistant["content"]) is str))
+        call, = assistant["tool_calls"]
+        key = function_call(call, spec)
+        require(result == dict(role="tool", content=result["content"], tool_call_id=key)
+                and type(result["content"]) is str)
+        seen.add(key)
+    return spec
+
+
+def native_result(msg, reason, spec):
+    # Raw provider bytes stay in the protected journal. Do not pass
+    # reasoning fields, provider extensions or a partial call to the runtime.
+    try:
+        require(msg.get("refusal") is None and msg.get("function_call") is None)
+        content = msg.get("content")
+        result = dict(role="assistant", content=content)
+        if reason == "tool_calls":
+            require(content is None or type(content) is str)
+            call, = msg["tool_calls"]
+            function_call(call, spec)
+            result["tool_calls"] = [call]
+        else:
+            require(reason == "stop" and type(content) is str and content.strip()
+                    and msg.get("tool_calls") in (None, []))
+        data = encode(dict(message=result, finish_reason=reason))
+        require(len(data) <= 65536)
+        return data.decode()
+    except (ValueError, KeyError, TypeError, RecursionError):
+        # Still account for a witnessed completion with a malformed call.
+        return ""
+
+
+def observation(data, offer, digest, elapsed, timing=None, models_sha=None, spec=None):
     if timing is None:
         reply = decode(data)
     else:
@@ -313,10 +382,14 @@ def observation(data, offer, digest, elapsed, timing=None, models_sha=None):
         elapsed = (int(stream["end_ns"]) - int(stream["start_ns"])) // 1000
     choice, = reply["choices"]
     msg = choice["message"]
-    require(reply["model"] == offer["model"] and msg["role"] == "assistant"
-            and not msg.get("tool_calls") and not msg.get("function_call")
-            and choice["finish_reason"] in ("stop", "length"))
-    text = msg["content"]
+    require(reply["model"] == offer["model"] and msg["role"] == "assistant")
+    if spec is None:
+        require(not msg.get("tool_calls") and not msg.get("function_call")
+                and choice["finish_reason"] in ("stop", "length"))
+        text = msg["content"]
+    else:
+        require(timing is None and choice["finish_reason"] in ("tool_calls", "stop", "length"))
+        text = native_result(msg, choice["finish_reason"], spec)
     require(isinstance(text, str) and len(text.encode()) <= 65536)
     common = dict(operation=offer["operation"], offer_sha=digest, parameters_sha=offer["parameters_sha"],
                   provider_id=reply["id"], model=offer["model"])
@@ -371,12 +444,14 @@ def status(root, op, digest):
     final = read_entry("finished")
     elapsed = decode(final).get("observation", {}).get("elapsed_us")
     timing = models_sha = None
-    if decode(intent["body"].encode())["stream"]:
+    request = decode(intent["body"].encode())
+    spec = conversation(request) if "tools" in request else None
+    if request["stream"]:
         saved = read_entry("timing")
         timing = decode(saved)
         require(encode(timing) == saved)
         models_sha = sha(read_entry("models"))
-    require(encode(observation(read_entry("response"), offer, digest, elapsed, timing, models_sha)) == final)
+    require(encode(observation(read_entry("response"), offer, digest, elapsed, timing, models_sha, spec)) == final)
     return final
 
 
@@ -427,7 +502,7 @@ def activate(raw, offer, journal, destination, model=None, discover=None):
     return body, digest, raw, started + active["valid_ms"] / 1000
 
 
-def handle(raw, address, port, destination, model, journal, gateway=None, tracing=True, clock=None):
+def handle(raw, address, port, destination, model, journal, gateway=None, tracing=True, clock=None, route=""):
     ip = ipaddress.IPv4Address(address)
     require(ip.is_private and not ip.is_unspecified and not ip.is_link_local)
     os.umask(0o077)
@@ -458,14 +533,37 @@ def handle(raw, address, port, destination, model, journal, gateway=None, tracin
 
     try:
         result = request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush,
-                               gateway, tracing, clock)
+                               gateway, tracing, clock, route)
     finally:
         flush()
     send(result)
 
 
+def validate_request(body, model, offer, clock):
+    request = decode(body)
+    stream = request["stream"]
+    require(type(stream) is bool)
+    expected = dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=stream)
+    spec = None
+    if "tools" in request:
+        spec = conversation(request)
+        expected.update(messages=request["messages"], tools=request["tools"])
+    else:
+        prompt = request["messages"][0]["content"]
+        require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
+        expected["messages"] = [dict(role="user", content=prompt)]
+    timing = None
+    if stream:
+        import math
+        expected["stream_options"] = dict(include_usage=True)
+        resolution = math.ceil(time.get_clock_info("monotonic").resolution * 1_000_000_000)
+        timing = dict(clock=clock, resolution_ns=resolution)
+    require(request == expected)
+    return timing, spec
+
+
 def request_reply(raw, address, port, destination, model, journal, offer, root, trace, flush,
-                  gateway, tracing, clock):
+                  gateway, tracing, clock, route=""):
     fresh_until = models_sha = None
 
     def discover(folder):
@@ -489,7 +587,7 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
                 if remaining <= 0 or disconnected.is_set():
                     raise TimeoutError
                 fresh_until = time.monotonic() + 5
-                models = exchange(address, port, remaining / (3 - attempt), trace=progress, gateway=gateway)
+                models = exchange(address, port, remaining / (3 - attempt), trace=progress, gateway=gateway, route=route)
                 phase = "validate"
                 save(folder / "models", models)
                 models_sha = sha(models)
@@ -508,20 +606,13 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
 
     body, digest, raw, deadline = activate(raw, offer, journal, destination, model, discover)
     trace("activated")
-    request = decode(body)
-    prompt = request["messages"][0]["content"]
-    require(type(prompt) is str and 0 < len(prompt.encode()) <= 32768)
-    stream = request["stream"]
-    require(type(stream) is bool)
-    expected = dict(model=model, max_tokens=offer["max_tokens"], temperature=0, stream=stream,
-                    messages=[dict(role="user", content=prompt)])
-    timing = None
-    if stream:
-        import math
-        expected["stream_options"] = dict(include_usage=True)
-        resolution = math.ceil(time.get_clock_info("monotonic").resolution * 1_000_000_000)
-        timing = dict(clock=clock, resolution_ns=resolution)
-    require(request == expected)
+    try:
+        timing, spec = validate_request(body, model, offer, clock)
+    except (ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError):
+        # A bad conversation is known to have failed before the POST.
+        save(root / "prevented", raw)
+        trace("invalid_request")
+        raise
     now = time.monotonic()
     expired = now >= deadline or now >= fresh_until
     if expired or disconnected.is_set():
@@ -556,7 +647,7 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
         if timing is not None:
             timing["start_ns"] = str(start)
         data = exchange(address, port, timeout, body, trace if tracing else None,
-                        gateway=gateway, fresh_until=fresh_until, timing=timing)
+                        gateway=gateway, fresh_until=fresh_until, timing=timing, route=route)
         elapsed = (time.monotonic_ns() - start) // 1000
         trace("post_complete")
     except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -568,13 +659,21 @@ def request_reply(raw, address, port, destination, model, journal, offer, root, 
     save(root / "response", data)
     if timing is not None:
         save(root / "timing", encode(timing))
-    finished = encode(observation(data, offer, digest, elapsed, timing, models_sha))
+    finished = encode(observation(data, offer, digest, elapsed, timing, models_sha, spec))
     save(root / "finished", finished)
     trace("receipt_saved")
     return finished
 
 
 def run(address, port, destination, model, journal, *options):
+    # The installed command pins the same gateway path for discovery and
+    # generation. There is no request-level routing or fallback.
+    route = ""
+    if "--route" in options:
+        i = options.index("--route")
+        require(i + 1 < len(options) and re.fullmatch(r"/[a-z][a-z0-9-]{0,31}", options[i+1]))
+        route = options[i+1]
+        options = options[:i] + options[i+2:]
     # Cross-process comparison requires a separately verified common clock
     # epoch. Omission deliberately creates a new ID on every process start.
     clock = os.urandom(16).hex()
@@ -587,7 +686,7 @@ def run(address, port, destination, model, journal, *options):
     require(set(options) <= {"--keep-alive", "--no-trace"} and len(set(options)) == len(options))
     gateway = Gateway(address, port) if "--keep-alive" in options else None
     try:
-        serve(handle, address, port, destination, model, journal, gateway, "--no-trace" not in options, clock)
+        serve(handle, address, port, destination, model, journal, gateway, "--no-trace" not in options, clock, route)
     finally:
         if gateway:
             gateway.conn.close()

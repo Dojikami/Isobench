@@ -361,6 +361,9 @@ pub struct Prepared {
 
 fn validate(install: &Installation, p: &Plan) -> Result<()> {
     p.validate()?;
+    if let Some(rt) = &install.session {
+        crate::harness::Workspace::open(p)?.check_seed(rt)?;
+    }
     crate::preservation::admit(&install.pins, p)?;
     let request = Request::new(Role::Validator, &p.method, "preview", "validate", p)?;
     ensure!(

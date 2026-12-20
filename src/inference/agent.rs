@@ -82,6 +82,7 @@ pub(super) fn verify(
     } else {
         let reply = validate_chat(
             &allocation.chat,
+            allocation.runtime.as_ref().is_some_and(|rt| rt.native()),
             allocation.limit.into(),
             op,
             sha,
