@@ -1,11 +1,11 @@
 """Controlled fault scenarios. Timing output describes this run only."""
 import json
 import os
-import signal
 import sqlite3
 import time
 import unittest
 
+from test_adapters import idle_exit
 from test_agent import AgentFixture
 from test_inference import ServiceFixture
 from test_runtime import Resident
@@ -28,6 +28,7 @@ def measure(name, start):
 class Contact(Resident, ServiceFixture):
     def test_renewal_and_idle_channel_loss(self):
         self.binding["inference"]["requests"] = 2
+        retire = idle_exit(self.root, self.binding["inference"])
         self.profile.write_text(json.dumps(self.binding))
         self.start(2)
         self.server.release.clear()
@@ -44,10 +45,15 @@ class Contact(Resident, ServiceFixture):
         self.assertEqual(settings["confirmed"], settings["sent"])
         self.assertEqual(settings["provider_enforcement"], "unverified")
         self.assertGreaterEqual(rows[-1]["data"]["control"]["renewals"], 2)
-        os.kill(rows[0]["data"]["adapter_pid"], signal.SIGTERM)
+        self.assertEqual(rows[-1]["data"]["adapter_retained"], os.name == "nt")
+        retire(rows[0]["data"]["adapter_pid"])
         self.cli(*self.resume)
         self.assertEqual(len(self.server.requests), 2)
-        self.assertEqual(self.show()["inference_budget"]["consumed"], 2)
+        after = self.show()
+        second = after["inference_calls"][-1]["operation"]
+        opened = next(frames(self.home / "supervisor" / (second + ".log")))
+        self.assertEqual(opened["data"]["adapter_session"], "idle_lost" if os.name == "nt" else "fresh")
+        self.assertEqual(after["inference_budget"]["consumed"], 2)
         self.cli("integrity")
 
     def test_cancel_discovery_without_releasing_server(self):

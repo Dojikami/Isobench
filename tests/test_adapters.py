@@ -3,7 +3,6 @@ import json
 import os
 import runpy
 import socket
-import time
 
 from test_inference import ADAPTER, Handler, ServiceFixture
 from test_runtime import Resident
@@ -15,6 +14,34 @@ def frames(home, op):
         size = int.from_bytes(raw[:4], "big")
         yield json.loads(raw[4:4+size])
         raw = raw[4+size:]
+
+
+def idle_exit(root, pin):
+    # Never signal a PID from a completed operation. Unix in particular
+    # retires the process group before reporting the first reply.
+    marker = root / "exit"
+    fixture = root / "idle.py"
+    fixture.write_text(ADAPTER.read_text().replace(
+        "    send(result)", """    send(result)
+    def retire():
+        while not Path(%r).exists():
+            time.sleep(.01)
+        os._exit(0)
+    threading.Thread(target=retire,daemon=True).start()""" % str(marker)))
+    pin["args"][2] = str(fixture)
+    pin["dependencies"] = [str(fixture)]
+
+    def retire(pid):
+        if os.name == "nt":
+            import _winapi
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+            try:
+                marker.touch()
+                if _winapi.WaitForSingleObject(handle, 5000) != _winapi.WAIT_OBJECT_0:
+                    raise AssertionError("idle adapter did not exit")
+            finally:
+                _winapi.CloseHandle(handle)
+    return retire
 
 
 class Origin(Handler):
@@ -214,24 +241,11 @@ class Direct(Resident, ServiceFixture):
         self.check_dispatch_boundary("os._exit(73)", False, False)
 
     def test_lost_idle_adapter_replaced_before_next_offer(self):
-        # Request orderly exit through a fixture-owned sentinel. Never send
-        # a signal to a PID read from a journal.
-        marker = self.root / "exit"
-        fixture = self.root / "idle.py"
-        fixture.write_text(ADAPTER.read_text().replace(
-            "    send(result)", """    send(result)
-    def retire():
-        while not Path(%r).exists():
-            time.sleep(.01)
-        os._exit(0)
-    threading.Thread(target=retire,daemon=True).start()""" % str(marker)))
-        pin = self.binding["inference"]
-        pin["args"][2] = str(fixture)
-        pin["dependencies"] = [str(fixture)]
+        retire = idle_exit(self.root, self.binding["inference"])
         self.setup_origin("--keep-alive")
         self.cli(*self.resume, "--steps", "4")
-        marker.touch()
-        time.sleep(.25)
+        first = self.show()["inference_calls"][0]["operation"]
+        retire(next(frames(self.home, first))["data"]["adapter_pid"])
         self.cli(*self.resume)
         calls = self.show()["inference_calls"]
         logs = [list(frames(self.home, c["operation"])) for c in calls]

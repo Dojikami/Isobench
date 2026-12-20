@@ -1,18 +1,47 @@
 """Exercise terminal observations on the installed supervisor and owned fixtures."""
 import json
+import os
 import time
+import test_delegation
 from test_adapters import frames
 from test_agent import AgentFixture
-from test_inference import ServiceFixture
+from test_inference import ADAPTER, EX, MODULE, ServiceFixture
 from test_runtime import Resident
 
 
 class Terminal(Resident):
-    def fault(self, lost):
+    def expiring_grant(self, direct):
+        def apply(**change):
+            return test_delegation.Delegated.apply(self, **change)
+
+        if direct:
+            until = int(time.time()) + 3600
+            apply(schema="actor.create/1", actor="coder", kind="agent", roles=["researcher"])
+            apply(schema="representation.issue/1", actor="coder", action="*", target="*", expires=until)
+            for action in ("resume", "execute", "read"):
+                apply(schema="grant.issue/1", subject="coder", action=action, target=self.e, expires=until)
+        else:
+            grant = test_delegation.Delegated.grant(self, "inference")
+            apply(schema="grant.revoke/1", grant=grant["grant"], revision=grant["revision"])
+        expires = int(time.time()) + 3
+        apply(schema="grant.issue/1", subject="coder", action="inference", target="local-chat", expires=expires)
+        return expires
+
+    def fault(self, cause):
         direct = self.method == "chat.1"
+        lost = cause == "eof"
+        expiry = cause == "expiry"
+        if expiry:
+            self.binding["inference"]["persistent"] = False
+            self.profile.write_text(json.dumps(self.binding))
         self.server.release.clear()
         self.start()
-        command = [*(self.resume if direct else self.run_agent), "--command-id", "1"*32]
+        if expiry:
+            expires = self.expiring_grant(direct)
+            command = ["--on-behalf-of", "coder", *self.resume, "--steps", "1"]
+        else:
+            command = self.resume if direct else self.run_agent
+        command = [*command, "--command-id", "1"*32]
         pending = self.background(*command)
         self.assertTrue(self.server.post.wait(10))
         state = self.show()
@@ -20,7 +49,7 @@ class Terminal(Resident):
         if lost:
             self.controller.kill()
             self.controller.wait(5)
-        else:
+        elif not expiry:
             self.cli("experiment", "cancel", self.e)
         out, err = pending.communicate(timeout=6)
         if not lost:
@@ -34,7 +63,9 @@ class Terminal(Resident):
             if direct and last["event"] == "stop":
                 self.assertEqual(last["data"], dict(cessation="unconfirmed", local_ceased=True))
                 break
-            if not direct and lost and last["event"] == "finished":
+            # On expiry the supervisor can record a terminal observation
+            # first, or the writer can fence the prefix before that append.
+            if not direct and (lost or expiry) and last["event"] == "finished":
                 self.assertTrue(last["data"]["local_ceased"])
                 self.assertEqual(last["data"]["diagnostic"]["phase"], "service_reply")
                 break
@@ -42,9 +73,15 @@ class Terminal(Resident):
                 note = json.loads(witness.read_bytes().partition(b"!")[2][64:])
                 self.assertIsNone(note["stop_sent"])
                 self.assertTrue(note["transport_ceased"])
+                for key in ("owner", "revision"):
+                    self.assertEqual(note[key], records[2]["data"]["control"][key])
                 break
             self.assertLess(time.monotonic(), end, last["event"])
             time.sleep(.01)
+        if expiry:
+            self.assertEqual(records[2]["data"]["control"]["expires"], expires)
+            intent = records[0] if direct else [r for r in records if r["event"] == "call_intent"][-1]
+            self.assertEqual(intent["data"]["adapter_session"], "single_use")
         self.server.release.set()
         if not lost:
             self.stop()
@@ -52,7 +89,11 @@ class Terminal(Resident):
         if lost:
             self.cli(*self.resume)
         self.cli(*command)
+        call, = self.show()["inference_calls"]
+        self.cli("experiment", "reconcile", self.e, call["operation"], error="inference_evidence_unavailable")
         state = self.show()
+        self.assertEqual(state["inference_calls"], [call])
+        self.assertEqual((call["allocation"], call["slot"]), ("unresolved", "held"))
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(state["inference_budget"]["committed"], 1)
         self.assertEqual(state["inference_budget"]["consumed"], 0)
@@ -60,10 +101,13 @@ class Terminal(Resident):
         self.cli("integrity")
 
     def test_cancel_active(self):
-        self.fault(False)
+        self.fault("cancel")
 
     def test_controller_eof(self):
-        self.fault(True)
+        self.fault("eof")
+
+    def test_single_use_grant_expiry_after_dispatch(self):
+        self.fault("expiry")
 
 
 class Direct(Terminal, ServiceFixture):
@@ -83,3 +127,124 @@ class Direct(Terminal, ServiceFixture):
 
 class Wasm(Terminal, AgentFixture):
     pass
+
+
+class Channels(Resident, AgentFixture):
+    def delayed_tool(self):
+        # Hold the tool adapter open after EOF, past its cooperative grace.
+        marker = self.root / "closing"
+        self.binding["tool"]["args"][2:2] = ["-c", """
+import runpy, sys, time
+from pathlib import Path
+marker = Path(sys.argv[1])
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+marker.touch()
+time.sleep(10)
+""", str(marker)]
+        return marker
+
+    def break_reply(self, chat):
+        # Break the pipe protocol on demand, after the unmodified adapter
+        # has saved its result. Leave the process alive for forced teardown.
+        marker = self.root / "malformed"
+        fixture = self.root / "malformed.py"
+        source = ADAPTER.read_text()
+        self.assertEqual(source.count("    send(result)"), 1)
+        fixture.write_text(source.replace("    send(result)", """
+    if Path(%r).exists():
+        send(b"{")
+        time.sleep(10)
+    else:
+        send(result)""" % str(marker)))
+        chat["args"][2] = str(fixture)
+        chat["dependencies"] = [str(fixture)]
+        return marker
+
+    def exercise(self, direct):
+        # Seed both slots on the same resident supervisor. Only Windows
+        # can establish that each idle adapter owns a one-process job.
+        reuse = os.name == "nt"
+        chat = self.binding["inference"]
+        fault = self.break_reply(chat)
+        if reuse:
+            closing = self.delayed_tool()
+        self.start()
+        self.cli(*self.run_agent)
+        self.cli(*self.resume, "--steps", "3")
+        previous_id = self.e
+        previous = self.show()
+        prior = list(frames(self.home, previous["operations"][0]["id"]))
+        self.assertEqual([r["data"]["adapter_retained"] for r in prior
+                          if r["event"] == "call_observed"], [reuse] * 6)
+        if reuse:
+            import _winapi
+            owners = [r["data"]["adapter_pid"] for r in prior if r["event"] == "call_intent"][-2:]
+            handles = []
+            for pid in owners:
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+                self.addCleanup(_winapi.CloseHandle, handle)
+                handles.append(handle)
+            self.assertFalse(closing.exists())
+        if direct:
+            self.example = EX
+            self.binding = self.cli("bind", "chat.1", MODULE, "--checker-key")
+            self.binding["inference"] = chat
+            self.profile.write_text(json.dumps(self.binding))
+            self.cli("catalog", "register", EX / "definitions.json")
+            ServiceFixture.start(self)
+            command = [*self.resume, "--steps", "1"]
+        else:
+            self.start()
+            command = self.run_agent
+        fault.touch()
+        command = [*command, "--command-id", "7"*32]
+        receipt = self.cli(*command)
+        state = self.show()
+        rows = list(frames(self.home, state["operations"][0]["id"]))
+        self.assertEqual(rows[0]["data"]["supervisor_pid"], prior[0]["data"]["supervisor_pid"])
+        active = rows[0] if direct else rows[-2]
+        self.assertEqual(active["data"]["adapter_session"], "reused" if reuse else "fresh")
+        if reuse:
+            self.assertEqual(active["data"]["adapter_pid"], owners[1])
+            self.assertTrue(closing.exists())
+            for handle in handles:
+                self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_OBJECT_0)
+        last = rows[-1]
+        self.assertTrue(last["data"]["local_ceased"])
+        if direct:
+            self.assertEqual(last["event"], "stop")
+            self.assertEqual(last["data"]["cessation"], "unconfirmed")
+        else:
+            self.assertEqual(last["event"], "finished")
+            self.assertEqual(last["data"]["diagnostic"]["phase"], "service_reply")
+            self.assertEqual(last["data"]["failure"], "unconfirmed")
+            self.assertEqual(state["tool_budget"]["consumed"], 1)
+        call, = state["inference_calls"]
+        self.assertEqual((call["allocation"], call["slot"]), ("unresolved", "held"))
+        self.assertEqual(state["inference_budget"]["committed"], 1)
+        self.assertEqual(state["inference_budget"]["consumed"], 0)
+        op = call["operation"]
+        self.assertTrue((self.journal / op / "finished").is_file())
+        self.stop()
+        self.serve()
+        self.assertEqual(self.cli(*command), receipt)
+        self.assertEqual(self.show()["inference_calls"], [call])
+        reconcile = ["experiment", "reconcile", self.e, op, "--command-id", "8"*32]
+        self.assertEqual(self.cli(*reconcile), self.cli(*reconcile))
+        after = self.show()
+        self.assertEqual(after["runs"], state["runs"])
+        self.assertEqual(after["inference_calls"][0]["slot"], "released")
+        self.assertEqual(after["inference_budget"]["committed"], 0)
+        self.assertEqual(after["inference_budget"]["consumed"], 1)
+        charge, = [c for c in after["charges"] if c["unit"] == "requests"]
+        self.assertEqual((charge["operation"], charge["verified"]), (op, 1))
+        self.assertEqual(len(self.server.requests), 4)
+        self.assertEqual(self.cli("experiment", "show", previous_id)["charges"], previous["charges"])
+        self.cli("integrity")
+
+    def test_direct_unreadable_reply(self):
+        self.exercise(True)
+
+    def test_wasm_unreadable_reply(self):
+        self.exercise(False)

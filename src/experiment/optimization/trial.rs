@@ -55,7 +55,7 @@ fn criteria(d: &Definition) -> Result<String> {
         d.pins.evaluation
     ]))
 }
-fn population(d: &Definition) -> Result<String> {
+pub(super) fn population(d: &Definition) -> Result<String> {
     pin(&json!([d.plan.tasks, d.key, criteria(d)?]))
 }
 
@@ -165,20 +165,28 @@ pub(super) fn reserve(
     ensure!(tx.execute("UPDATE search_families SET installation=?1 WHERE id=?2 AND (installation IS NULL OR installation=?1)",
         params![installation,st.family])?==1,"installation_changed");
     let mut refs = vec![];
+    let mut allocation = None;
     for prepared in &arms {
         ensure!(
             population(&prepared.definition)? == population(first)?
                 && prepared.definition.pins == first.pins,
             "trial_population_mismatch"
         );
-        let request = Action::Start {
-            input: Value::Null,
-            key: Value::Null,
-            expect: Some(prepared.fingerprint.clone()),
-            work_funding: st.policy.funding.clone(),
-            evaluation_funding: st.policy.funding.clone(),
-        };
-        refs.push(decision::apply(tx, &request, Some(prepared), None, origin)?);
+        let label = st.policy.funding.as_str();
+        let arm = decision::start(
+            tx,
+            prepared,
+            (label, label),
+            origin,
+            None,
+            Some(funding::ROLES),
+        )?;
+        let amounts = funding::arm(tx, st, field(&arm, "experiment")?, &prepared.definition)?;
+        ensure!(
+            allocation.get_or_insert_with(|| amounts.clone()) == &amounts,
+            "trial_allocation_mismatch"
+        );
+        refs.push(arm);
     }
     let challenger = field(&refs[0], "experiment")?;
     let reference = refs.get(1).map(|v| field(v, "experiment")).transpose()?;
@@ -201,28 +209,11 @@ pub(super) fn reserve(
             params![key, member, source, st.policy.reuse],
         )?;
     }
-    // Commit the full approved experiment ceiling before either arm can
-    // resume. Uncertain and failed positions stay charged to the family.
-    for (unit, max) in &st.policy.resources {
-        let allocated:i64=tx.query_row("SELECT COALESCE(sum(b.allocated),0) FROM balances b
-            JOIN search_trials t ON b.experiment IN (t.challenger,t.reference) JOIN searches s ON s.id=t.search
-            WHERE s.family=? AND t.released IS NULL AND b.level='experiment' AND b.unit=?",
-            params![st.family,unit],|r|r.get(0))?;
-        ensure!(allocated <= *max, "search_resource_exhausted {unit}");
-        if first.pins.inference.is_some()
-            && matches!(unit.as_str(), "tokens" | "service_ms" | "usd_micros")
-        {
-            ensure!(
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM balances WHERE scope=? AND unit=?)",
-                    params![challenger, unit],
-                    |r| r.get::<_, bool>(0)
-                )?,
-                "unbounded_search_resource"
-            );
-        }
-    }
+    // Include both arms and every branch in this same writer transaction.
+    funding::positions(tx, st)?;
     let mut result = refs[0].clone();
+    result["allocation"] = json!(allocation);
+    result["funding"] = json!(st.policy.funding);
     result["reference"] = json!(refs.get(1));
     result["trial"] = json!(key);
     result["candidate"] = json!(name);
@@ -406,14 +397,18 @@ pub(super) fn abandon(store: &Store, s: &Search, id: &str, key: &str) -> Result<
     db.execute("UPDATE comparisons SET decision=?1 WHERE id=(SELECT comparison FROM search_trials WHERE id=?2) AND decision IS NULL",params![key,id])?;
     Ok(json!({"trial":id,"abandoned":true,"accepted":false}))
 }
+pub(super) fn nonstart(db: &Connection, e: &str) -> Result<()> {
+    ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM experiments WHERE id=?1 AND state='cancelled')
+        AND NOT EXISTS(SELECT 1 FROM executions x JOIN operations o ON x.id=o.run WHERE x.experiment=?1)
+        AND NOT EXISTS(SELECT 1 FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=?1)",
+        [e],|r|r.get::<_,bool>(0))?,"nonstart_unproven");
+    Ok(())
+}
 pub(super) fn release(store: &Store, s: &Search, id: &str, key: &str) -> Result<Value> {
     let db = &store.db;
     for e in arms(db, id)? {
         store.permit("cancel", &e)?;
-        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM experiments WHERE id=?1 AND state='cancelled')
-            AND NOT EXISTS(SELECT 1 FROM executions x JOIN operations o ON x.id=o.run WHERE x.experiment=?1)
-            AND NOT EXISTS(SELECT 1 FROM runs r JOIN executions x ON x.id=r.id WHERE x.experiment=?1)",
-            [&e],|r|r.get::<_,bool>(0))?,"nonstart_unproven");
+        nonstart(db, &e)?;
     }
     ensure!(db.execute("UPDATE search_trials SET released=? WHERE id=? AND search=? AND outcome IS NULL AND released IS NULL",
         params![key,id,s.id])?==1,"trial_unavailable");

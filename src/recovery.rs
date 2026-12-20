@@ -3,7 +3,7 @@
 //! recovery values, never authority to replace the installation.
 use crate::{
     evidence,
-    experiment::{assessment, measurement, query},
+    experiment::{assessment, measurement, optimization, query},
     governance, id,
     identity::Caller,
     integrity::{Access, History},
@@ -239,10 +239,12 @@ fn coverage(s: &Store) -> Result<(Value, BTreeSet<String>)> {
     // An earlier set must not erase a later hold. Include approved intents
     // as well as completed reviews so an interrupted retry stays restricted.
     let mut retained = BTreeSet::new();
+    let mut disclosures = optimization::recovery::Disclosures::default();
     let entries = s.history.access_ids()?.into_iter().map(|key| {
         let entry = s.history.read_access(&key)?;
         let d = &entry["decision"];
         let c = &d["context"];
+        disclosures.record(key, d)?;
         if d["allowed"] == true
             && matches!(
                 c["schema"].as_str(),
@@ -265,6 +267,7 @@ fn coverage(s: &Store) -> Result<(Value, BTreeSet<String>)> {
         Ok(entry)
     });
     crate::portable::verify_imports(s, entries)?;
+    let optimization = optimization::recovery::positions(db, disclosures)?;
     let rows = |sql: &str| query::rows(db, sql, "");
     let journals = rows(
         "SELECT s.operation,s.seq,s.head,s.processed,s.recoverable,o.assignment,o.state,o.reconciliation FROM supervisor_checkpoints s JOIN operations o ON o.id=s.operation WHERE ?='' ORDER BY s.operation",
@@ -284,6 +287,7 @@ fn coverage(s: &Store) -> Result<(Value, BTreeSet<String>)> {
         "SELECT id,assignment,state,reconciliation FROM operations WHERE reconciliation='unresolved' AND ?='' ORDER BY id",
     )?;
     let positions = json!({"held":holds,"open_charges":charges,"open_obligations":obligations,"unresolved":unresolved,
+        "optimization":optimization,
         "revocations":count("SELECT count(*) FROM revocations")?,"effects":count("SELECT count(*) FROM effect_evidence")?,
         "policies":count("SELECT count(*) FROM policies")?,"checkpoint":s.history.status()});
     Ok((

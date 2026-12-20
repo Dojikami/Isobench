@@ -295,6 +295,16 @@ impl Tariff {
             prices: policy.and_then(|p| p.prices.clone()),
         }
     }
+    // Preserving tool milestones also requires the final generation. Shared
+    // time and tariff units must cover the sum across both services.
+    pub fn submission_minimum(&self, tools: i64) -> Result<Amounts> {
+        let mut minimum = self.maximum(false)?;
+        for (unit, cost) in self.maximum(true)? {
+            let n = minimum.entry(unit).or_default();
+            *n = n.saturating_add(cost.saturating_mul(tools));
+        }
+        Ok(minimum)
+    }
     pub fn maximum(&self, tool: bool) -> Result<Amounts> {
         totals(&self.bounds(tool)?)
     }

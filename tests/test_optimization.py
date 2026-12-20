@@ -21,7 +21,7 @@ def policy(**kw):
                 space=dict(common=PLAN["config"] | dict(policy="majority"), nearest=PLAN["config"]),
                 objectives=[dict(metric="passes", direction="max", tolerance=0)],
                 iterations=8, trials=16, validations=4, reuse=2,
-                feedback="none", independent=True) | kw
+                feedback="none", independent=True, resources={"admissions":48}) | kw
 
 
 class Search(unittest.TestCase):
@@ -242,16 +242,19 @@ class Search(unittest.TestCase):
 
 class ProtectedAgent(AgentFixture):
     def test_scoped_executor_can_run_a_trial_without_reading_it(self):
-        def apply(schema, **data):
+        def apply(schema, error=None, **data):
             path = self.root / "change.json"
             path.write_text(json.dumps(dict(schema=schema, **data)))
             if schema.startswith("search."):
-                return self.cli("experiment", "optimize", path)["references"]
+                result = self.cli("experiment", "optimize", path, error=error)
+                if result:
+                    return result["references"]
+                return None
             return self.cli("governance", "apply", path)
 
         self.profile.write_text(json.dumps(self.binding))
         opened = apply("search.open/1", policy=policy(
-            method="repair.1", baseline="full", space={
+            method="repair.1", resources=dict(admissions=3, requests=6, calls=6), baseline="full", space={
                 "full": {"limit": {"value": 768, "unit": "tokens"}},
                 "reduced": {"limit": {"value": 640, "unit": "tokens"}},
             }))
@@ -260,9 +263,18 @@ class ProtectedAgent(AgentFixture):
                       strategy=dict(name="sweep", revision=REV, settings={}))
         proposal = apply("search.propose/1", search=search, offer=offer["event"], candidate="reduced",
                          reason="Explore a lower limit")["proposal"]
-        trial = apply("search.trial/1", search=search, phase="explore", selection=proposal, source="example",
-                      input=json.loads((self.example / "preview.json").read_bytes()),
-                      key=json.loads((self.example / "key.json").read_bytes()))
+        request = dict(search=search, phase="explore", selection=proposal, source="example",
+                       input=json.loads((self.example / "preview.json").read_bytes()),
+                       key=json.loads((self.example / "key.json").read_bytes()))
+        # A mandatory third tool turn cannot fit in a two-call assignment.
+        tight = dict(self.binding, preservation=dict(boundary="tool_then_submission",
+                     selection="milestones", milestones=[3]),
+                     admission=dict(limits=dict(calls=dict(total=6, activity=6, assignment=2))))
+        self.profile.write_text(json.dumps(tight))
+        apply("search.trial/1", error="insufficient_arm_budget calls", **request)
+        self.assertFalse(self.server.paths)
+        self.profile.write_text(json.dumps(self.binding))
+        trial = apply("search.trial/1", **request)
         experiment = trial["experiment"]
         until = int(time.time()) + 3600
         apply("actor.create/1", actor="executor", kind="agent", roles=["researcher"])
@@ -293,3 +305,11 @@ class ProtectedAgent(AgentFixture):
         outcome = apply("search.score/1", search=search, trial=trial["trial"])
         self.assertEqual(outcome["scores"][0]["metrics"]["passes"], 1)
         self.assertEqual(len(self.server.requests), 3)
+        history = self.cli("experiment", "search", search)
+        state = self.cli("experiment", "show", experiment)
+        self.assertEqual([c["action"] for c in state["agent_calls"]], ["tool", "inference"] * 3)
+        self.assertEqual(history["final_totals"], dict(admissions=3, requests=3, calls=3))
+        for unit, total in history["final_totals"].items():
+            self.assertEqual(history["resources"][unit]["settled"], total)
+            self.assertEqual(history["resources"][unit]["consumed"], total)
+            self.assertEqual(history["resources"][unit]["committed"], 0)

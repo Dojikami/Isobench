@@ -56,6 +56,7 @@ Use matching example lists for the two alternatives.
     "name": "routing",
     "method": "classification.1",
     "funding": "routing-study",
+    "resources": {"admissions": 36},
     "baseline": "common",
     "provenance": "Existing majority policy",
     "space": {
@@ -76,8 +77,8 @@ Use matching example lists for the two alternatives.
 ```
 
 Save `search`, `baseline` (revision ID) and `rule` (policy digest). The
-controller includes `"semantics":"strict-pareto/1"` in the frozen policy
-before hashing it. Each phase uses the same objective, method and evaluation
+controller includes `"semantics":"strict-pareto/1"` and
+`"allocation":"arm-ceilings/1"` in the frozen policy before hashing it. Each phase uses the same objective, method and evaluation
 criteria. By default the winning exploration's task count is the minimum
 for each protected pair. To declare other sizes before opening, add e.g.
 `"samples":{"validate":8,"confirm":4}` to the policy. Each specified count
@@ -232,10 +233,52 @@ Overlapping sets share the strictest recorded limit. Confirmation rejects
 any prior use. Set `proposal_budget` and `proposal_tariffs` to charge integer
 units per named strategy. Defaults are the iteration count and one unit
 per offer. Tariffs describe an operator allocation. External participant
-compute is outside controller telemetry. The optional `resources` map caps
-the sum of full experiment allocations per unit across all branches.
-Individual profiles still enforce their own limits. Count each verified
-operation charge once. Review unresolved charges and obligations separately.
+compute is outside controller telemetry.
+
+## Fund a family
+
+`funding` is an attribution label on offers, trial receipts, plans and both
+activities. Reusing it across families confers no spending authority. The
+required `resources` map sets independent ceilings for one family across all
+branches, in integers from 0 through 9,007,199,254,740,991. Zero bars a
+positive reservation. The installation, activity, assignment and actor
+limits and all ordinary authorization and capacity checks still apply.
+
+* Include `admissions` even for local work. Each frozen arm has one run and
+  no retries or reassessments. The writer limits it to three issues, one
+  each for execution, assessment and checking. A profile must allow all
+  three, including two for the evaluation activity. A pair needs six.
+* Include `requests` for inference and `calls` for tool use. Include every
+  other [metered profile unit](admission.md#set-a-budget) and only those
+  units. `tokens` counts completion tokens. `service_ms` and `usd_micros`
+  require the applicable reviewed control and observation sources. A
+  configuration limit alone cannot substantiate provider billing or a hard
+  service limit. The writer rejects missing family limits, unsupported units
+  and insufficient arm budgets separately from family exhaustion.
+* The writer reserves each arm's full experiment limits in the same
+  transaction as its trial and case membership. For instance, with three
+  approved requests per arm, a validation pair needs six available requests
+  even if both arms typically use just one. A score requires settled charges,
+  resolved obligations, released positions and completed activities. Only
+  then does the unused service allocation return to the family. An abandoned
+  trial keeps the reservation. A proven non-start release frees both arms,
+  the case use and the trial allowance. It never refunds an offer.
+
+Private search history identifies the branch, trial, arm, experiment, actor,
+activity and funding label for each operation charge. It reports `resources`
+by unit. `available` is the
+ceiling less `allocated`. The latter consists of `consumed` (verified),
+`committed` (still held by the underlying ledger) and `retained` (other
+reserved headroom). `settled` is the final portion of consumption.
+`unresolved` is the remaining maximum on unfinished charges, already
+included in commitments. Even when that amount is zero, inspect unfinished
+charges, reservations and custody separately. Child effects flow through
+the experiment balance once. Never add those charges to the balance again.
+
+Use the original pinned controller for older policies without the allocation
+marker. The current reader preserves their histories and receipts and
+allows restriction, release, abandonment and reversal. It cannot issue new
+trials or reinterpret earlier allocations under this policy.
 
 After interruption inspect receipts, trial states and experiments before
 acting. Cancel all arms of an unstarted trial and apply `search.release/1`

@@ -1,7 +1,9 @@
 //! The trusted writer commissions trials. A strategy exchanges data only,
 //! through a committed input view and one strictly typed proposal.
+mod funding;
 mod material;
 mod policy;
+pub(crate) mod recovery;
 mod trial;
 use super::*;
 use crate::{governance, integrity::History};
@@ -285,6 +287,7 @@ pub(super) fn apply(
             material::tracked(tx)?;
         }
         doc["policy"]["semantics"] = json!(policy::SEMANTICS);
+        doc["policy"]["allocation"] = json!(policy::ALLOCATION);
         let raw = canonical(&doc["policy"])?;
         let head = id();
         tx.execute(
@@ -306,9 +309,10 @@ pub(super) fn apply(
     }
     let st = Search::load(tx, &search)?;
     // Old decisions and receipts remain readable. Do not re-score or promote
-    // an RC1 comparison under a different ordering or disclosure rule.
+    // a historical comparison or extend a family under different limits.
     ensure!(
-        st.policy.semantics.as_deref() == Some(policy::SEMANTICS)
+        (st.policy.semantics.as_deref() == Some(policy::SEMANTICS)
+            && st.policy.allocation.as_deref() == Some(policy::ALLOCATION))
             || matches!(
                 change,
                 Change::Release { .. }
@@ -330,7 +334,8 @@ pub(super) fn apply(
     let prior = previous(tx, &search)?;
     let mut result = match change {
         Change::Open { .. } => {
-            json!({"rule":st.rule,"baseline":st.head,"semantics":policy::SEMANTICS})
+            json!({"rule":st.rule,"baseline":st.head,"semantics":policy::SEMANTICS,
+                "allocation":policy::ALLOCATION,"funding":st.policy.funding,"resources":st.policy.resources})
         }
         Change::Fork { reason: r, .. } => {
             reason(&r)?;
@@ -585,9 +590,15 @@ pub(super) fn history(s: &Store, id: &str) -> Result<Value> {
         "SELECT * FROM baseline_revision WHERE family=? ORDER BY rowid",
         &st.family,
     )?;
-    let charges=query::rows(db,"SELECT t.search,t.id AS trial,t.phase,a.id AS activity,a.funding,o.action,c.*
+    // Keep the original history projection for pre-ceiling families.
+    let attribution = if st.policy.allocation.is_some() {
+        "a.experiment,o.actor,CASE WHEN a.experiment=t.challenger THEN 'challenger' ELSE 'reference' END AS arm,"
+    } else {
+        ""
+    };
+    let charges=query::rows(db,&format!("SELECT t.search,t.id AS trial,t.phase,a.id AS activity,a.funding,o.action,{attribution}c.*
         FROM search_trials t JOIN searches s ON s.id=t.search JOIN activities a ON a.experiment IN (t.challenger,t.reference)
-        JOIN operations o ON o.activity=a.id JOIN charges c ON c.operation=o.id WHERE s.family=? ORDER BY c.rowid",&st.family)?;
+        JOIN operations o ON o.activity=a.id JOIN charges c ON c.operation=o.id WHERE s.family=? ORDER BY c.rowid"),&st.family)?;
     let proposals=query::rows(db,"SELECT p.search,p.id AS offer,p.reply,p.accepted,
         json_extract(CAST(v.body AS TEXT),'$.result.input.strategy.name') AS strategy,
         json_extract(CAST(v.body AS TEXT),'$.result.input.strategy.revision') AS strategy_revision,
@@ -600,16 +611,19 @@ pub(super) fn history(s: &Store, id: &str) -> Result<Value> {
                 charge["verified"].as_i64().context("missing charge")?;
         }
     }
-    Ok(
-        json!({"schema":"search.history/1","search":id,"family":st.family,"rule":st.rule,"baseline":st.head,
+    let mut view = json!({"schema":"search.history/1","search":id,"family":st.family,"rule":st.rule,"baseline":st.head,
         "candidate":st.baseline,"stopped":st.stopped,"revisions":revisions,"events":events,"charges":charges,"final_totals":totals,
         "remaining":policy::remaining(db,&st)?,"proposal_charges":proposals,"funding":st.policy.funding,
         "trials":query::rows(db,"SELECT t.*,
             CASE WHEN released IS NOT NULL THEN 'released'
              WHEN outcome IS NOT NULL THEN 'closed'
              WHEN EXISTS(SELECT 1 FROM executions x JOIN operations o ON x.id=o.run WHERE x.experiment IN (t.challenger,t.reference)) THEN 'started'
-             ELSE 'reserved' END AS state FROM search_trials t JOIN searches s ON s.id=t.search WHERE s.family=? ORDER BY t.rowid",&st.family)?}),
-    )
+             ELSE 'reserved' END AS state FROM search_trials t JOIN searches s ON s.id=t.search WHERE s.family=? ORDER BY t.rowid",&st.family)?});
+    if st.policy.allocation.is_some() {
+        view["allocation"] = json!(st.policy.allocation);
+        view["resources"] = funding::positions(db, &st)?;
+    }
+    Ok(view)
 }
 
 pub(super) fn authorize_family(db: &Connection, h: &History, search: &str) -> Result<()> {

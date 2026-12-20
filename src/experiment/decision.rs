@@ -68,6 +68,54 @@ fn add_run(
     }
     Ok(run)
 }
+pub(super) fn start(
+    tx: &Transaction<'_>,
+    p: &planning::Prepared,
+    (work_funding, evaluation_funding): (&str, &str),
+    origin: (&str, &CommandId),
+    replica: Option<(&ExperimentId, &str)>,
+    admissions: Option<u32>,
+) -> Result<Value> {
+    let e: ExperimentId = fresh();
+    let d = &p.definition;
+    tx.execute(
+        "INSERT INTO experiments VALUES(?,'active',1,?,NULL)",
+        params![e.as_str(), d.plan.objective],
+    )?;
+    tx.execute(
+        "INSERT INTO plans VALUES(?,1,?,?,?,?)",
+        params![
+            e.as_str(),
+            p.fingerprint,
+            serde_json::to_vec(d)?,
+            work_funding,
+            evaluation_funding
+        ],
+    )?;
+    if let Some((source, expect)) = replica {
+        replication::link(tx, source, &e, expect)?;
+    }
+    let mut runs = vec![];
+    crate::admission::initialize(tx, e.as_str(), &d.pins, admissions)?;
+    for (c, n) in d.coordinates() {
+        let row: PlannedRunId = fresh();
+        tx.execute(
+            "INSERT INTO planned_runs VALUES(?,?,1,?,?)",
+            params![row.as_str(), e.as_str(), c as i64, n as i64],
+        )?;
+        runs.push(add_run(
+            tx,
+            &e,
+            &row,
+            None,
+            d,
+            (work_funding, evaluation_funding),
+            origin,
+        )?);
+    }
+    Ok(json!({"experiment":e,"preview_sha":p.fingerprint,"runs":runs}))
+}
+
 pub fn apply(
     tx: &Transaction<'_>,
     action: &Action,
@@ -97,44 +145,18 @@ pub fn apply(
             {
                 ensure!(*sha == p.fingerprint, "plan_changed");
             }
-            let e: ExperimentId = fresh();
-            let d = &p.definition;
-            tx.execute(
-                "INSERT INTO experiments VALUES(?,'active',1,?,NULL)",
-                params![e.as_str(), d.plan.objective],
-            )?;
-            tx.execute(
-                "INSERT INTO plans VALUES(?,1,?,?,?,?)",
-                params![
-                    e.as_str(),
-                    p.fingerprint,
-                    serde_json::to_vec(d)?,
-                    work_funding,
-                    evaluation_funding
-                ],
-            )?;
-            if let Action::Replicate { source, expect, .. } = action {
-                replication::link(tx, source, &e, expect)?;
-            }
-            let mut runs = vec![];
-            crate::admission::initialize(tx, e.as_str(), &d.pins)?;
-            for (c, n) in d.coordinates() {
-                let row: PlannedRunId = fresh();
-                tx.execute(
-                    "INSERT INTO planned_runs VALUES(?,?,1,?,?)",
-                    params![row.as_str(), e.as_str(), c as i64, n as i64],
-                )?;
-                runs.push(add_run(
-                    tx,
-                    &e,
-                    &row,
-                    None,
-                    d,
-                    (work_funding, evaluation_funding),
-                    origin,
-                )?);
-            }
-            Ok(json!({"experiment":e,"preview_sha":p.fingerprint,"runs":runs}))
+            let replica = match action {
+                Action::Replicate { source, expect, .. } => Some((source, expect.as_str())),
+                _ => None,
+            };
+            start(
+                tx,
+                p,
+                (work_funding, evaluation_funding),
+                origin,
+                replica,
+                None,
+            )
         }
         Action::Retry { experiment: e, run } => {
             active(tx, e)?;

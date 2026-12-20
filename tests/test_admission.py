@@ -29,19 +29,19 @@ def balance(view, unit, level="experiment"):
 
 
 class Reviewed:
-    def plan_error(self, repetitions=1):
+    def plan_error(self, repetitions=1, **changes):
         self.profile.write_text(json.dumps(self.binding))
         spec = json.loads((self.example / "preview.json").read_bytes())
         source = self.root / "request.json"
-        source.write_text(json.dumps(dict(spec, repetitions=repetitions)))
+        source.write_text(json.dumps(dict(spec, repetitions=repetitions, **changes)))
         result = subprocess.run([*self.cmd, "plan", source, "--key", self.example / "key.json"],
                                 env=self.env, text=True, capture_output=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)
         return result.stderr
 
-    def review(self, repetitions):
+    def review(self, repetitions, **changes):
         self.binding.pop("reviews", None)
-        failure = self.plan_error(repetitions)
+        failure = self.plan_error(repetitions, **changes)
         self.assertIn("capability_unverified", failure)
         scope = re.search(r"configuration ([0-9a-f]{64})", failure)[1]
         description = self.cli("describe")

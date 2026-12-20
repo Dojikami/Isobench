@@ -28,12 +28,14 @@ struct Scores {
     target: bool,
 }
 
+pub(super) const ALLOCATION: &str = "arm-ceilings/1";
 pub(super) const SEMANTICS: &str = "strict-pareto/1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
     pub semantics: Option<String>,
+    pub allocation: Option<String>,
     #[serde(default)]
     pub samples: BTreeMap<String, usize>,
     name: String,
@@ -61,6 +63,14 @@ impl Policy {
     pub fn validate(&self) -> Result<()> {
         reason(&self.provenance)?;
         ensure!(
+            self.resources.contains_key("admissions"),
+            "unbounded_search_resource admissions"
+        );
+        ensure!(
+            self.allocation.as_deref().is_none_or(|v| v == ALLOCATION),
+            "invalid_search_policy"
+        );
+        ensure!(
             wire::id(&self.name)
                 && self.semantics.as_deref().is_none_or(|v| v == SEMANTICS)
                 && self
@@ -82,16 +92,19 @@ impl Policy {
                 && self.trials > 0
                 && self.reuse > 0
                 && matches!(self.feedback.as_str(), "none" | "verdict" | "aggregate")
-                && self.resources.iter().all(|(unit, n)| *n >= 0
-                    && matches!(
-                        unit.as_str(),
-                        "admissions"
-                            | "requests"
-                            | "calls"
-                            | "tokens"
-                            | "service_ms"
-                            | "usd_micros"
-                    ))
+                && self
+                    .resources
+                    .iter()
+                    .all(|(unit, n)| (0..=9_007_199_254_740_991).contains(n)
+                        && matches!(
+                            unit.as_str(),
+                            "admissions"
+                                | "requests"
+                                | "calls"
+                                | "tokens"
+                                | "service_ms"
+                                | "usd_micros"
+                        ))
                 && (1..=6).contains(&self.objectives.len()),
             "invalid_search_policy"
         );
@@ -180,10 +193,11 @@ pub(super) fn remaining(db: &Connection, s: &Search) -> Result<Value> {
     let uses = count(
         "SELECT COUNT(*) FROM search_trials t JOIN searches s ON s.id=t.search WHERE s.family=? AND released IS NULL AND phase<>'explore'",
     )?;
+    let left = |total: u32, used| total.checked_sub(used).context("invalid search balance");
     Ok(
-        json!({"iterations":s.policy.iterations-proposals,"trials":s.policy.trials-arms,
-            "proposal_units":s.policy.proposal_budget.unwrap_or(s.policy.iterations)-spent,
-            "validations":s.policy.validations-uses}),
+        json!({"iterations":left(s.policy.iterations,proposals)?,"trials":left(s.policy.trials,arms)?,
+            "proposal_units":left(s.policy.proposal_budget.unwrap_or(s.policy.iterations),spent)?,
+            "validations":left(s.policy.validations,uses)?}),
     )
 }
 pub(super) fn offer(store: &Store, s: &Search, key: &str, strategy: Strategy) -> Result<Value> {
@@ -392,7 +406,7 @@ mod tests {
 
     fn policy(objectives: Value) -> Policy {
         serde_json::from_value(json!({
-            "name":"test", "method":"classification.1", "funding":"local",
+            "name":"test", "method":"example.1", "funding":"local",
             "baseline":"b", "provenance":"comparison",
             "space":{"a":{"size":1},"b":{"size":2},"c":{"size":3}},
             "objectives":objectives, "iterations":10, "trials":20,

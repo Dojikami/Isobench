@@ -247,6 +247,20 @@ effects for every participant. Preserve earlier membership and routes.
 Restoring the database neither reconstructs a Prime kernel nor proves
 whether a guest, provider call or pending delivery has ceased.
 
+For [optimization](optimization.md), compare `positions.optimization` across
+the exact cut and a replay to the same head. Backup, rehearsal and repair
+check branch predecessors, command receipts, baseline revisions and heads,
+paired evidence links, arm funding and case membership. Inspect each
+family's remaining budget, commitments and unresolved amounts alongside
+the operation holds. `open_proposals` includes unanswered offers and accepted
+nominations without trials. Check the branch stop and current head before
+acting on either. Review open comparisons, both arms of each pending pair
+and the retained or released material. Disclosure counts and a digest bind
+the proposal views, catalog and preview disclosures, unclassified catalog
+access and import receipts without returning protected cases or feedback.
+Recovery preserves the original decisions. It cannot certify independence,
+settle external effects or grant fresh execution authority.
+
 For an incremental image keep a separate `integrity --snapshot BASE`,
 its independently recorded SHA-256 and the earlier verified set. Append
 `--base BASE --base-sha SHA` to backup and `--base BASE` to both verify

@@ -3,7 +3,7 @@
 use super::*;
 use policy::{Amounts, Parts};
 
-pub fn initialize(db: &Connection, e: &str, pins: &Pins) -> Result<()> {
+pub fn initialize(db: &Connection, e: &str, pins: &Pins, admissions: Option<u32>) -> Result<()> {
     let policy = pins.admission.as_ref();
     for (unit, default, destination) in [
         ("admissions", Some(u32::MAX), None),
@@ -29,6 +29,11 @@ pub fn initialize(db: &Connection, e: &str, pins: &Pins) -> Result<()> {
             default.is_none_or(|n| total <= i64::from(n)),
             "budget exceeds installation"
         );
+        // A frozen run can further restrict, never extend, the installation.
+        let total = match (unit, admissions) {
+            ("admissions", Some(bound)) => total.min(i64::from(bound)),
+            _ => total,
+        };
         db.execute("INSERT INTO balances(scope,unit,experiment,level,allocated,destination) VALUES(?1,?2,?1,'experiment',?3,?4)",params![e,unit,total,destination])?;
     }
     if let Some(policy) = policy {
@@ -182,11 +187,7 @@ impl Admission<'_> {
         if let (Some(tariff), Some(policy)) = (&self.tariff, &self.pins.preservation)
             && policy.required_tools() > 0
         {
-            let mut minimum = tariff.maximum(false)?;
-            for (unit, cost) in tariff.maximum(true)? {
-                let n = minimum.entry(unit).or_default();
-                *n = n.saturating_add(cost.saturating_mul(policy.required_tools()));
-            }
+            let minimum = tariff.submission_minimum(policy.required_tools())?;
             ensure!(
                 minimum
                     .iter()

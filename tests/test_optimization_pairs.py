@@ -37,7 +37,7 @@ class PairedFeasibility(ServiceFixture):
         space = {k: dict(limit=dict(value=n, unit="tokens")) for k, n in
                  (("cheap", 32), ("quality", 64))}
         self.opened = self.apply("open", policy=policy(
-            method=self.method, space=space, baseline="cheap", independent=False,
+            method=self.method, resources=dict(admissions=9, requests=3), space=space, baseline="cheap", independent=False,
             objectives=[dict(metric="passes", direction="max", tolerance=0, minimum=minimum),
                         dict(metric="token_limit", direction="min", tolerance=tolerance)]))
         offer = self.apply("offer", strategy=dict(name="sweep", revision=REV, settings={}))
