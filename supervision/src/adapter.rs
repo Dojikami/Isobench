@@ -7,12 +7,36 @@ use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
 use wire::MESSAGE;
+
+enum Transport {
+    Ordinary,
+    Bound(u32),
+    Invalid,
+}
+
+// Include bytes buffered behind a complete reply, even a partial next
+// frame that will never reach the receiver's message queue.
+struct Replies {
+    stdout: ChildStdout,
+    unread: Arc<AtomicUsize>,
+}
+impl Read for Replies {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.stdout.read(buf)?;
+        self.unread.fetch_add(n, Ordering::Relaxed);
+        Ok(n)
+    }
+}
 
 pub struct Session {
     child: Child,
@@ -20,6 +44,8 @@ pub struct Session {
     stopped: Option<bool>,
     input: Option<ChildStdin>,
     replies: Receiver<Vec<u8>>,
+    unread: Arc<AtomicUsize>,
+    transport: Transport,
     cooperative_stop: bool,
 }
 impl Drop for Session {
@@ -53,9 +79,46 @@ impl Session {
         stopped
     }
     pub fn idle(&mut self) -> bool {
-        self.child.try_wait().is_ok_and(|s| s.is_none())
+        matches!(self.transport, Transport::Ordinary)
+            && self.child.try_wait().is_ok_and(|s| s.is_none())
             && self.tree.as_ref().is_none_or(crate::tree::Tree::reusable)
             && matches!(self.replies.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+    /// Bind once, immediately after authenticating the transport handshake.
+    /// Ordinary reusable service adapters retain their single-process rule.
+    pub fn bind_transport(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self.transport, Transport::Ordinary),
+            "already bound"
+        );
+        self.transport = Transport::Invalid;
+        let count = self
+            .tree
+            .as_ref()
+            .context("missing transport job")?
+            .bind_transport()?;
+        self.transport = Transport::Bound(count);
+        ensure!(self.transport_idle(), "transport not idle");
+        Ok(())
+    }
+    /// A failed check is terminal even if a later read drains the pipe.
+    pub fn transport_idle(&mut self) -> bool {
+        let Transport::Bound(count) = self.transport else {
+            return false;
+        };
+        if self.input.is_some()
+            && self.child.try_wait().is_ok_and(|s| s.is_none())
+            && self
+                .tree
+                .as_ref()
+                .is_some_and(|job| job.same_transport(count))
+            && self.unread.load(Ordering::Relaxed) == 0
+            && matches!(self.replies.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return true;
+        }
+        self.transport = Transport::Invalid;
+        false
     }
     /// A successful reply can race a descendant which closed or redirected
     /// its output. Verify membership before caching even the last request.
@@ -70,10 +133,14 @@ impl Session {
     }
     pub fn poll(&self) -> Result<Option<Value>> {
         match self.replies.try_recv() {
-            Ok(bytes) => Ok(Some(wire::decode(&bytes)?)),
+            Ok(bytes) => self.decode(&bytes).map(Some),
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(e) => Err(e).context("adapter disconnected"),
         }
+    }
+    fn decode(&self, bytes: &[u8]) -> Result<Value> {
+        self.unread.fetch_sub(bytes.len() + 1, Ordering::Relaxed);
+        Ok(wire::decode(bytes)?)
     }
 }
 
@@ -116,7 +183,11 @@ impl Session {
             (child, Some(tree))
         };
         let input = child.stdin.take();
-        let stdout = child.stdout.take().context("missing adapter pipe")?;
+        let unread = Arc::new(AtomicUsize::new(0));
+        let stdout = Replies {
+            stdout: child.stdout.take().context("missing adapter pipe")?,
+            unread: unread.clone(),
+        };
         let (send, replies) = mpsc::sync_channel(2);
         thread::spawn(move || {
             let mut src = BufReader::new(stdout);
@@ -141,6 +212,8 @@ impl Session {
             stopped: None,
             input,
             replies,
+            unread,
+            transport: Transport::Ordinary,
             cooperative_stop: false,
         })
     }
@@ -161,6 +234,10 @@ impl Session {
         deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            !matches!(self.transport, Transport::Invalid),
+            "invalid transport"
+        );
         check()?;
         ensure!(Instant::now() < deadline, Deadline);
         let mut bytes = serde_json::to_vec(message)?;
@@ -213,7 +290,7 @@ impl Session {
                 .replies
                 .recv_timeout(remaining.min(Duration::from_millis(20)))
             {
-                Ok(bytes) => return Ok(wire::decode(&bytes)?),
+                Ok(bytes) => return self.decode(&bytes),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(e) => return Err(e).context("adapter disconnected"),
             }
@@ -244,4 +321,167 @@ fn unix_adapter_never_reuses_a_process_group() -> Result<()> {
         assert!(session.stop_and_wait());
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unix_transport_cannot_bind() -> Result<()> {
+    let mut s = Session::start(Path::new("/bin/sh"), &["-c".into(), "read -r line".into()])?;
+    assert!(s.bind_transport().is_err());
+    assert!(!s.transport_idle());
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod transport_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{env, io};
+
+    const FIXTURE: &str = "adapter::transport_tests::launcher";
+
+    // Use the test executable as both launcher and inert children. Commands
+    // synchronize changes with the parent so no sleep races the accounting.
+    #[test]
+    fn launcher() -> Result<()> {
+        match env::args().next_back().as_deref() {
+            Some("transport_child") => {
+                thread::sleep(Duration::from_secs(30));
+                return Ok(());
+            }
+            Some("transport_launcher") => {}
+            _ => return Ok(()),
+        }
+        let mut children: Vec<Child> = Vec::new();
+        let mut output = io::stdout().lock();
+        writeln!(output, "\n\"ready\"")?;
+        output.flush()?;
+        for line in io::stdin().lock().lines() {
+            let action = serde_json::from_str::<String>(&line?)?;
+            if matches!(action.as_str(), "exit" | "replace") {
+                let mut child = children.pop().context("no child")?;
+                child.kill()?;
+                child.wait()?;
+            }
+            if matches!(action.as_str(), "spawn" | "replace") {
+                let launched = Command::new(env::current_exe()?)
+                    .args(["--exact", FIXTURE, "--skip", "transport_child"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                if let Ok(child) = launched {
+                    children.push(child);
+                }
+            }
+            writeln!(output, "{}", children.len())?;
+            if action == "extra" {
+                write!(output, "{{")?;
+            }
+            output.flush()?;
+        }
+        Ok(())
+    }
+
+    fn request(s: &mut Session, action: &str) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        s.send(&json!(action), deadline)?;
+        s.receive(deadline, || Ok(()))
+    }
+
+    fn launch(children: usize) -> Result<Session> {
+        let args = ["--exact", FIXTURE, "--skip", "transport_launcher"].map(String::from);
+        let mut s = Session::start(&env::current_exe()?, &args)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Skip libtest's banner, which precedes the fixture protocol.
+        loop {
+            match s.receive(deadline, || Ok(())) {
+                Err(err) if err.is::<serde_json::Error>() => continue,
+                ready => {
+                    assert_eq!(ready?, "ready");
+                    break;
+                }
+            }
+        }
+        for n in 1..=children {
+            assert_eq!(request(&mut s, "spawn")?, n);
+        }
+        Ok(s)
+    }
+
+    #[test]
+    fn stable_transport_does_not_relax_adapter_retention() -> Result<()> {
+        for children in 0..=2 {
+            let mut s = launch(children)?;
+            assert_eq!(s.idle(), children == 0);
+            assert!(!s.transport_idle());
+            s.bind_transport()?;
+            assert!(s.transport_idle());
+            assert_eq!(request(&mut s, "ping")?, children);
+            assert!(s.transport_idle());
+            assert!(!s.idle());
+            assert!(s.bind_transport().is_err());
+            assert!(s.stop_and_wait());
+            assert!(!s.transport_idle());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prior_exit_and_oversize_job_cannot_bind() -> Result<()> {
+        let mut exited = launch(1)?;
+        assert_eq!(request(&mut exited, "exit")?, 0);
+        assert!(exited.bind_transport().is_err());
+        assert!(!exited.transport_idle());
+        assert!(launch(3)?.bind_transport().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_exit_or_replacement_invalidates_transport() -> Result<()> {
+        for (change, expected) in [("exit", 0), ("replace", 1)] {
+            let mut s = launch(1)?;
+            s.bind_transport()?;
+            assert_eq!(request(&mut s, change)?, expected);
+            assert!(!s.transport_idle());
+            assert!(s.bind_transport().is_err());
+            assert!(request(&mut s, "ping").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn job_cannot_expand_after_handshake() -> Result<()> {
+        let mut s = launch(1)?;
+        s.bind_transport()?;
+        // Windows rejects creation before the new process joins the job.
+        assert_eq!(request(&mut s, "spawn")?, 1);
+        assert!(s.stop_and_wait());
+        Ok(())
+    }
+
+    #[test]
+    fn lost_leader_cannot_leave_a_reusable_job() -> Result<()> {
+        let mut s = launch(1)?;
+        s.bind_transport()?;
+        s.child.kill()?;
+        s.child.wait()?;
+        assert!(!s.transport_idle());
+        assert!(s.stop_and_wait());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_unsolicited_frame_invalidates_transport() -> Result<()> {
+        let mut s = launch(0)?;
+        s.bind_transport()?;
+        assert_eq!(request(&mut s, "extra")?, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while s.transport_idle() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!s.transport_idle());
+        Ok(())
+    }
 }

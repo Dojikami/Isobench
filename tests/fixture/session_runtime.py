@@ -63,7 +63,9 @@ query = (native_query(mode, start["instructions"]) if mode.startswith("native")
          else call(1, "inference", start["instructions"]))
 if mode == "replay":
     call(1, "inference", start["instructions"])
-rows = json.loads(call(2, "tool", query))["rows"]
+if mode == "repeat":
+    query = call(2, "inference", start["instructions"])
+rows = json.loads(call(3 if mode == "repeat" else 2, "tool", query))["rows"]
 if mode == "overspend":
     call(3, "tool", query)
 send(schema="agent.progress/1", phase="editing")

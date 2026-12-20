@@ -160,6 +160,16 @@ impl Work<'_> {
             self.check()?;
             self.phase = "offer";
             let offered = Instant::now();
+            let transport = self.frame[protocol]["run_transport"] == true;
+            if transport {
+                ensure!(session.transport_idle(), "transport lost before offer");
+                session.send_checked(
+                    &json!({"schema":"transport.start/1","operation":op,
+                    "offer_sha":sha}),
+                    discovery,
+                    || self.check(),
+                )?;
+            }
             session.send_checked(&offer, discovery, || self.check())?;
             self.phase = if tool { "tool_accept" } else { "discovery" };
             let accepted = session.receive(discovery, || self.check())?;
@@ -205,16 +215,35 @@ impl Work<'_> {
             self.phase = "service_reply";
             let response = session.receive(deadline, || self.check())?;
             let received = self.elapsed();
-            let reuse = session.retain(reuse)?;
             let result = agent::verify(&plan, &op, &call, &sha, response)?;
+            let mut worker = None;
+            let reuse = if transport {
+                self.phase = "worker_exit";
+                let closed = session.receive(deadline, || self.check())?;
+                let pid = closed["pid"].as_u64().context("missing worker pid")?;
+                ensure!(
+                    (1..=u32::MAX as u64).contains(&pid)
+                        && closed
+                            == json!({"schema":"transport.closed/1","operation":op,"offer_sha":sha,"pid":pid})
+                        && session.transport_idle(),
+                    "unconfirmed service worker exit"
+                );
+                worker = Some(pid);
+                false
+            } else {
+                session.retain(reuse)?
+            };
             self.check()?;
             budget.observe(tool, &result)?;
             let permitted = crate::preservation::permitted(result.text.as_bytes());
-            let event = json!({"schema":"agent.observation/1","operation":op,"actor":plan.actor,"action":call.action,
+            let mut event = json!({"schema":"agent.observation/1","operation":op,"actor":plan.actor,"action":call.action,
                 "assignment":child.assignment,"destination":call.destination,"parameters_sha":call.parameters,
                 "offer_sha":sha,"result_sha":hash(result.text.as_bytes()),"service_us":result.elapsed,
                 "inference":result.chat,"tool_result":(tool && permitted).then_some(&result.text),"revision":self.authority.revision,
                 "adapter_retained":reuse,"admission_hold_us":self.journal.hold_us,"supervisor_us":[begin,invoked,reserved,received,self.elapsed()]});
+            if let Some(pid) = worker {
+                event["worker_pid"] = json!(pid);
+            }
             self.journal.append("call_observed", event)?;
             if !tool && runtime.as_ref().is_some_and(|rt| rt.native()) && result.text.is_empty() {
                 return Ok(json!({"failure":Failure::InvalidReply}));
@@ -222,7 +251,7 @@ impl Work<'_> {
             if !permitted {
                 return Ok(json!({"failure":Failure::Restricted}));
             }
-            if reuse {
+            if reuse || transport {
                 *(if tool {
                     &mut channels.tool
                 } else {
@@ -413,7 +442,10 @@ pub(super) fn run(
                 .is_ok(),
         );
     }
-    let transport_ceased = work.harness.stop_and_wait();
+    let mut transport_ceased = work.harness.stop_and_wait();
+    if budget.plan.runtime.is_some() {
+        transport_ceased &= channels.close();
+    }
     let local_ceased = transport_ceased && budget.plan.workload_sha.is_none();
     drop(work.harness);
     let elapsed = budget.started.elapsed().as_micros();

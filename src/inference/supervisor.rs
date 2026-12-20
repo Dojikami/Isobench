@@ -250,6 +250,13 @@ struct Channels {
     tool: Option<(String, Session)>,
 }
 impl Channels {
+    fn close(&mut self) -> bool {
+        let mut ceased = true;
+        for (_, mut channel) in [self.chat.take(), self.tool.take()].into_iter().flatten() {
+            ceased &= channel.stop_and_wait();
+        }
+        ceased
+    }
     fn connect(
         &mut self,
         tool: bool,
@@ -258,17 +265,37 @@ impl Channels {
         deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<(Session, bool, String, &'static str)> {
-        let (program, mut args, persistent, mut sha) = if tool {
+        let (program, mut args, persistent, transport, mut sha) = if tool {
             let a: ToolAdapter = serde_json::from_value(config)?;
             let pin = a.pin()?;
             ensure!(Some(&pin) == allocation.tool.as_ref(), "tool changed");
-            (a.program, a.args, a.persistent, pin.adapter_sha)
+            (
+                a.program,
+                a.args,
+                a.persistent,
+                a.run_transport,
+                pin.adapter_sha,
+            )
         } else {
             let a: Adapter = serde_json::from_value(config)?;
             let pin = a.pin()?;
             ensure!(pin == allocation.chat, "model changed");
-            (a.program, a.args, a.persistent, pin.adapter_sha)
+            (
+                a.program,
+                a.args,
+                a.persistent,
+                a.run_transport,
+                pin.adapter_sha,
+            )
         };
+        ensure!(
+            !transport
+                || (cfg!(windows)
+                    && !persistent
+                    && allocation.runtime.is_some()
+                    && allocation.instance_sha.is_some()),
+            "invalid transport scope"
+        );
         if let Some(instance) = &allocation.instance_sha {
             allocation.bind_instance(&mut args)?;
             sha = digest(&(&sha, instance, &allocation.parent))?;
@@ -279,6 +306,14 @@ impl Channels {
             self.chat.take()
         };
         let mode = if let Some((key, mut s)) = cached {
+            if transport {
+                ensure!(
+                    key == sha && s.transport_idle(),
+                    "lost or changed transport"
+                );
+                check()?;
+                return Ok((s, false, sha, "transport_reused"));
+            }
             let compatible = key == sha && persistent;
             if compatible && s.idle() {
                 check()?;
@@ -288,6 +323,8 @@ impl Channels {
             // Once sent, even a broken write never triggers redelivery.
             ensure!(s.stop_and_wait(), "unconfirmed idle adapter termination");
             if compatible { "idle_lost" } else { "changed" }
+        } else if transport {
+            "transport_opened"
         } else if persistent {
             "fresh"
         } else {
@@ -298,7 +335,17 @@ impl Channels {
         if tool || allocation.runtime.is_some() {
             session.enable_cooperative_stop();
         }
-        if persistent {
+        if transport {
+            let mut binding = json!({"schema":"transport.open/1","service":if tool {"tool"} else {"chat"},
+                "run":allocation.run,"parent":allocation.parent,"instance_sha":allocation.instance_sha});
+            session.send_checked(&binding, deadline, &mut check)?;
+            binding["schema"] = json!("transport.ready/1");
+            ensure!(
+                session.receive(deadline, check)? == binding,
+                "wrong transport binding"
+            );
+            session.bind_transport()?;
+        } else if persistent {
             session.send_checked(&json!({"schema":"session.open/1"}), deadline, &mut check)?;
             ensure!(
                 session.receive(deadline, check)? == json!({"schema":"session.ready/1"}),

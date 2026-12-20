@@ -40,6 +40,8 @@ struct Profile {
 #[serde(deny_unknown_fields)]
 pub struct Adapter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_transport: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
@@ -67,6 +69,8 @@ pub struct Inference {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolAdapter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_transport: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
     pub program: PathBuf,
@@ -409,6 +413,14 @@ impl Installation {
             checker_key: profile.checker_key,
         };
         pins.validate()?;
+        if profile.tool.as_ref().is_some_and(|t| t.run_transport)
+            || profile.inference.as_ref().is_some_and(|a| a.run_transport)
+        {
+            ensure!(
+                cfg!(windows) && pins.session_sha.is_some() && pins.environment_sha.is_some(),
+                "run transport requires a Windows-supervised disposable session"
+            );
+        }
         if pins.session_sha.is_some() {
             ensure!(
                 !profile.session.as_ref().is_some_and(|rt| rt.native())

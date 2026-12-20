@@ -107,18 +107,56 @@ mod host {
             self.active(0)
         }
         fn active(&self, count: u32) -> bool {
+            self.accounting().is_ok_and(|a| a.ActiveProcesses == count)
+        }
+        fn accounting(&self) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
             // SAFETY: the job handle and exact-sized writable output live through the query.
             unsafe {
                 let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-                QueryInformationJobObject(
+                checked(QueryInformationJobObject(
                     self.0.as_raw_handle(),
                     JobObjectBasicAccountingInformation,
                     (&raw mut info).cast(),
                     size_of_val(&info) as u32,
                     std::ptr::null_mut(),
-                ) != 0
-                    && info.ActiveProcesses == count
+                ))?;
+                Ok(info)
             }
+        }
+        pub(crate) fn bind_transport(&self) -> Result<u32> {
+            // Only the trusted launcher, SSH client and optional jump client
+            // may be present. An exited helper already invalidates this job.
+            let info = self.accounting()?;
+            let count = info.ActiveProcesses;
+            ensure!(
+                (1..=3).contains(&count) && info.TotalProcesses == count,
+                "unexpected transport process history"
+            );
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = count;
+            // SAFETY: the owned handle and initialized limits live through
+            // this call. Preserve the original kill fence while adding the cap.
+            unsafe {
+                checked(SetInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                ))?;
+            }
+            // Close the gap between sampling the job and installing the limit.
+            ensure!(self.same_transport(count), "transport membership changed");
+            Ok(count)
+        }
+        pub(crate) fn same_transport(&self, count: u32) -> bool {
+            // A replacement can restore ActiveProcesses, never TotalProcesses.
+            self.accounting().is_ok_and(|a| {
+                a.ActiveProcesses == count
+                    && a.TotalProcesses == count
+                    && a.TotalTerminatedProcesses == 0
+            })
         }
     }
 }
@@ -144,6 +182,12 @@ mod host {
         pub(crate) fn reusable(&self) -> bool {
             // The process group can confirm emptiness after termination,
             // but cannot establish that the leader is its only member.
+            false
+        }
+        pub(crate) fn bind_transport(&self) -> Result<u32> {
+            anyhow::bail!("transport binding requires a Windows job")
+        }
+        pub(crate) fn same_transport(&self, _: u32) -> bool {
             false
         }
         pub(super) fn empty(&self) -> bool {

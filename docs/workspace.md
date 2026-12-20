@@ -222,6 +222,49 @@ failure retains the instance hold. A journal created during an interrupted
 acceptance with no committed checkpoint still blocks backup. Preserve it
 for investigation. Do not delete it to force recovery.
 
+### Optional assignment transport
+
+The default launcher starts once per call. On a Windows controller, set
+`"run_transport": true` on the installed inference or tool adapter to
+keep its authenticated pipe open for this disposable assignment. Leave
+`persistent` false. Pin the command, the remote transport and worker bytes,
+the service destination and the environment in the deployment. A change
+requires fresh admission. To roll back, install the single-call launcher
+and omit the field for a new assignment.
+
+For each selected service the launcher starts one remote process outside
+the workload, equivalent to the following command.
+
+```text
+python3 -I -B transport.py SERVICE RUN PARENT INSTANCE PROGRAM [ARG ...]
+```
+
+Use `chat` or `tool` for the service. Supply the appended identifiers from
+the supervisor and an absolute worker program with its ordinary arguments.
+Keep the upstream connection fresh. In particular, omit `--keep-alive`.
+Apply an independent deadline to the remote command and preserve the
+worker journal outside the runtime.
+
+1. The controller and launcher exchange `transport.open/1` and
+   `transport.ready/1` with the same service, run, parent and instance.
+   The controller checks the local job and caps it at its current size
+   (launcher, client and optional jump client). Any process exit or
+   replacement invalidates reuse.
+2. Each `transport.start/1` identifies the operation and offer digest.
+   A fresh foreground worker receives the ordinary offer. Discovery,
+   challenge, reservation, activation, effect verification and charging
+   still apply independently. The transport cannot authorize a call.
+3. After the reply, the controller requires `transport.closed/1` matching
+   the operation and digest with a worker PID. The marker correlates
+   worker exit and cannot settle an effect. Inspect `adapter_session` and
+   `adapter_pid` on call intent and `worker_pid` on observation. The
+   service adapter itself must never be retained.
+
+Loss, unexpected input or a changed binding ends the session. Never replay
+a generation or retry a missing receipt. Preserve ambiguous commitments
+for reconciliation. Local channel closure cannot prove remote termination
+or release guest custody.
+
 ### Interruption evidence
 
 Cancellation and revocation fence the admitted journal under the same
