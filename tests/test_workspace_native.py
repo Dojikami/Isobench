@@ -87,6 +87,16 @@ class NativeWorkspace(WorkspaceFixture):
         self.fn["arguments"] = '{"sql":"SELECT 0","sql":"SELECT 1"}'
         self.rejected_completion()
 
+    def test_malformed_second_call_is_charged_without_partial_delivery(self):
+        calls = self.choice["message"]["tool_calls"]
+        calls.append(dict(calls[0], id="query_2", function=dict(self.fn, arguments="{}")))
+        self.rejected_completion()
+
+    def test_duplicate_call_id_is_charged_without_delivery(self):
+        calls = self.choice["message"]["tool_calls"]
+        calls.append(calls[0])
+        self.rejected_completion()
+
     def test_ambiguous_legacy_call_ends_session(self):
         self.choice["message"]["function_call"] = {}
         self.rejected_completion()

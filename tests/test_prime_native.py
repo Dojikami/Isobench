@@ -31,6 +31,27 @@ class Native(unittest.TestCase):
     def setUp(self):
         self.session = prime["Session"](START.copy(), None)
 
+    def test_group_round_trip_and_result_order(self):
+        calls = [CALL, dict(CALL, id="call-2")]
+        original = dict(MESSAGE, tool_calls=calls)
+        delta, _ = self.session.completion(response(original), 9876)
+        self.assertEqual([c["index"] for c in delta["tool_calls"]], [0, 1])
+        results = [dict(role="tool", content="ok", tool_call_id=c["id"]) for c in calls]
+        with self.assertRaises(ValueError):
+            self.session.prompt(request(delta, *reversed(results)))
+        payload = json.loads(self.session.prompt(request(delta, *results)))
+        self.assertEqual(payload["messages"][2:], [original, *results])
+        with self.assertRaises(ValueError):
+            self.session.completion(response(), 9876)
+
+    def test_invalid_group_never_partially_delivered(self):
+        for calls in ([CALL, CALL], [CALL, dict(CALL, id="next", type="other")],
+                      [dict(CALL, id=str(i)) for i in range(65)]):
+            with self.assertRaises(ValueError):
+                self.session.completion(response(dict(MESSAGE, tool_calls=calls)), 9876)
+            self.assertFalse(self.session.cells)
+            self.assertFalse(self.session.turns)
+
     def test_native_history_has_original_assistant_message_and_no_local_helper(self):
         original = dict(MESSAGE, content="Checking.")
         delta, reason = self.session.completion(response(original), 9876)

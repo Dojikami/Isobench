@@ -317,13 +317,20 @@ def function_call(call, spec):
     return call["id"]
 
 
+def function_calls(calls, spec):
+    seen = spec[2]
+    require(type(calls) is list and calls and len(seen) + len(calls) <= 64)
+    for call in calls:
+        seen.add(function_call(call, spec))
+
+
 def conversation(request):
     # One local function with one string argument. This describes the
     # runtime's interface to the model. It grants no service capability.
     history, tools = request["messages"], request["tools"]
     require(not request["stream"] and type(history) is list and type(tools) is list
             and len(encode(dict(messages=history, tools=tools))) <= 32768
-            and 2 <= len(history) <= 128 and len(history) % 2 == 0)
+            and 2 <= len(history) <= 128)
     tool, = tools
     fn = tool["function"]
     name = fn["name"]
@@ -339,15 +346,20 @@ def conversation(request):
                 and type(msg["content"]) is str and msg["content"].strip())
     seen = set()
     spec = name, argument, seen
-    for i in range(2, len(history), 2):
-        assistant, result = history[i:i+2]
+    i = 2
+    while i < len(history):
+        assistant = history[i]
+        i += 1
         require(set(assistant) == {"role", "content", "tool_calls"} and assistant["role"] == "assistant"
                 and (assistant["content"] is None or type(assistant["content"]) is str))
-        call, = assistant["tool_calls"]
-        key = function_call(call, spec)
-        require(result == dict(role="tool", content=result["content"], tool_call_id=key)
-                and type(result["content"]) is str)
-        seen.add(key)
+        calls = assistant["tool_calls"]
+        function_calls(calls, spec)
+        require(i + len(calls) <= len(history))
+        for call in calls:
+            result = history[i]
+            require(result == dict(role="tool", content=result["content"], tool_call_id=call["id"])
+                    and type(result["content"]) is str)
+            i += 1
     return spec
 
 
@@ -360,9 +372,8 @@ def native_result(msg, reason, spec):
         result = dict(role="assistant", content=content)
         if reason == "tool_calls":
             require(content is None or type(content) is str)
-            call, = msg["tool_calls"]
-            function_call(call, spec)
-            result["tool_calls"] = [call]
+            function_calls(msg["tool_calls"], spec)
+            result["tool_calls"] = msg["tool_calls"]
         else:
             require(reason == "stop" and type(content) is str and content.strip()
                     and msg.get("tool_calls") in (None, []))

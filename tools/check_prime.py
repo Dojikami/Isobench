@@ -37,6 +37,11 @@ def reply(frame, case, seq):
           and request["tools"][0]["function"]["name"] == "python_repl"
           and "127.0.0.1" not in frame["body"] and "harness-digest" not in frame["body"], case)
     messages = request["messages"]
+    if case == "grouped" and seq == 3:
+        check([m["role"] for m in messages] == ["system", "user", "assistant", "tool", "tool"]
+              and [m["tool_call_id"] for m in messages[3:]] == ["cell_1", "edit"]
+              and "fixture-value" in messages[3]["content"], case)
+        return json.dumps(dict(finish_reason="stop", message=dict(role="assistant", content="Done.")))
     check([m["role"] for m in messages] ==
           ["system", "user"] + ["assistant", "tool"] * {1: 0, 3: 1, 4: 2}[seq], case)
     if seq >= 3:
@@ -49,6 +54,9 @@ def reply(frame, case, seq):
     call = dict(id=f"cell_{seq}", type="function",
                 function=dict(name="python_repl", arguments=json.dumps(dict(code=CELL if seq == 1 else EDIT))))
     message = dict(role="assistant", content="Checking." if seq == 1 else None, tool_calls=[call])
+    if case == "grouped":
+        message["tool_calls"].append(dict(id="edit", type="function",
+            function=dict(name="python_repl", arguments=json.dumps(dict(code=EDIT)))))
     return json.dumps(dict(message=message, finish_reason="length" if case == "truncated" else "tool_calls"))
 
 
@@ -82,7 +90,7 @@ def run(case, command):
                         continue
                     seq = len(calls) + 1
                     check(frame["schema"] == "agent.invoke/1" and frame["seq"] == seq
-                          and (case == "edit" or seq == 1), case)
+                          and (case in ("edit", "grouped") or seq == 1), case)
                     calls.append(frame["action"])
                     if case == "stop":
                         send(schema="agent.stop/1")
@@ -99,9 +107,12 @@ def run(case, command):
                 if process.poll() is None:
                     process.kill()
             check(0 < progress <= 32, case)
-            if case == "edit":
+            if case in ("edit", "grouped"):
+                expected = ["inference", "tool", "inference"]
+                if case == "edit":
+                    expected.append("inference")
                 check(code == 0 and done and report.read_bytes() == b"value=fixture-value\n"
-                      and calls == ["inference", "tool", "inference", "inference"], case)
+                      and calls == expected, case)
             else:
                 check(code == 1 and not done and report.read_bytes() == b"value=unknown\n"
                       and calls == ([] if case == "context" else ["inference"]), case)
@@ -116,5 +127,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not all(file.is_absolute() and file.is_file() for file in (args.prime, args.kernel)):
         parser.error("expected two absolute executable paths")
-    for scenario in ("stop", "eof", "malformed", "context", "wrong-sequence", "refusal", "truncated", "edit"):
+    for scenario in ("stop", "eof", "malformed", "context", "wrong-sequence", "refusal", "truncated", "edit", "grouped"):
         run(scenario, [sys.executable, "-I", "-B", ADAPTER, args.prime, args.kernel])

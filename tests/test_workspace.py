@@ -329,6 +329,9 @@ class Workspace(WorkspaceFixture):
             self.docker = ["docker", "--context", "desktop-linux"]
 
             def cleanup():
+                error = self.directory.parent / "error"
+                if error.exists():
+                    print(error.read_text())
                 if self.receipt.exists():
                     cid = self.receipt.read_text()
                     self.assertTrue(re.fullmatch("[a-f0-9]{64}", cid))
@@ -367,12 +370,7 @@ value = json.loads(tool(""" + repr(SQL) + """))['rows'][0][0]
 """, """p = Path('report.txt')
 p.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))
 """, None]
-            try:
-                self.verify_handoff(["inference", "tool", "inference", "inference"])
-            finally:
-                error = self.directory.parent / "error"
-                if error.exists():
-                    print(error.read_text())
+            self.verify_handoff(["inference", "tool", "inference", "inference"])
             self.assertIn(b"confined", self.server.requests[1])
             self.assertNotIn(marker.encode(), b"".join(self.server.requests))
             self.assertEqual(sha(protected), original)
@@ -399,6 +397,27 @@ p.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))
             self.assertEqual(self.show()["publications"], [])
             self.assertEqual(self.show()["operations"][0]["reconciliation"], "unresolved")
             self.cli("integrity")
+
+        def test_linux_grouped_cells_keep_tool_attribution(self):
+            self.desktop()
+            self.cells = ["import json\nfrom pathlib import Path", None]
+            original = self.server.result
+
+            def grouped(n):
+                reply = original(n)
+                if n == 1:
+                    code = (f"value = json.loads(tool({SQL!r}))['rows'][0][0]\n"
+                            "Path('report.txt').write_bytes(f'latest={value}\\n'.encode())")
+                    reply["choices"][0]["message"]["tool_calls"].append(dict(
+                        id="second", type="function", function=dict(
+                            name="python_repl", arguments=json.dumps(dict(code=code)))))
+                return reply
+
+            self.server.result = grouped
+            self.verify_handoff(["inference", "tool", "inference"])
+            history = json.loads(self.server.requests[1])["messages"]
+            self.assertEqual([m["tool_call_id"] for m in history[3:]], ["cell_1", "second"])
+            self.assertNotIn("127.0.0.1", json.dumps(history))
 
         def test_linux_refusal(self):
             self.binding["inference"]["requests"] = 1

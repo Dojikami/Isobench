@@ -63,7 +63,8 @@ class Session:
         self.process = process
         self.replies = queue.Queue(1)
         self.seq = 0
-        self.cells = {}
+        self.cells = set()
+        self.turns = []
         self.finished = False
         self.failed = False
 
@@ -108,20 +109,26 @@ class Session:
         require(tool["type"] == "function" and tool["function"]["name"] == "python_repl")
         messages = request["messages"]
         require(messages[0]["role"] == "system" and messages[0]["content"].startswith(SYSTEM))
-        turns = messages[-(1 + 2 * len(self.cells)):]
+        turns = messages[-(1 + len(self.turns) + len(self.cells)):]
         require(turns[0] == dict(role="user", content=[
             dict(type="text", text=message(self.start))]))
         history = [dict(role="system", content=SYSTEM),
                    dict(role="user", content=turns[0]["content"][0]["text"])]
-        for i, (call_id, original) in enumerate(self.cells.items()):
-            assistant, result = turns[2*i+1:2*i+3]
-            call, = assistant["tool_calls"]
-            require(assistant["role"] == "assistant" and call["id"] == call_id
-                    and call["function"]["name"] == "python_repl"
-                    and result["role"] == "tool" and result["tool_call_id"] == call_id
-                    and isinstance(result["content"], str))
+        index = 1
+        for original in self.turns:
+            assistant = turns[index]
+            index += 1
+            require(assistant["role"] == "assistant"
+                    and len(assistant["tool_calls"]) == len(original["tool_calls"]))
             # Restore the exact model message, never the injected helper.
-            history.extend([original, dict(role="tool", tool_call_id=call_id, content=result["content"])])
+            history.append(original)
+            for call, expected in zip(assistant["tool_calls"], original["tool_calls"]):
+                result = turns[index]
+                index += 1
+                require(call["id"] == expected["id"] == result["tool_call_id"]
+                        and call["function"]["name"] == "python_repl"
+                        and result["role"] == "tool" and isinstance(result["content"], str))
+                history.append(dict(role="tool", tool_call_id=call["id"], content=result["content"]))
         prompt = encode(dict(messages=history, tools=[REPL]))
         require(len(prompt) <= min(self.start["context_bytes"], 32768))
         return prompt.decode()
@@ -139,7 +146,17 @@ class Session:
             return msg, reason
         require(reason == "tool_calls" and set(msg) == {"role", "content", "tool_calls"}
                 and (content is None or isinstance(content, str)))
-        call, = msg["tool_calls"]
+        calls = msg["tool_calls"]
+        require(isinstance(calls, list) and calls and len(calls) + len(self.cells) <= 64)
+        # Validate the entire turn before exposing any cell to Prime.
+        local = [self.cell(call, i, port) for i, call in enumerate(calls)]
+        ids = {call["id"] for call in calls}
+        require(len(ids) == len(calls))
+        self.cells.update(ids)
+        self.turns.append(msg)
+        return dict(msg, tool_calls=local), reason
+
+    def cell(self, call, index, port):
         require(set(call) == {"id", "type", "function"} and call["type"] == "function"
                 and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", call["id"]) and call["id"] not in self.cells)
         function = call["function"]
@@ -155,8 +172,7 @@ class Session:
             "    return c.getresponse().read().decode()\n"
         )
         local = dict(function, arguments=encode(dict(code=helper + args["code"])).decode())
-        self.cells[call["id"]] = msg
-        return dict(msg, tool_calls=[dict(call, index=0, function=local)]), reason
+        return dict(call, index=index, function=local)
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -185,7 +201,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             prompt = session.prompt(decode(raw))
             response = session.invoke("inference", prompt)
             delta, finish = session.completion(response, self.server.server_port)
-            if finish == "tool_calls" and len(session.cells) <= 31:
+            if finish == "tool_calls" and len(session.turns) <= 31:
                 emit(schema="agent.progress/1", phase="working")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

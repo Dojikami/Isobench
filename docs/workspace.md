@@ -106,9 +106,15 @@ A passing fixture cannot qualify a deployment.
    with `python -I -B tools/audit_method.py EXPORT --expect SEAL` using
    the controller's independent record digest. The Python audit checks
    file capture and judgment. It does not certify runtime behavior.
+   Retain the original profile for the CLI check when admission limits
+   reference the installed services. A method-only profile cannot verify
+   those allocation pins. Checking an export does not invoke a service.
 6. Verify the full export or independently establish preactivation refusal.
    Check the ledger, service journals and any ambiguous effects. Follow
    the [attended retirement procedure](preservation.md#verify-retirement-of-a-workspace-session).
+   After activation, a failed or cancelled handoff requires a separately
+   authorized rejection, verified custody and settlement of each effect.
+   Preserve the hold whenever the evidence is incomplete.
    A retry requires a new run and a distinct instance. Never retry generation
    automatically or release capacity from runtime exit alone.
 
@@ -136,14 +142,16 @@ Set `inference_format` to `native` for the current Prime image. Omission
 retains the single user message protocol for existing text runtimes.
 The outer session remains serial. The inference body is a JSON string
 containing only `messages` and `tools`. The trusted adapter accepts system
-and user text followed by paired assistant function calls and tool results,
-with distinct matching IDs. The single local function takes a string.
+and user text followed by assistant turns containing one or more function
+calls, each with a distinct ID and a matching ordered result. The single
+local function takes a string. At most 64 local calls fit in a session.
 The supervisor supplies the installed model, completion ceiling, temperature
 and synchronous transport. Header, provider and endpoint overrides are
 unavailable to the workload.
 
-Prime advertises `python_repl` and receives either a native call or
-ordinary final assistant text. The adapter injects the local `tool(text)`
+Prime advertises `python_repl` and receives native calls or ordinary final
+assistant text. The adapter validates an entire group before delivering
+any cell to Prime. It injects the local `tool(text)`
 helper into the kernel while preserving the original model message in
 history. The kernel can invoke the assigned external tool only through a
 separate governed request. The gateway never executes the local function.
