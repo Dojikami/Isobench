@@ -17,6 +17,11 @@ runs preserve a sealed submission and publish immutable objects followed by
 a manifest. Inspect missing attempts before evaluation. Verify the full
 protected export before authorizing attended retirement of a disposable guest.
 
+**[Optimization and baselines](docs/optimization.md)** Compare candidates
+from a bounded search space. Change proposal strategies using a filtered
+data interface. Reserve paired validation work, require fresh confirmation,
+and preserve the evidence behind promotion, retention and reversal.
+
 **[Analysis and comparison](docs/analysis.md)** Select an exact measurement
 from each experiment. Review the full planned population, match effective
 conditions and inspect paired effects or the fields that prevent comparison.
@@ -89,7 +94,7 @@ The controller refuses policies that require a guaranteed live stop delay.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For a previous installation, read the [schema 2001 upgrade procedure](docs/history.md#upgrade-to-schema-2001).
+For a previous installation, read the [schema 2100 upgrade procedure](docs/history.md#upgrade-to-schema-2100).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 
@@ -229,6 +234,7 @@ trusted offline executable. See [historical versions](docs/history.md).
 | `ISOBENCH_M17` | 0.17.0 for partial indexes, original analysis replay and mixed-version recovery |
 | `ISOBENCH_M171` | 0.17.1 for the accepted evaluation scope, impact and measurement replay |
 | `ISOBENCH_M18` | 0.18.0 for historical inference ranges and dispatch accounting |
+| `ISOBENCH_M192`, `ISOBENCH_M20RC1`, `ISOBENCH_M201` | 0.19.3, 0.20.0, 0.20.1 for preserved authority, charges, exchanges and retirement gates |
 
 Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 

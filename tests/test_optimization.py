@@ -132,6 +132,31 @@ class Search(unittest.TestCase):
         alt["tasks"][0]["id"] = "renamed"
         self.g.cli("experiment", "start", self.g.save(alt), error="reserved_material")
 
+    def test_broad_grants_cannot_disclose_trial_material(self):
+        self.g.actor("reader")
+        for action in ("read", "export", "analyze", "catalog_read", "start"):
+            self.g.grant("reader", action)
+        ordinary = self.g.start()["references"]
+        self.g.cli("catalog", "list", actor="reader")
+        self.open()
+        t = self.trial("validate", self.freeze(), "private")
+        self.score(t)
+        self.g.cli("experiment", "show", ordinary["experiment"], actor="reader")
+        for arm in (t, t["reference"]):
+            run = arm["runs"][0]
+            dest = self.g.root / run
+            for args in [("experiment", "show", arm["experiment"]), ("show", run),
+                         ("report", run), ("export", run, dest, "--include-protected")]:
+                with self.subTest(route=args[0], arm=run):
+                    self.g.cli(*args, actor="reader", error="protected_search")
+            self.assertFalse(dest.exists())
+            self.g.cli("show", run)
+        for args in [("list",), ("experiment", "list"), ("catalog", "list"),
+                     ("catalog", "inspect", "secret@1"), ("experiment", "start", *self.g.inputs)]:
+            with self.subTest(route=args[:2]):
+                self.g.cli(*args, actor="reader", error="protected_search")
+        self.g.cli("integrity")
+
     def test_forks_share_funding_and_rejections_count(self):
         self.open(iterations=4, proposal_tariffs={"hits":2}, proposal_budget=3)
         fork = self.apply("fork", reason="Try another proposal")["search"]

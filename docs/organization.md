@@ -32,7 +32,7 @@ alone cannot establish these guarantees.
 ## Prepare two pending runs
 
 1. Install the [workspace runtime](workspace.md#install-and-run) under
-   schema 2001. Use the same resident controller and compatible workload,
+   schema 2100. Use the same resident controller and compatible workload,
    environment, observer, location, physical resources and service bindings.
    Choose a [guest pool](admission.md#configure-disposable-guest-capacity)
    and compatible inference and tool pools. Allow an inference position

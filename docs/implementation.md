@@ -210,7 +210,7 @@ The [external installation locks](recovery.md#transition-to-external-locks)
 survive data directory loss. The controller serializes writers with
 `session.lock` in the protected sibling directory. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 2001 and uses SQLite
+writes schema 2100 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -689,6 +689,7 @@ writer or unrestricted execution path.
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
 | [Analysis](analysis.md) | Paired loopback backends, numeric controls, incomplete populations, [held-out assessment](independence.md), correction impact, revocation, loss and replay | Bounded local comparisons, observed ranges only. No automatic causal attribution or baseline promotion |
+| [Optimization](optimization.md) | Data-only strategy proposals, shared funding and overlapping-case checks, paired validation and confirmation, conditional baseline promotion and reversal | One trusted custodian and writer in a private home. Confirmation checks recorded case separation. Independent evaluators and statistical generalization require separate evidence. |
 | [Replication](replication.md) | Frozen definitions, matrix lineage, fresh admission and accounting, replay and drift refusal | Same installation and exact bindings. The operator verifies external conditions |
 | [Inference and hardware](load.md) | [Streaming and journal reconstruction](../tests/test_streaming.py), [bounded request scheduling, clock mismatch, window rollover, range refusal, portable cuts and restoration](../tests/test_load.py) | Direct text only. Exact observed settings and peak overlap. Shared host memory only. Engine counters need separate coverage. No device, energy or cross-host clock guarantees. |
 | [Observation ingestion and measurement](measurement.md) | Stream registration, delayed and contradictory input, essential failures during preparation and execution, qualification renewal, mixed verdicts, interrupted publication, clock continuity, fractional arithmetic, retry and reassessment selection, separate Wasm reduction | Local represented collectors and bounded snapshots. Source accuracy and independent review require evidence from the operator. No general device qualification or cross-clock timing. |
@@ -733,8 +734,8 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 2001 upgrade](history.md#upgrade-to-schema-2001) accepts
-9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400, 1401, 1700 and 2000.
+The [schema 2100 upgrade](history.md#upgrade-to-schema-2100) accepts
+9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400, 1401, 1700, 2000 and 2001.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
 not promote that suffix. Acknowledgement checks the exact continuation

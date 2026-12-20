@@ -211,6 +211,25 @@ fn resolve(
     if !eligible(db, s.actor, s.action)? {
         return Ok(Some("role_denied"));
     }
+    // Trial answers also occur in ordinary records and catalog workloads.
+    // Keep the whole arm private, even after cancellation or release. Catalog
+    // mutations and ordinary starts can otherwise probe reserved membership.
+    if s.actor != local {
+        let protected: bool = if matches!(s.action, "catalog_read" | "catalog_write" | "start") {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM searches)", [], |r| r.get(0))?
+        } else if s.target != "*" {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM search_trials WHERE challenger=?1 OR reference=?1)",
+                [s.target],
+                |r| r.get(0),
+            )?
+        } else {
+            false
+        };
+        if protected {
+            return Ok(Some("protected_search"));
+        }
+    }
     let mut stmt=db.prepare("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
          ORDER BY EXISTS(SELECT 1 FROM assignment_grants WHERE decision=? AND grant_id=grants.id) DESC,
                   revision DESC,id")?;
