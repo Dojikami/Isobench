@@ -5,10 +5,19 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, hooks::Action, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-};
+use std::collections::{BTreeMap, BTreeSet};
+
+// Recovery entries use two lowercase digits per byte. Avoid a separate
+// formatting operation for every byte while the writer holds the transaction.
+fn blob_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(2 * bytes.len());
+    for &byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 15) as usize] as char);
+    }
+    hex
+}
 
 // Controller transactions use ordinary INSERT, UPDATE and targeted DELETE
 // on rowid tables. SQLite can omit update-hook notifications for implicit
@@ -235,13 +244,7 @@ pub(super) fn snapshot_ordered(
                     ValueRef::Null => Value::Null,
                     ValueRef::Integer(n) => json!(n.to_string()),
                     ValueRef::Text(t) => json!(std::str::from_utf8(t)?),
-                    ValueRef::Blob(b) => {
-                        let mut hex = String::with_capacity(2 * b.len());
-                        for x in b {
-                            write!(&mut hex, "{x:02x}")?;
-                        }
-                        json!({"hex":hex})
-                    }
+                    ValueRef::Blob(b) => json!({"hex":blob_hex(b)}),
                     ValueRef::Real(_) => bail!("inexact recovery value"),
                 };
                 row.insert(name.clone(), v);
@@ -310,6 +313,14 @@ pub(super) fn snapshot_ordered(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blob_encoding_matches_historical_rows() {
+        assert_eq!(blob_hex(&[]), "");
+        let bytes: Vec<u8> = (0..=255).collect();
+        let historical: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(blob_hex(&bytes), historical);
+    }
+
     #[test]
     fn point_changes_match_a_rebuild_after_deletion_and_rowid_reuse() -> Result<()> {
         let db = Connection::open_in_memory()?;
