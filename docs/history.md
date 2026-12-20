@@ -47,6 +47,20 @@ A missing input stays missing.
 | milestone-18-rc.1 | Version 0.18.0, schema 1700. Direct streams, linked observation windows and original operating ranges. |
 | milestone-18.1 | Version 0.18.1, schema 1700. Targeted offers, version 2 operating ranges, checkpointed direct refusals and offline liveness rules. |
 
+## Moving from 0.19.0 to 0.19.1
+
+Schema 1700 remains in use. Keep the original executable, runtime image,
+bindings and evidence with each earlier installation. Exclude old writers.
+The original session pin is stable when the optional controls are omitted.
+Do not change the conversation format on an existing assignment.
+
+Build a fresh Prime image with the current adapter. Pin the image,
+synchronous chat adapter, broker, observer and approved launcher in a
+new installation. Use [native chat and bounded sessions](workspace.md#native-chat).
+Replan and recheck the assignment, gateway and guest together. Rehearse
+restoration with the actual new executable before relying on it. A matching
+schema does not transfer qualification or settle previous commitments.
+
 ## Moving from 0.18.1 to 0.19.0
 
 Use a fresh installation and independent checkpoints for a new session.

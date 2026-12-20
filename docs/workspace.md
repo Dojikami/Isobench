@@ -11,14 +11,14 @@ database. Its protected reference checks exact bytes including the final LF.
 
 Prime Agent 0.10.7 supplies the actual agent loop, persistent Python kernel
 and context within a session. The [adapter](../adapters/prime.py) translates
-between its local streaming provider and Isobench's bounded text interface.
+between its local streaming provider and Isobench's structured chat interface.
 The [second runtime](../tests/fixture/session_runtime.py) uses a different
 strategy and the same interface. Neither is linked into the controller.
 
 | Concern | Decision |
 | --- | --- |
 | Calls and retries | Use a single offline CLI process, a fresh home, an internal loopback provider and a serial pipe. Disable provider retries, automatic compaction, session persistence, skill loading and context files. Count every forwarded invocation, including an unexpected one. A failed exchange ends the session. |
-| Memory and tools | Prime retains its own cell state. The adapter projects instructions and completed cell history up to the configured prompt byte ceiling. Excess context fails closed. Local computation and editing are sandbox activity. Only the separately admitted external tool is charged as an invocation. |
+| Memory and tools | Prime retains cell state. Forward the assigned conversation and local function declaration up to the configured byte ceiling. Excess context fails closed. Local computation and editing are sandbox activity. Only the separately admitted external tool is charged as an invocation. |
 | Identity and authority | Actor Management supplies the represented identity. The supervisor binds the protected channel to its owner, assignment and revision. It creates child operations and reserves funds before forwarding. Runtime claims cannot select an actor, service, model, budget or assessment. |
 | Isolation and stop | Treat the whole runtime image, kernel and internal endpoint as untrusted. The trusted guest broker runs outside the container. It checks the engine and image, controls the writable mount and can kill the container. An independent environment deadline covers broker or transport loss. |
 | Packaging | Pin the upstream Linux release, its license and notices, kernel dependencies, Python base and adapter in a private offline image. Prime's MIT license and third-party licenses travel with the image. No upstream fork is required. Repeat the adapter checks on every upgrade. |
@@ -31,12 +31,14 @@ fixtures in a disposable test location with hard-link support.
 
 ```sh
 python -I -B -m unittest discover -s tests -p 'test_workspace*.py' -v
+python -I -B -m unittest discover -s tests -p 'test_prime*.py' -v
 python -I -B tools/check_prime.py --prime /absolute/prime-agent --kernel /absolute/kernel/bin/python
 ```
 
 The first command uses a local process fixture by default. It exercises
 the broker and supervisor with known inputs. It provides no OS isolation.
-The second uses the real CLI and scripted replies. Run it only with
+The second checks the provider protocol. The last uses the real CLI
+and scripted replies. Run it only with
 external containment, offline dependencies and loopback available.
 For the unchanged-controller comparison set both `ISOBENCH_PRIME` and
 `ISOBENCH_KERNEL` to those absolute executable paths before discovery.
@@ -79,7 +81,12 @@ A passing fixture cannot qualify a deployment.
     "schema": "agent.session/1",
     "runtime": "prime-agent",
     "image_sha": "REPLACE_WITH_LOADED_IMAGE_ID",
-    "context_bytes": 32768
+    "context_bytes": 24576,
+    "workspace_bytes": 4096,
+    "max_calls": 8,
+    "duration_ms": 180000,
+    "turn_ms": 20000,
+    "inference_format": "native"
   }
 }
 ```
@@ -104,6 +111,58 @@ A passing fixture cannot qualify a deployment.
    the [attended retirement procedure](preservation.md#verify-retirement-of-a-workspace-session).
    A retry requires a new run and a distinct instance. Never retry generation
    automatically or release capacity from runtime exit alone.
+
+### Session controls
+
+The installation owns the following limits. Supply positive integers.
+The supervisor checks limits independently of the runtime. Reducing a
+limit changes the session pin. Omit optional fields to retain the earlier
+defaults. Explicit null, unknown and out-of-range fields fail validation.
+
+| Field | Maximum | Scope |
+| --- | ---: | --- |
+| `context_bytes` | 32,768 | Required. UTF-8 bytes in one inference body, including structured history and tool declaration. The service has its own context and completion token limits. |
+| `workspace_bytes` | 32,768 | Defaults to the maximum. Applies separately to seed and collected file. Enforce scratch disk usage outside the runtime. |
+| `max_calls` | 64 | Defaults to the maximum. Counts inference and external tool requests together. Service and actor allocations can deny an earlier request. Handoff is allowed after the last call. |
+| `duration_ms` | 300,000 | Defaults to the maximum. Starts with supervisor preparation. Existing grant expiry, revocation and service deadlines still apply. |
+| `turn_ms` | Session duration | Defaults to the lesser of 10,000 and session duration. Covers each runtime response, including progress. Service work has separate deadlines within the assignment. |
+
+Keep an independently enforced environment deadline. Supervisor waits
+cannot guarantee when a remote process ceases or a submitted request ends.
+
+### Native chat
+
+Set `inference_format` to `native` for the current Prime image. Omission
+retains the single user message protocol for existing text runtimes.
+The outer session remains serial. The inference body is a JSON string
+containing only `messages` and `tools`. The trusted adapter accepts system
+and user text followed by paired assistant function calls and tool results,
+with distinct matching IDs. The single local function takes a string.
+The supervisor supplies the installed model, completion ceiling, temperature
+and synchronous transport. Header, provider and endpoint overrides are
+unavailable to the workload.
+
+Prime advertises `python_repl` and receives either a native call or
+ordinary final assistant text. The adapter injects the local `tool(text)`
+helper into the kernel while preserving the original model message in
+history. The kernel can invoke the assigned external tool only through a
+separate governed request. The gateway never executes the local function.
+No prefix, Markdown extraction or model-specific code parser is involved.
+The local endpoint translates completed replies to streaming frames for
+Prime. Direct streaming remains separate.
+
+A truncated or malformed call with a verified terminal usage receipt is
+charged before the supervisor stops the session. Missing or ambiguous
+evidence remains subject to reconciliation. Never resend a generation
+to repair a reply. Keep the original session binding for late observation
+checks. Tool and model usage can be verified independently of the edit.
+
+An operator can pin one path segment in the trusted chat command with
+`--route /alternate`. Discovery and generation use the same prefix.
+The default is the existing path. A route must be a slash followed by a
+lowercase letter and up to 31 lowercase letters, digits or hyphens.
+Pin the exact mapping in the launcher and requalify it with the gateway.
+Keep backend credentials outside the guest and require fresh discovery.
 
 ### Operator launcher contract
 
@@ -145,7 +204,7 @@ duplicate keys, unsupported actions and out-of-order calls are rejected.
 | `agent.start/1` | `instructions` up to 8,192 bytes, `file` (a single relative name), `model`, `limit` in generated tokens, `context_bytes` and `tool`. The file is seeded with at most 32,768 bytes. |
 | `agent.progress/1` | `phase` is working, editing or checking. At most 32 notices. Batch them into the next witnessed reservation or finish with the supervisor receive time. A crash can lose pending reports. |
 | `agent.invoke/1` | `seq` starts at 1 across both actions. Send `action` of inference or tool and a nonempty `body` of at most 32,768 bytes. Only one call may be pending. The supervisor also enforces the configured inference prompt bound. |
-| `agent.result/1` | Matching `seq`, `action` and verified text `result`. A failed or uncertain call stops the trajectory. |
+| `agent.result/1` | Matching `seq`, `action` and verified string `result`. Native inference encodes `message` and `finish_reason` as JSON. A failed or uncertain call stops the trajectory. |
 | `agent.stop/1` or EOF | Stop immediately. The supervisor can close the transport and the broker can kill the runtime independently. Verify remote cessation separately. |
 | `agent.done/1` | No payload. Exit successfully and close stdout. Extra data, missing files, links, non-UTF-8 or oversized output invalidate the attempt. |
 
@@ -153,8 +212,7 @@ Only the broker emits `workspace.handoff/1` with the operation, next
 sequence, file, contents and SHA-256. The supervisor checks these against
 the assignment and constructs the submission. The controller seals the
 bytes and adds its own observed events. It never imports runtime code or
-a runtime-supplied verdict. Service deadlines and the existing 64-call,
-ten-second turn and five-minute assignment bounds apply. Progress cannot
+a runtime-supplied verdict. Service deadlines and session limits apply. Progress cannot
 extend them. Contact loss, revoked grants and blocked handoffs fail closed.
 The installation must enforce exclusive access independently of these
 protocol checks.

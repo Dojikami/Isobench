@@ -17,6 +17,31 @@ def call(seq, action, body, **extra):
     return result["result"]
 
 
+def native_query(mode, instructions):
+    fn = dict(name="query", description="Return development rows", parameters=dict(
+        type="object", properties=dict(sql=dict(type="string")), required=["sql"],
+        additionalProperties=False))
+    request = dict(messages=[dict(role="system", content="Read the data."),
+                             dict(role="user", content=instructions)],
+                   tools=[dict(type="function", function=fn)])
+    if mode == "native_options":
+        request.update(model="different", stream=True, max_tokens=32768)
+    if mode == "native_nested":
+        request["messages"][1]["content"] = [dict(type="text", text="unexpected")]
+    body = json.dumps(request)
+    answer = call(1, "inference", body)
+    if mode == "native_retry":
+        # Any result delivery, even an empty string, lets this runtime issue
+        # a new inference. The supervisor must terminate before delivery.
+        Path("delivered").touch()
+        call(2, "inference", body)
+        raise AssertionError("unexpected second receipt")
+    message = json.loads(answer)["message"]
+    assert set(message) == {"role", "content", "tool_calls"}
+    action, = message["tool_calls"]
+    return json.loads(action["function"]["arguments"])["sql"]
+
+
 mode = sys.argv[1] if len(sys.argv) > 1 else "normal"
 start = json.loads(input())
 assert set(start) == {"schema", "instructions", "file", "model", "limit", "tool", "context_bytes"}
@@ -34,7 +59,8 @@ if mode == "flood":
     for _ in range(33):
         send(schema="agent.progress/1", phase="working")
 send(schema="agent.progress/1", phase="checking")
-query = call(1, "inference", start["instructions"])
+query = (native_query(mode, start["instructions"]) if mode.startswith("native")
+         else call(1, "inference", start["instructions"]))
 if mode == "replay":
     call(1, "inference", start["instructions"])
 rows = json.loads(call(2, "tool", query))["rows"]

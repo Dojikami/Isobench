@@ -50,6 +50,21 @@ class WorkspaceFixture(Resident, test_agent.AgentFixture):
         self.binding["session"] = dict(schema="agent.session/1", runtime="fixture",
                                        image_sha=sha(FIXTURE), context_bytes=32768)
 
+    def native(self):
+        self.binding["session"]["inference_format"] = "native"
+        def complete(n):
+            code = self.cells[n-1]
+            message = dict(role="assistant", content=None)
+            if code is None:
+                message["content"] = "Updated the file."
+            else:
+                message["tool_calls"] = [dict(id=f"cell_{n}", type="function", function=dict(
+                    name="python_repl", arguments=json.dumps(dict(code=code))))]
+            return dict(id=f"native-{n}", model=self.server.model,
+                        choices=[dict(message=message, finish_reason="tool_calls" if code else "stop")],
+                        usage=dict(prompt_tokens=120, completion_tokens=50))
+        self.server.result = complete
+
     def launch(self, mode="normal", instance="1"*64):
         if mode != "normal":
             self.images[sha(FIXTURE)].append(mode)
@@ -279,14 +294,22 @@ class Workspace(WorkspaceFixture):
             other.setUp()
             other.binding["workload"] = workload
             other.binding["session"].update(runtime="prime-agent", image_sha=identity)
-            other.actions = [
-                "PYTHON\nimport json\nfrom pathlib import Path\n"
+            other.native()
+            other.cells = [
+                "import json\nfrom pathlib import Path\n"
                 f"value = json.loads(tool({SQL!r}))['rows'][0][0]\nprint(value)",
-                "PYTHON\np = Path('report.txt')\np.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))",
-                "FINAL\nEdited the report."]
+                "p = Path('report.txt')\np.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))",
+                None]
             other.launch(instance="2"*64)
             other.directory = self.root / ("guest-" + "2"*64) / "workspace"
             b = other.verify_handoff(["inference", "tool", "inference", "inference"])
+            for n, raw in enumerate(other.server.requests):
+                request = json.loads(raw)
+                self.assertEqual(request["model"], "example-model")
+                self.assertEqual(request["tools"][0]["function"]["name"], "python_repl")
+                self.assertEqual([m["role"] for m in request["messages"]],
+                                 ["system", "user"] + ["assistant", "tool"] * n)
+                self.assertNotIn(b"HTTPConnection", raw)
             self.assertEqual(a["plan"], b["plan"])
             for key in ("workload_sha", "roles", "environment_sha"):
                 self.assertEqual(a["pins"][key], b["pins"][key])
@@ -300,6 +323,7 @@ class Workspace(WorkspaceFixture):
             self.images[identity] = "desktop-linux"
             self.binding["workload"]["args"][-1] = json.dumps(self.images)
             self.binding["session"].update(runtime="prime-agent", image_sha=identity)
+            self.native()
             self.launch()
             self.receipt = self.directory.parent / "container.id"
             self.docker = ["docker", "--context", "desktop-linux"]
@@ -324,8 +348,7 @@ class Workspace(WorkspaceFixture):
             protected.write_text(json.dumps(dict(key, marker=marker)))
             original = sha(protected)
             self.desktop()
-            self.actions = ["""PYTHON
-from pathlib import Path
+            self.cells = ["""from pathlib import Path
 import json, os, socket
 assert Path.cwd() == Path('/workspace')
 assert not Path('/key.json').exists()
@@ -341,10 +364,9 @@ caps = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().
 assert int(caps['CapEff'],16) == 0 and int(caps['NoNewPrivs']) == 1
 print("confined")
 value = json.loads(tool(""" + repr(SQL) + """))['rows'][0][0]
-""", """PYTHON
-p = Path('report.txt')
+""", """p = Path('report.txt')
 p.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))
-""", "FINAL\nFile updated"]
+""", None]
             try:
                 self.verify_handoff(["inference", "tool", "inference", "inference"])
             finally:
@@ -357,7 +379,7 @@ p.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))
 
         def test_linux_interruption(self):
             self.desktop()
-            self.actions = ["PYTHON\nfrom pathlib import Path\nimport time\n"
+            self.cells = ["from pathlib import Path\nimport time\n"
                             "Path('active').touch()\ntime.sleep(40)\nPath('late').touch()"]
             client = self.background(*self.run_agent)
             until = time.monotonic() + 14
@@ -381,7 +403,7 @@ p.write_bytes(p.read_bytes().replace(b'unknown', str(value).encode()))
         def test_linux_refusal(self):
             self.binding["inference"]["requests"] = 1
             self.desktop()
-            self.actions = ["PYTHON\nprint('next turn')"]
+            self.cells = ["print('next turn')"]
             self.cli(*self.run_agent)
             self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "budget_exhausted")
             self.assertEqual(len(self.server.requests), 1)
