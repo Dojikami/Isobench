@@ -103,8 +103,11 @@ class Shared(Contention, ServiceFixture):
         self.cli("integrity")
 
     def test_capacity_then_budget_refusal_during_shared_execution(self):
-        self.binding["inference"]["requests"] = 3
-        self.pool(tokens=limit(256, 64, 64), service_ms=limit(20000, 5000, 5000),
+        # Keep the peer active while other calls finish and the writer verifies
+        # their records. Dedicated deadline tests cover short service windows.
+        self.binding["inference"].update(requests=3, timeout_ms=15000)
+        self.server.reply_wait_seconds = 20
+        self.pool(tokens=limit(256, 64, 64), service_ms=limit(60000, 15000, 15000),
                   usd_micros=limit(980, 245, 245))
         self.start(4)
         first = self.launch(1)

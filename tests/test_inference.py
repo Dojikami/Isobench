@@ -44,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
         number = len(self.server.requests)
         self.server.post.set()
-        getattr(self.server, "gates", {}).get(number, self.server.release).wait(10)
+        getattr(self.server, "gates", {}).get(number, self.server.release).wait(
+            getattr(self.server, "reply_wait_seconds", 10))
         result = self.server.result
         self.respond(result(number) if callable(result) else result)
 
