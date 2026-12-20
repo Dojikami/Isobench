@@ -7,7 +7,7 @@ one isolated method invocation outside an experiment.
 ## Start and inspect
 
 Build the [controller and reference modules](../README.md#build). Use a fresh,
-private directory for schema 1700. The example uses a POSIX shell. On Windows
+private directory for schema 2000. The example uses a POSIX shell. On Windows
 use the release executable with the `.exe` suffix, set the environment
 variables for the current session and save the installation as UTF-8 without
 a byte order mark. Protect the entire directory, including recovery files.
@@ -67,6 +67,22 @@ Use [evaluation reports](evaluation.md) for the private supporting evidence
 behind each judgment. The run projection keeps its original evaluation.
 The experiment projection includes later assessments and result revisions.
 
+### Workspace team runs
+
+For [team execution](organization.md), use the workspace installation and
+leave the selected runs pending until the administrator has applied the
+team definition. Each member retains a separate execution, budget path,
+workspace and evaluation. Members can span experiments on one resident
+controller. One single-run experiment per member makes the cancellation
+boundary explicit. Start independent clients with the matching profile,
+represented principal and `--steps 1` for each execution.
+
+Inspect `governance team ORG` alongside each `experiment show EXP`.
+A member waiting on a peer still occupies positions. Admission of two
+members alone cannot demonstrate concurrent progress. Check the separate
+service calls, exchange records, deadlines and retirement evidence.
+Preserve the team history alongside any single-run exports.
+
 ## Interpret the records
 
 | Record | Meaning |
@@ -91,8 +107,11 @@ Run these commands only when they match the intended decision.
 
 - `experiment retry EXP RUN` creates a pending successor once the predecessor's
   required activities and operations have closed. Each run has at most one
-  direct successor. Resume again to execute it.
-- `experiment cancel EXP` closes outstanding activities and pending runs.
+  direct successor. A new run does not inherit a team seat. Apply a fresh
+  team revision before resuming a successor as a member.
+- `experiment cancel EXP` closes outstanding activities and pending runs
+  across the whole experiment. For a narrower intervention use an authorized
+  [membership or grant change](organization.md#change-or-stop-work).
   It preserves terminal states, published evidence, attempts and charges.
   Offline methods hold the writer during each invocation. Use short batches.
   During [service discovery](inference.md) and response waits the resident

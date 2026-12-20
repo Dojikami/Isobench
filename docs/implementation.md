@@ -141,6 +141,13 @@ Local assessment and checking use fresh processes. Only the resident
 experiment path admits overlapping runs. Calls within a trajectory stay
 ordered. There is no fairness or throughput guarantee.
 
+The [guest pool](admission.md#configure-disposable-guest-capacity) defaults
+to one exclusive position. A reviewed profile can bind a position to its
+physical inventory, guest instance and assignment. Inference and tool
+pools have separate capacity checks. All holds survive changes to the
+profile. The external lifecycle manager must enforce the corresponding
+physical limits and verify ownership and availability.
+
 Use `experiment show EXP` to inspect each operation and assignment,
 `experiment obligations EXP` for unfinished work and `experiment cancel EXP`
 to cancel the experiment. Cancellation covers every running coordinate.
@@ -203,7 +210,7 @@ The [external installation locks](recovery.md#transition-to-external-locks)
 survive data directory loss. The controller serializes writers with
 `session.lock` in the protected sibling directory. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 1700 and uses SQLite
+writes schema 2000 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -273,6 +280,29 @@ Database writes retain their sequenced recovery log. The access log can
 grow with every query and has no automatic retention service. See
 [governance boundaries](governance.md#trace-a-decision) for the limits of
 reassessment and reporting.
+
+### Organization and collaboration decisions
+
+[Team revisions](../src/organization.rs) bind distinct pending workspace
+runs to one organization. This preserves the existing one-live-role rule
+per run and independent accounting and assessment. Cooperative execution
+uses the organization principal. Authenticated and Isolated execution use
+individual principals. Isolated mode adds a review requirement for private
+contexts and mediated sharing. The administrator sets the role labels and
+directed routes. Existing grants and policies govern each assignment.
+The [operator guide](organization.md) distinguishes requested controls,
+activation evidence and deployment qualification.
+
+Prime keeps a live kernel throughout a blocking turn. The supervisor
+recognizes team requests on the serial tool pipe and carries them to the
+resident writer on fresh, assignment-bound control rounds. The writer
+commits [exchange decisions](../src/organization/exchange.rs) in the same
+protected history as membership and authority changes. A pending wait
+retains its operation ID, deadline and reservations. Cycle detection
+follows unsatisfied waits and ignores an already queued matching reply.
+The supervisor counts each team request against the session limit.
+External service calls retain their own ordered reservation sequence.
+The controller never needs to serialize, evict or restart a waiting kernel.
 
 ### Why separate execution from publication
 
@@ -541,6 +571,13 @@ offer digest binds the assignment, actor, ownership, installation and exact
 request. The adapter is trusted to check evidence from the original service.
 A digest alone grants no authority.
 
+The resident writer can reconcile a finished workspace guest while a
+different run remains live. One observer at a time reads the pinned
+evidence outside the writer thread. The writer rechecks the specific
+run, authorization and receipt before applying any release. Service
+reconciliation waits for a quiescent execution path. Inspect the exact
+held position and independent retirement record before reusing capacity.
+
 The normal final response uses the same binding, text, elapsed time and
 usage checks as live execution. A pinned adapter can instead return
 `chat.effect/1` to a `chat.status/1` lookup. This report binds `operation`,
@@ -663,8 +700,11 @@ writer or unrestricted execution path.
 | Registry | Atomic batch rollback, provenance and transitive pins, conflicting revisions, read-only queries and malformed journal refusal | One local controller, trusted storage and operator, no distributed catalog |
 | Configuration | Layering, typed units, ordered combinations, exclusions, preview drift, selected resume and portable revalidation | One coordinate per run, explicit resume per concurrent client. Preview reserves nothing |
 | Provision | Local description and expiring preflight, exact evidence scope, incompatible program preparation, missing service operations and unverified cancellation, stop and attribution requirements | One engine and one optional tool. VM lifecycle remains external |
-| [Agent](agents.md) | Parent activation, serial reservations, interruption, tool stop, late evidence, independent release and accounting | One represented actor and controlled harness. No agent login, hard live stop or general recovery of external effects |
-| [Workspace sessions](workspace.md) | Interchangeable runtime, native function calls, pinned routes, configurable session limits, edits, interruption, capture after exit, independent replay and retirement checks | One UTF-8 file and one actor. Linux container checks use scripted responses. Guest ownership, exclusive routes, external deadlines and lifecycle sources require deployment qualification. |
+| [Agent](agents.md) | Parent activation, serial reservations, interruption, tool stop, late evidence, independent release and accounting | One represented principal per assignment. No agent login, hard live stop or general recovery of external effects |
+| [Teams](organization.md) | [Membership, mode selection, review requirements and substitution checks](../tests/test_organization.py) | One resident owner. Individual attribution depends on the protected channel. Private execution requires independent deployment verification. |
+| [Coordination](workspace.md#cooperating-through-the-controller) | [Directed messages, immutable handoffs, cycle detection, timeouts, peer loss and restriction during a wait](../tests/test_collaboration.py) | Synthetic guests and local model responses. No transparent kernel recovery, automatic peer launch or universal wait bound across failures. |
+| [Guest capacity](admission.md#configure-disposable-guest-capacity) | [Capacity one and two, conflicts, recovered holds and independent reclamation](../tests/test_guest_capacity.py) | The controller enforces logical positions. Trusted lifecycle tooling supplies physical inventory, reserves, isolation and release evidence. |
+| [Workspace sessions](workspace.md) | Native function calls, pinned routes, configurable session limits, edits, teardown of active and cached channels, capture after exit, independent replay and retirement checks | One UTF-8 file per session. Linux container checks use scripted responses. Guest ownership, exclusive routes, external deadlines and lifecycle sources require deployment qualification. |
 | Verification | Same binary, different binary hashes for the same code and a separate Python calculation | Checker agreement alone never establishes implementation independence |
 | Workload independence | A separate Cargo workspace builds a fixture against the wire crate. The integration suite checks the same release executable and shared sources before and after the suite and inspects the controller dependency tree. | Only bounded data and observation handoffs are covered. |
 | Data shapes | Byte transfer, JSON and multiple binary outputs, skips, two consumers sharing a producer, blocked work and run-level event gaps | No live workspace capture or general task scheduler |
@@ -693,7 +733,8 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 1700 upgrade](history.md#upgrade-to-schema-1700) accepts 9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400 and 1401.
+The [schema 2000 upgrade](history.md#upgrade-to-schema-2000) accepts
+9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400, 1401 and 1700.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
 not promote that suffix. Acknowledgement checks the exact continuation

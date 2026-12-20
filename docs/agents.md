@@ -137,13 +137,16 @@ authority. Never derive a fresh identity by changing the run, path or
 credential on a retired guest. The controller validates the selected run
 and atomically records the digest on the admission and executor start
 event. Each digest is single-use across the installation, including failed
-starts and retries. The guest capacity limit remains one. A retry receives
+starts and retries. Guest capacity defaults to one. A retry receives
 a new run ID and needs its own selection. A multi-step resume can complete
 follow-up stages but stops before a second disposable execution.
 
 For this mode the supervisor appends three arguments to the pinned
 workload, tool and inference launcher commands in order. They are the run
-ID, parent operation ID and instance digest. Only trusted adapters receive
+ID, parent operation ID and instance digest. For an explicit
+[guest pool](admission.md#configure-disposable-guest-capacity), only the
+workload launcher receives a fourth argument, the one-based position.
+Check it against the protected instance receipt. Only trusted adapters receive
 these arguments. Resolve the exact protected receipt and verify ownership,
 freshness, credential binding, environment definition and module hashes
 before use. Reject missing, stale or substituted mappings. The trusted

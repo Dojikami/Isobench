@@ -125,7 +125,7 @@ of the directory cannot re-establish ownership.
    and outstanding obligations before changing the writer.
 2. For pre-transition schema 1401 through VT5.1, run
    `isobench --home HOME integrity --migrate-locks` offline as the
-   original owner. Follow this with [integrity --upgrade](history.md#upgrade-to-schema-1700).
+   original owner. Follow this with [integrity --upgrade](history.md#upgrade-to-schema-2000).
    Installations on 0.16.4 and schemas before 1401 use the upgrade directly.
    Check the original home and checkpoint paths before either command.
    Existing `control/1` review stores are outside this transition.
@@ -236,6 +236,17 @@ journals, witnesses, access records, imports and protected evidence.
 Separate retained copies of guard records are checked against the originals.
 They can never replace the independent store.
 
+For [workspace teams](organization.md), the database image includes team
+revisions, run bindings, exchange payloads and receipts. Protect those
+payloads as carefully as the workload inputs. Retain the independent
+physical inventory, credential retirement records and service evidence
+under their original custody controls. Before backup compare
+`governance team ORG` with each experiment's assignments and obligations.
+Record the parent, instance, position, authority revision and unresolved
+effects for every participant. Preserve earlier membership and routes.
+Restoring the database neither reconstructs a Prime kernel nor proves
+whether a guest, provider call or pending delivery has ceased.
+
 For an incremental image keep a separate `integrity --snapshot BASE`,
 its independently recorded SHA-256 and the earlier verified set. Append
 `--base BASE --base-sha SHA` to backup and `--base BASE` to both verify
@@ -286,8 +297,9 @@ When N is still current, use exact-cut verification unless an independent
 portable import has advanced the evidence store. In that case forward
 verification restores the later admission with zero SQLite changes. The verifier reconstructs the
 authenticated image at N in isolation and requires a contiguous
-`recovery/4` suffix under schema 1700. Earlier formats can occur in the
-prefix. Rehearse a new set after migration. For each sequence it checks
+`recovery/4` suffix under schema 2000. Earlier formats can occur in the
+prefix. After the [schema upgrade](history.md#upgrade-to-schema-2000),
+rehearse a new full set. For each sequence it checks
 installation, generation, predecessor, authority, intent, checkpoint,
 changes and before values. Authorized abandonment advances history
 without applying the abandoned candidate. Replay vacates all changed

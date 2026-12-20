@@ -49,8 +49,15 @@ one service call at a time.
 Use the [integrated qualification procedure](docs/qualification.md) to check
 the deployment and investigate positions that remain held after completion.
 
+**[Workspace teams](docs/organization.md)** Bind pending runs to members
+and roles. Choose Cooperative, Authenticated or Isolated controls, configure
+[guest and service capacity](docs/admission.md#configure-disposable-guest-capacity)
+and route bounded messages and artifact handoffs through the controller.
+Inspect `governance team ORG` for membership history, authority, waits and
+guest holds. Verify the applied controls on the actual deployment.
+
 **[Workspace sessions](docs/workspace.md)** Run Prime Agent inside the workload
-environment under a represented agent identity. Select a runtime image
+environment under an assigned principal. Select a runtime image
 independently of the workload. The supervisor governs inference and tool
 calls. A separate broker collects the file after exit. Verify the sealed
 bytes and retirement evidence outside the runtime.
@@ -77,11 +84,12 @@ before resolving any interrupted write.
 With [local governance](docs/governance.md), register actors,
 assign roles, delegate scoped permissions and trace decisions to the
 grants and policies behind them. The controller checks access again when
-you retrieve a receipt. It refuses requirements for live revocation.
+you retrieve a receipt. Revoking a grant can fence an active assignment.
+The controller refuses policies that require a guaranteed live stop delay.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For a previous installation, read the [upgrade procedure](docs/history.md#upgrade-to-schema-1700).
+For a previous installation, read the [schema 2000 upgrade procedure](docs/history.md#upgrade-to-schema-2000).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 
@@ -109,6 +117,8 @@ cargo build --release --locked --target wasm32-unknown-unknown -p method-classif
 
 ## Choose a workflow
 
+- [Define a two-member team](docs/organization.md#define-the-team)
+  and supervise two concurrent workspace assignments.
 - [Grant access to one experiment](docs/governance.md#grant-access-to-one-experiment)
   and inspect the effects of revocation.
 - [Start and inspect an experiment](docs/experiments.md#start-and-inspect)
@@ -201,7 +211,9 @@ the frozen release binary, storage, permission boundaries, malformed replies,
 interruption and offline verification. Catalog tests cover atomic registration,
 read-only resolution, drift, scoped reviews and incompatible operations.
 Governance tests cover delegation, replay, access restrictions, revocation
-and the distinction between call review and dispatch. The method suite
+and the distinction between call review and dispatch. Team tests cover
+overlapping synthetic guests, independent restrictions, resource holds,
+handoffs, unavailable peers and circular waits. The method suite
 opens a test listener on loopback
 to detect unexpected access. The inference tests use a counting loopback
 fixture. No provider or VM is needed. To include the synthetic upgrade,

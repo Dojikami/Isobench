@@ -10,11 +10,60 @@ the entire issue. A resume receipt acknowledges the command. Inspect
 
 The [resident controller](implementation.md#concurrent-execution) owns the
 only writer. Up to eight local method operations can hold positions across
-runs. The offline path executes one at a time. A separate allowance limits
-guest execution to one. A held inference position
-cannot supply either allowance. A guest remains charged against that execution
-allowance until verified cessation. The allowance says nothing about physical
-VM cleanup or retirement. The operator still controls deployment.
+runs. The offline path executes one at a time. Guest execution defaults to
+one exclusive position. Guest and method reservations are independent of
+inference and tool reservations.
+
+## Configure disposable guest capacity
+
+Use one stable physical inventory per installation. For example, a deployment
+with two qualified guest positions and two compatible service positions
+can use this member of its private `installation/2` profile.
+
+```json
+{
+  "admission": {
+    "location": "lab-a",
+    "guest": {"physical": "vm-host-a", "positions": 2, "sharing": "disposable-v1"},
+    "inference": {"positions": 2, "sharing": "pair-v1"},
+    "tool": {"positions": 2, "sharing": "pair-v1"}
+  }
+}
+```
+
+1. Establish physical capacity in the trusted lifecycle manager. Use stable,
+   one-based slot numbers. Check current inventory, ownership, resource
+   availability and host reserves atomically at provisioning. Cap the guest
+   pool at the smaller of this qualified capacity and eight local method
+   positions. Set `positions` to 1 for a reviewed serial profile.
+2. Follow [review additional controls](#review-additional-controls) for each
+   exact deployment and configuration. Guest capacity requires a pinned
+   disposable environment and observer. The declaration identifies the
+   controller as enforcer of the reservation and the launcher as observer
+   of the physical binding. The controller cannot discover physical inventory
+   from a configured count.
+3. Supply `instance.run`, a fresh `instance.instance_sha` and the corresponding
+   integer `instance.position` after provisioning. A reviewed guest pool
+   requires this position. Legacy profiles omit it and keep the old launcher
+   interface. For a reviewed guest pool the controller appends the decimal
+   position to the **workload launcher** arguments after the run, operation
+   and instance digest. Service argument lists remain unchanged.
+4. Before signaling ready, the trusted launcher must match that position and
+   instance against the current owned deployment, including the expected host,
+   run, isolation and credentials. Fail closed on disagreement. The controller
+   records the position on the reservation and supervisor allocation. Join
+   `reservations` and `admissions` on `operation` for the instance binding.
+
+The controller checks every held guest position in the same transaction
+as assignment issue. Concurrent occupants must agree on the physical ID,
+capacity, sharing group, location, controller, launcher, observer and
+environment pins. An incompatible change, a legacy hold or an occupied
+requested position blocks admission even if a service has spare capacity.
+Changing an actor's session requires its own reviews. For reviewed guest
+pools, compatible services can be shared across those sessions if the
+controller, location and both complete service bindings match. A blocked
+actor retains all its reservations. Configure enough capacity in **each**
+pool for actors that must run together.
 
 ### Reclaim execution capacity
 
@@ -22,9 +71,19 @@ A method position bounds one admitted role. Cancellation, interruption
 and finished delivery alone cannot free it. For a supervised role, return
 the position if launch was prevented or the supervisor verified cessation.
 A delegated guest holds both its method and guest positions until the
-controller can establish the same fact. A pinned [parent status report](agents.md#check-delegated-authority-and-parent-cessation)
-can release the remaining execution positions once. A child's service
+controller can establish the same fact. For disposable instances the
+[parent status report](agents.md#check-delegated-authority-and-parent-cessation)
+must also prove retirement under the matching custody authorization.
+Release affects only this operation's positions. A child's service
 position and charge each require their own evidence.
+
+The resident controller can export a completed run, authorize its retirement
+and reconcile its disposable workspace while another run executes. It polls
+one pinned retirement observer at a time outside the writer and rechecks the
+command, actor and run before committing. A concurrent status request can
+return `controller_busy`. Service reconciliation waits for idle execution.
+Keep exports on qualified local storage. Writing and checking the protected
+copy still consume controller time.
 
 Direct chat prepares its prompt locally before service dispatch. At the
 end of delivery a confirmed preparation stop frees the method position
@@ -156,7 +215,8 @@ discover an undeclared physical overlap.
 
 A match on destination or physical identity checks outstanding holds,
 including across service kinds. Sharing requires the same kind, physical
-identity, installation target, sharing group and capacity. The controller
+identity, sharing group, capacity and installation target (or the
+[reviewed guest service bindings](#configure-disposable-guest-capacity)). The controller
 selects the lowest free position. A hold blocks only its position under
 compatible sharing. Exclusive use requires an empty pool. A historical
 service hold without an identity blocks new service reservations.

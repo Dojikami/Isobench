@@ -46,6 +46,57 @@ A missing input stays missing.
 | milestone-17.1 | Schema 1700. Scoped qualification comparison and complete historical impact links. |
 | milestone-18-rc.1 | Version 0.18.0, schema 1700. Direct streams, linked observation windows and original operating ranges. |
 | milestone-18.1 | Version 0.18.1, schema 1700. Targeted offers, version 2 operating ranges, checkpointed direct refusals and offline liveness rules. |
+| milestone-19.1 | Version 0.19.2, schema 1700. Single-use workspace sessions, grouped native calls and protected interruption evidence. |
+| milestone-19.2 | Version 0.19.3, schema 1700. Optional assignment-scoped Windows service transport with fresh workers. Preserve original transport and teardown observations. |
+
+## Upgrade to schema 2000
+
+Version 0.20.0 adds [team revisions, seats and exchanges](../src/organization.sql)
+to the controller database. Existing assignments acquire no inferred
+membership, communication history or isolation guarantee. Prior guest
+reservations retain their original meaning. A schema 1700 installation
+with any guest hold cannot upgrade, even after a successful workload.
+Retire and reconcile each guest using the original controller first.
+Preserve every unknown stop, unresolved charge and original release
+decision.
+
+For new execution prefer a fresh private home with independent checkpoints.
+For an existing installation the [upgrade](../src/storage.rs) accepts
+verified schemas 9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400,
+1401 and 1700. It applies the necessary earlier transitions in order.
+
+1. Rehearse offline on a disposable installation. Preserve the original
+   executable, dependencies, profiles, ownership records, checkpoints and
+   verified recovery sets. Compare original seals and historical readback.
+2. Use the pinned controller to finish or cancel pending work, including
+   standalone runs, assessments and reassessments. Resolve unfinished
+   publications and reconcile external effects. Record all outstanding
+   commitments and holds. Stop the resident writer and exclude other
+   processes and older builds from the installation.
+3. Preserve the original OS owner and checkpoint binding. For legacy
+   schema 1401 through VT5.1, perform the [external lock transition](recovery.md#transition-to-external-locks)
+   first. Keep 0.16.3 `control/1` stores isolated with their original build.
+   A schema 1700 installation already uses the external lock protocol.
+4. With the new executable offline, run the following commands. Verify
+   the checkpoint after the recorded `schema.upgrade` decision, then
+   compare the historical runs, grant revisions, seals and outstanding
+   obligations against the original inventory.
+
+   ```sh
+   isobench --home DIR integrity
+   isobench --home DIR integrity --upgrade
+   isobench --home DIR integrity
+   ```
+
+5. Create and rehearse a [new full recovery set](recovery.md#create-a-set)
+   with the exact new binary. Forward replay cannot cross the schema change.
+   Keep all preceding sets and executables. Replan with the new bindings
+   and review the deployment before using [concurrent guests](admission.md#configure-disposable-guest-capacity)
+   or [workspace teams](organization.md). A change of controller never
+   authorizes replay of an earlier effect.
+
+The following sections document historical transitions with the named
+executables. Use the procedure above for the current writer.
 
 ## Moving from 0.19.0 to 0.19.1
 

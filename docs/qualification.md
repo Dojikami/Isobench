@@ -11,7 +11,9 @@ It cannot infer that a service has spare physical capacity from this count.
 1. Check the deployed identity, service limits, other users, unresolved holds
    and approved workload ceiling. Count occupied capacity across installation
    boundaries before assigning the test share. Stop if ownership or spare
-   capacity is uncertain. Use one disposable guest at a time.
+   capacity is uncertain. Keep the single-guest default until the
+   [guest pool](admission.md#configure-disposable-guest-capacity), deployment
+   controls and compatible services are approved for concurrent qualification.
 2. Require [scope-matched reviews](admission.md) for enforcement and
    observation. Test missing and partial reviews and an unsupported control
    bound before supplying complete evidence. A rejected plan must prevent
@@ -23,6 +25,16 @@ It cannot infer that a service has spare physical capacity from this count.
    does not establish cessation.
 
 ## Separate capacity from funding
+
+Run [test_guest_capacity.py](../tests/test_guest_capacity.py) for the synthetic
+guests. Repeat on the designated deployment before claiming physical capacity.
+Occupy a higher guest position first, check the recorded instance at each
+position, refuse an occupied position while another is free, then fill both
+and refuse a third. Retire one and reclaim its position under a fresh
+identity while the other is still executing. Verify the remaining actor's
+progress, holds and charges. Test stale identity, mismatched local and
+physical positions, incompatible profiles, interrupted work and restoration
+of unresolved holds.
 
 The regression in [test_concurrent.py](../tests/test_concurrent.py) uses a
 counting loopback service. Run it after the [release build](../README.md#build).

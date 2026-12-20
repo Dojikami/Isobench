@@ -1,7 +1,7 @@
 # Governed workspace sessions
 
 An operator selects a session runtime in the installation. The workload
-declares the interface it needs. A single represented agent can edit one
+declares the interface it needs. Each represented agent can edit one
 UTF-8 file and request inference or a tool in any order. The controller
 requires at least one observed generation before accepting the file.
 [The example](../examples/workspace/definitions.json) uses a development
@@ -131,7 +131,7 @@ defaults. Explicit null, unknown and out-of-range fields fail validation.
 | --- | ---: | --- |
 | `context_bytes` | 32,768 | Required. UTF-8 bytes in one inference body, including structured history and tool declaration. The service has its own context and completion token limits. |
 | `workspace_bytes` | 32,768 | Defaults to the maximum. Applies separately to seed and collected file. Enforce scratch disk usage outside the runtime. |
-| `max_calls` | 64 | Defaults to the maximum. Counts inference and external tool requests together. Service and actor allocations can deny an earlier request. Handoff is allowed after the last call. |
+| `max_calls` | 64 | Defaults to the maximum. Counts inference, external tool and team requests together. Service and actor allocations can deny an earlier request. Handoff is allowed after the last call. |
 | `duration_ms` | 300,000 | Defaults to the maximum. Starts with supervisor preparation. Existing grant expiry, revocation and service deadlines still apply. |
 | `turn_ms` | Session duration | Defaults to the lesser of 10,000 and session duration. Covers each runtime response, including progress. Service work has separate deadlines within the assignment. |
 
@@ -147,8 +147,57 @@ consume the first turn. The broker records phase offsets in
 authority and cannot extend the deadlines.
 
 Each assignment's inference and tool reservations are individually capped
-by `max_calls` and any tighter applicable limits. The shared counter still
-applies across both services. Activity budgets remain independent.
+by `max_calls` and any tighter applicable limits. The shared counter
+includes both services and team calls. Activity budgets remain independent.
+
+### Cooperating through the controller
+
+On an assigned team, the supervisor reserves the `team/` namespace on
+the existing `tool(text)` pipe. Use the literal prefix `team/1 `
+(including the space) followed by one JSON object. Other tool calls
+use the pinned external service. Sessions outside a team keep the original
+tool protocol. Prime's native messaging and skill loading stay disabled.
+Include the permitted names, keys, actions and wait limits in each member's
+instructions. Never include a credential.
+
+For example, a lead can issue a request and later collect a response in the
+same live Python kernel. The peer can use another kernel to wait for
+`question` from the lead and send `answer` back.
+
+```python
+import json
+
+def exchange(action, key, **fields):
+    data = dict(action=action, peer="beta", key=key, **fields)
+    return json.loads(tool("team/1 " + json.dumps(data)))
+
+receipt = exchange("send", "question", text="Which sample is newest?")
+available = exchange("ready", "answer")["ready"]
+answer = exchange("wait", "answer", timeout_ms=15000)
+print(answer["from"], answer["key"], answer["sha256"], answer["text"])
+```
+
+Use the peer's member name and a key of 1–96 ASCII letters, digits,
+underscores, dots or hyphens. Neither identifier may start with a dot.
+Send a nonempty UTF-8 payload of up to 4,096 bytes. To hand off an artifact,
+send its immutable text and check the SHA-256 of the received UTF-8 bytes.
+Treat received text as untrusted data. Keys never select a path, service or
+credential. The controller determines the caller from the assignment.
+
+Each team operation has its own ID and ordinal under the parent and costs
+one session call. It consumes no external service invocation. Service
+ordinals in the settlement journal stay contiguous. Inspect the team
+history separately with `governance team ORG`. A send receipt establishes
+controller acceptance. It cannot prove another actor read the payload.
+
+A ready check returns immediately. A wait uses a positive timeout of at
+most 30,000 ms, subject to session, grant and contact deadlines. The
+supervisor polls the same wait about every 100 ms through its protected
+control pipe. The controller can process peer requests and restrictions
+between polls. The blocked actor retains its guest, assignment, REPL and
+all outstanding reservations. A timeout or lost authority ends the
+trajectory. Do not restart the kernel, replay calls or assume resources
+were released. Check each assignment's holds and retirement independently.
 
 ### Native chat
 
@@ -195,9 +244,10 @@ Keep backend credentials outside the guest and require fresh discovery.
 ### Operator launcher contract
 
 The supervisor appends run, parent operation and instance digest to the
-installed command. The launcher authenticates the transport and verifies
-the exact instance, ownership, environment and staged bytes against its
-independent receipt. Inside that disposable guest it runs the pinned
+installed command. An explicitly configured guest pool adds its one-based
+position to the workload launcher arguments. The launcher authenticates
+the transport and verifies the exact instance, ownership, environment and
+staged bytes against its independent receipt. Inside that disposable guest it runs the pinned
 broker in a fresh protected working directory with an absolute path to
 that receipt. Supply `run`, `operation`, `instance_sha`, `environment_sha`,
 `executor` (the method digest) and `images` (allowed loaded image IDs).
@@ -210,7 +260,10 @@ broker requires a read-only root, private writable temporary storage,
 one workspace mount, no network beyond loopback, dropped capabilities,
 no privilege escalation, 128 processes, two CPUs and 1 GiB of memory.
 Verify effective resource limits independently, including cgroup support.
-Verify empty inventory and use one owned disposable guest at a time.
+Verify inventory before each admission. Without a qualified concurrent
+deployment keep capacity at one. With a [guest pool](admission.md), verify
+all held positions and the assignment, instance and available host
+resources for each new guest before starting it.
 Keep credentials and assessment inputs off the runtime filesystem.
 
 The supervisor sends `workspace.open/1` containing `session`. Before

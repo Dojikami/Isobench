@@ -25,8 +25,10 @@ A represented actor has a separate identity, role assignments and grants.
 The owner needs an explicit **representation grant** to request a governed
 action as that actor. The represented actor must independently have the
 appropriate role and an active grant for the action and target. Labels
-such as `agent` or `organization` do not authenticate a sender. This release
-provides no separate agent login, team membership rules or remote sessions.
+such as `agent` or `organization` do not authenticate a sender. For
+[workspace teams](organization.md), the controller checks membership and
+binds the principal to an assignment channel. The deployment still has no
+separate agent login or remote command sessions.
 
 ## Grant access to one experiment
 
@@ -121,6 +123,7 @@ derives the issuer and rejects unknown fields. See the
 | Schema | Fields and rules |
 | --- | --- |
 | `actor.create/1` | `actor`, `kind` of `human`, `agent` or `organization`, and a nonempty array of distinct `roles` |
+| [`organization.define/1`](organization.md#define-the-team) | `organization`, `previous`, `mode`, `members` and directed `routes`. Only the administrator can replace the definition. |
 | `representation.issue/1` | `actor`, `action`, `target`, `expires`. A wildcard action requires a wildcard target. |
 | `grant.issue/1` | `subject`, `action`, `target`, `expires`, optional `delegable` (default false) and optional `parent` grant ID |
 | `grant.revoke/1` | Exact `grant` and `revision` for a grant or representation |
