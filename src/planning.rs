@@ -236,6 +236,21 @@ impl Resolution {
 }
 
 impl Selection {
+    pub(crate) fn definitions(&self) -> &Graph {
+        &self.resolution.definitions
+    }
+
+    pub(crate) fn criteria(&self) -> Result<&Values> {
+        let graph = self.definitions();
+        let mut source = catalog::body(graph, &self.resolution.request.source)?;
+        if let Body::Benchmark { workload, .. } = source {
+            source = catalog::body(graph, workload)?;
+        }
+        let Body::Workload(workload) = source else {
+            bail!("missing workload")
+        };
+        Ok(&workload.criteria)
+    }
     pub fn reviewed_isolation(&self) -> Result<bool> {
         let config = &self.selected()?.configuration;
         Ok(self
@@ -399,14 +414,31 @@ pub fn prepare(
         serde_json::to_vec(&key)?.len() <= 128 * 1024,
         "key too large"
     );
-    let catalog = if input["schema"] == "resolve/1" {
+    let catalog = if input["schema"] == "resolve/1" || actor.is_some() {
         Some(session.open(actor, || {
-            Store::catalog(home.context("supply --home for registry")?)
+            Store::view_store(home.context("supply --home for registry")?, actor)
         })?)
     } else {
         None
     };
-    prepare_input(input, key, home, catalog.as_deref(), install, select)
+    if actor.is_some() && input["schema"] != "resolve/1" {
+        catalog
+            .as_deref()
+            .context("missing home")?
+            .permit("catalog_read", "*")?;
+    }
+    let prepared = prepare_input(input, key, home, catalog.as_deref(), install, select)?;
+    if actor.is_some() {
+        let d = &prepared.definition;
+        let mut members = crate::governance::case_pins(&d.plan.tasks)?;
+        if let Some(s) = &d.selection {
+            members.extend(catalog::graph_members(s.definitions())?);
+        }
+        catalog
+            .context("missing home")?
+            .disclose("plan", &prepared.fingerprint, &members)?;
+    }
+    Ok(prepared)
 }
 
 pub fn prepare_input(

@@ -578,7 +578,8 @@ impl Store {
             let tx = db.transaction_with_behavior(Immediate)?;
             migrate(&tx)?;
             crate::governance::bootstrap(&tx, history.owner())?;
-            history.commit(tx, "initialize")?;
+            // A legacy home cannot attest to previews that predate disclosure tracking.
+            history.commit(tx, "initialize material.view/1")?;
         } else if mode == Write::Upgrade {
             fs::create_dir_all(history.witnesses())?;
             let tx = db.transaction_with_behavior(Immediate)?;

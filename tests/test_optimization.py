@@ -196,9 +196,10 @@ class Search(unittest.TestCase):
     def test_stop_rules_constraints_and_tampered_evidence(self):
         self.open(objectives=[dict(metric="passes", direction="max", tolerance=0, target=2)])
         arm = self.trial("explore", self.propose(), "seen")
-        self.score(arm)
-        self.offer(error="target_reached")
-        self.apply("stop", reason="target reached")
+        self.assertTrue(self.score(arm)["target_met"])
+        # An exploratory hit is advisory. Only a validated head stops the family.
+        self.assertEqual(self.offer()["input"]["remaining"]["iterations"], 7)
+        self.apply("stop", reason="End exploration without promotion")
         self.offer(error="search_stopped")
         self.open(objectives=[dict(metric="passes", direction="max", tolerance=0, minimum=3)])
         self.score(self.trial("explore", self.propose(), "seen"))
@@ -230,7 +231,10 @@ class Search(unittest.TestCase):
         view = self.offer("hits")["input"]
         self.assertEqual(set(view["feedback"][-1]), {"phase","accepted","result","candidate"})
         self.assertTrue(view["feedback"][-1]["accepted"])
-        self.apply("propose", offer=view["id"], candidate="common", reason="review")
+        p = self.apply("propose", offer=view["id"], candidate="nearest", reason="review")
+        self.apply("freeze", candidate="nearest", expected=self.root["baseline"],
+                   reason="No new evidence", error="new_exploration_required")
+        self.score(self.trial("explore", p["proposal"], "explore"))
         comp = self.apply("freeze", candidate="nearest", expected=self.root["baseline"],
                           reason="repeat under the same rule")["comparison"]
         self.trial("validate", comp, "held", error="material_limit")

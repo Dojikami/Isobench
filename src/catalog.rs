@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wire::{Plan, Task, digest, id};
 
 pub use persistence::CatalogCommand;
+pub(crate) use persistence::graph_members;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -1,5 +1,6 @@
 //! The trusted writer commissions trials. A strategy exchanges data only,
 //! through a committed input view and one strictly typed proposal.
+mod material;
 mod policy;
 mod trial;
 use super::*;
@@ -270,7 +271,7 @@ pub(super) fn apply(
     cmd: &CommandId,
 ) -> Result<Value> {
     let Prepared {
-        doc,
+        mut doc,
         change,
         mut search,
         arms,
@@ -280,6 +281,10 @@ pub(super) fn apply(
     let key = id();
     if let Change::Open { policy } = &change {
         policy.validate()?;
+        if policy.independent {
+            material::tracked(tx)?;
+        }
+        doc["policy"]["semantics"] = json!(policy::SEMANTICS);
         let raw = canonical(&doc["policy"])?;
         let head = id();
         tx.execute(
@@ -300,6 +305,20 @@ pub(super) fn apply(
         )?;
     }
     let st = Search::load(tx, &search)?;
+    // Old decisions and receipts remain readable. Do not re-score or promote
+    // an RC1 comparison under a different ordering or disclosure rule.
+    ensure!(
+        st.policy.semantics.as_deref() == Some(policy::SEMANTICS)
+            || matches!(
+                change,
+                Change::Release { .. }
+                    | Change::Abandon { .. }
+                    | Change::Stop { .. }
+                    | Change::Supersede { .. }
+                    | Change::Reverse { .. }
+            ),
+        "historical_search_policy"
+    );
     ensure!(
         !st.stopped
             || matches!(
@@ -310,7 +329,9 @@ pub(super) fn apply(
     );
     let prior = previous(tx, &search)?;
     let mut result = match change {
-        Change::Open { .. } => json!({"rule":st.rule,"baseline":st.head}),
+        Change::Open { .. } => {
+            json!({"rule":st.rule,"baseline":st.head,"semantics":policy::SEMANTICS})
+        }
         Change::Fork { reason: r, .. } => {
             reason(&r)?;
             search = id();
@@ -414,11 +435,17 @@ pub(super) fn apply(
                 selection["winner"] == candidate && candidate != st.baseline,
                 "selection_mismatch"
             );
+            ensure!(!tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM comparisons WHERE baseline=? AND candidate=? AND decision IS NULL)",
+                params![expected,candidate],|r| r.get::<_,bool>(0))?, "comparison_pending");
+            let continuation = policy::continuation(tx, &st, &selection)?;
+            let population = trial::acceptance(tx, &st, field(&selection, "winning_trial")?)?;
             tx.execute(
                 "INSERT INTO comparisons VALUES(?,?,?,?,NULL)",
                 params![key, search, expected, candidate],
             )?;
             json!({"comparison":key,"selection":selection,"baseline":expected,"rule":st.rule,"method":st.policy.method,
+                "population":population,"continuation":continuation,
                 "configuration":pin(&st.policy.space[&candidate])?})
         }
         Change::Decide {
@@ -436,12 +463,27 @@ pub(super) fn apply(
             ensure!(rule == st.rule, "rule_changed");
             let candidate:String=tx.query_row("SELECT candidate FROM comparisons WHERE id=? AND search=? AND baseline=? AND decision IS NULL",
                 params![comparison,search,expected],|r|r.get(0)).optional()?.context("comparison_unavailable")?;
-            let accepted =
+            let (mut accepted, target) =
                 trial::eligible(s, &st, &comparison, &validation, confirmation.as_deref())?;
+            let exposure = confirmation
+                .as_deref()
+                .map(|id| material::recheck(s, id))
+                .transpose()?;
+            if let Some(status) = &exposure {
+                if promote {
+                    status.require_clear()?;
+                }
+                accepted &= *status == material::Exposure::Clear;
+            }
             ensure!(!promote || accepted, "acceptance_failed");
             if promote {
+                let frozen = &event(tx, &comparison)?["result"];
+                let selection = policy::select(s, &st)?;
                 ensure!(
-                    policy::select(s, &st)? == event(tx, &comparison)?["result"]["selection"],
+                    selection == frozen["selection"]
+                        && policy::continuation(tx, &st, &selection)? == frozen["continuation"]
+                        && trial::acceptance(tx, &st, field(&selection, "winning_trial")?)?
+                            == frozen["population"],
                     "selection_changed"
                 );
             }
@@ -454,7 +496,8 @@ pub(super) fn apply(
                 "UPDATE comparisons SET decision=? WHERE id=?",
                 params![key, comparison],
             )?;
-            json!({"baseline":head,"accepted":accepted,"promoted":promote,"decision":key})
+            json!({"baseline":head,"accepted":accepted,"promoted":promote,"decision":key,
+                "target_met":promote && target,"confirmation_exposure":exposure})
         }
         Change::Reverse {
             expected,
@@ -511,11 +554,7 @@ pub(super) fn apply(
 }
 
 pub(crate) fn unreserved(db: &Connection, d: &Definition) -> Result<()> {
-    for task in &d.plan.tasks {
-        let member = pin(&task.input)?;
-        ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM trial_members m JOIN search_trials t ON t.id=m.trial WHERE m.member=? AND t.phase<>'explore' AND t.released IS NULL)",[member],|r|r.get::<_,bool>(0))?,"reserved_material");
-    }
-    Ok(())
+    material::guard_reserved(db, &material::definition(d)?)
 }
 pub(super) fn ordinary(db: &Connection, e: &str) -> Result<()> {
     ensure!(

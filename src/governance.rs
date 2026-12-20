@@ -328,7 +328,50 @@ fn decide_with_path(
     })
 }
 pub fn authorize(db: &Connection, h: &History, action: &str, target: &str) -> Result<Decision> {
-    decide(db, h, h.actor(), action, target, Value::Null)?.require()
+    // Distinguish metadata/preflight checks from older represented reads
+    // that may have delivered unrecorded workload contents.
+    let context = if h.actor() != "local" && matches!(action, "catalog_read" | "catalog_write") {
+        json!({"schema":"catalog.check/1"})
+    } else {
+        Value::Null
+    };
+    decide(db, h, h.actor(), action, target, context)?.require()
+}
+
+pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
+    tasks
+        .iter()
+        .map(|t| Ok(wire::hash(&wire::commands::canonical(&t.input)?)))
+        .collect()
+}
+
+// The checkpoint binds the access proof before a represented view can leave
+// the controller. The custodian's private preparation is not a public view.
+pub(crate) fn material_view(
+    db: &Connection,
+    h: &History,
+    view: &str,
+    revision: &str,
+    members: &BTreeSet<String>,
+) -> Result<()> {
+    let action = if view == "catalog.register" {
+        "catalog_write"
+    } else {
+        "catalog_read"
+    };
+    decide(
+        db,
+        h,
+        h.actor(),
+        action,
+        "*",
+        json!({
+            "schema":"material.view/1","view":view,"revision":revision,
+            "members":members,"disclosure":"possibly_delivered"
+        }),
+    )?
+    .require()?;
+    Ok(())
 }
 pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
     h.access(
@@ -368,6 +411,13 @@ impl Store {
         decide(&self.db,&self.history,self.history.actor(),action,target,
             json!({"destination_sha":wire::hash(std::path::absolute(dest)?.to_str().context("invalid destination")?.as_bytes()),
                 "retention":"operator_managed","key":"private_local_volume"}))?.require()?;
+        if action == "export" && crate::storage::current(&self.db)? && self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_trials t JOIN comparisons c ON c.id=t.comparison
+             WHERE t.phase='confirm' AND c.decision IS NULL AND ? IN (t.challenger,t.reference))",
+            [target], |r| r.get::<_,bool>(0))? {
+            denial(&self.history, action, "confirmation_pending")?;
+            bail!("confirmation_pending")
+        }
         Ok(())
     }
 }

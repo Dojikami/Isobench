@@ -28,27 +28,79 @@ pub(super) fn selection(
     let candidate=db.query_row("SELECT candidate FROM comparisons WHERE id=? AND search=? AND baseline=? AND decision IS NULL",
         params![selection,s.id,s.head],|r|r.get(0)).optional()?.context("comparison_unavailable")?;
     if phase == "confirm" {
-        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM search_trials WHERE comparison=? AND phase='validate' AND outcome IS NOT NULL)",
-            [selection],|r|r.get::<_,bool>(0))?,"validation_required");
+        material::tracked(db)?;
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM search_trials t JOIN search_events e ON t.outcome=e.id
+            WHERE t.comparison=? AND t.phase='validate' AND e.kind='search.score/1'
+            AND json_extract(CAST(e.body AS TEXT),'$.result.accepted')=1)",
+                [selection],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "validation_required"
+        );
     }
     Ok(candidate)
 }
-fn members(d: &Definition) -> Result<BTreeSet<String>> {
-    d.plan.tasks.iter().map(|t| pin(&t.input)).collect()
+fn criteria(d: &Definition) -> Result<String> {
+    let declared = d
+        .selection
+        .as_ref()
+        .map(planning::Selection::criteria)
+        .transpose()?;
+    pin(&json!([
+        d.plan.method,
+        d.plan.objective,
+        declared,
+        d.pins.evaluation
+    ]))
 }
 fn population(d: &Definition) -> Result<String> {
-    pin(&json!([d.plan.tasks, d.key, d.plan.objective]))
+    pin(&json!([d.plan.tasks, d.key, criteria(d)?]))
+}
+
+pub(super) fn acceptance(db: &Connection, s: &Search, winner: &str) -> Result<Value> {
+    let bytes: Vec<u8> = db.query_row(
+        "SELECT frozen FROM plans p JOIN search_trials t ON p.experiment=t.challenger
+         WHERE t.id=? AND p.revision=1",
+        [winner],
+        |r| r.get(0),
+    )?;
+    let d: Definition = wire::decode(&bytes)?;
+    Ok(
+        json!({"criteria":criteria(&d)?,"default_minimum":d.plan.tasks.len(),"samples":s.policy.samples}),
+    )
+}
+
+fn check_population(frozen: &Value, d: &Definition, phase: &str) -> Result<()> {
+    let spec = &frozen["population"];
+    ensure!(spec["criteria"] == criteria(d)?, "criteria_mismatch");
+    let n = d.plan.tasks.len() as u64;
+    ensure!(
+        match spec["samples"][phase].as_u64() {
+            Some(exact) => n == exact,
+            None =>
+                n >= spec["default_minimum"]
+                    .as_u64()
+                    .context("population_missing")?,
+        },
+        "sample_size_mismatch"
+    );
+    Ok(())
 }
 
 // Membership follows the case content, independently of task names, source
 // aliases, copies, subsets and the search that reserved the first use.
 fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BTreeSet<String>> {
     let db = &store.db;
-    let set = members(d)?;
+    let set = governance::case_pins(&d.plan.tasks)?;
     ensure!(
         !set.is_empty() && set.len() == d.plan.tasks.len(),
         "duplicate_case"
     );
+    // An unrelated workload carried in a dependency closure must not be
+    // silently exposed as part of an otherwise disjoint trial.
+    ensure!(material::definition(d)? == set, "additional_trial_material");
     if phase == "explore" {
         unreserved(db, d)?;
         return Ok(set);
@@ -69,25 +121,9 @@ fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BT
             "material_limit"
         );
     }
-    // Earlier ordinary plans have no validation disclosure boundary.
-    let mut plans = db.prepare(
-        "SELECT frozen FROM plans p WHERE NOT EXISTS(
-        SELECT 1 FROM search_trials WHERE p.experiment=challenger OR p.experiment=reference)",
-    )?;
-    for bytes in plans.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        ensure!(
-            members(&wire::decode(&bytes?)?)?.is_disjoint(&set),
-            "previously_exposed_material"
-        );
-    }
-    let mut standalone = db.prepare(
-        "SELECT id FROM runs WHERE NOT EXISTS(SELECT 1 FROM executions WHERE id=runs.id)",
-    )?;
-    for run in standalone.query_map([], |r| r.get::<_, String>(0))? {
-        ensure!(
-            members(&store.load(&run?)?.definition)?.is_disjoint(&set),
-            "previously_exposed_material"
-        );
+    let exposure = material::exposure(store, &set)?;
+    if phase == "confirm" || exposure == material::Exposure::Exposed {
+        exposure.require_clear()?;
     }
     Ok(set)
 }
@@ -116,6 +152,14 @@ pub(super) fn reserve(
         "search_budget_exhausted"
     );
     let first = &arms[0].definition;
+    if paired {
+        let frozen = &event(tx, &chosen)?["result"];
+        check_population(frozen, first, &phase)?;
+        ensure!(
+            policy::continuation(tx, st, &frozen["selection"])? == frozen["continuation"],
+            "selection_changed"
+        );
+    }
     let cases = material(store, st, first, &phase)?;
     let installation = wire::digest(&(&first.pins, &first.controller))?;
     ensure!(tx.execute("UPDATE search_families SET installation=?1 WHERE id=?2 AND (installation IS NULL OR installation=?1)",
@@ -183,6 +227,8 @@ pub(super) fn reserve(
     result["trial"] = json!(key);
     result["candidate"] = json!(name);
     result["installation"] = json!(installation);
+    result["population"] = json!(population(first)?);
+    result["cases"] = json!(first.plan.tasks.len());
     Ok(result)
 }
 
@@ -320,9 +366,10 @@ pub(super) fn eligible(
     comparison: &str,
     validation: &str,
     confirmation: Option<&str>,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let db = &store.db;
     let mut accepted = true;
+    let mut target = true;
     for (stage, expected) in [("validate", Some(validation)), ("confirm", confirmation)] {
         let found: Option<String> = db
             .query_row(
@@ -334,12 +381,16 @@ pub(super) fn eligible(
         ensure!(found.as_deref() == expected, "trial_reference_mismatch");
         if let Some(id) = found {
             let data = verify(store, &id)?;
+            target &= s.policy.target(&data["scores"][0]["metrics"]);
             accepted &= s
                 .policy
                 .improves(&data["scores"][0]["metrics"], &data["scores"][1]["metrics"])?;
         }
     }
-    Ok(accepted && (!s.policy.independent || confirmation.is_some()))
+    Ok((
+        accepted && (!s.policy.independent || confirmation.is_some()),
+        target,
+    ))
 }
 // Abandonment is a negative research outcome. It never reconciles
 // operations, clears commitments, or refunds a material reservation.

@@ -30,6 +30,14 @@ behalf and complete assessment as the custodian. The agent can replay its
 own resume receipt under its current scoped grant. Keep this executor and
 its service bindings separate from the proposal participant.
 
+Independent confirmation requires a home initialized with disclosure
+tracking (`material.view/1`). Earlier homes cannot establish a complete
+preview history. Preserve those homes and use their original controller
+for historical work. The corrected controller reads old search histories
+and receipts and permits cleanup, but will not reinterpret old comparisons.
+Keep one controller build per home. An unclassified represented catalog
+access leaves independence unknown.
+
 Use `experiment optimize FILE --command-id ID` for the following JSON
 changes. Choose a fresh 32-character lowercase hexadecimal ID per request.
 On lost delivery retry that exact request and ID, or use `command get ID`.
@@ -68,7 +76,17 @@ Use matching example lists for the two alternatives.
 ```
 
 Save `search`, `baseline` (revision ID) and `rule` (policy digest). The
-allowlist contains 2–128 distinct configurations. It expresses permitted
+controller includes `"semantics":"strict-pareto/1"` in the frozen policy
+before hashing it. Each phase uses the same objective, method and evaluation
+criteria. By default the winning exploration's task count is the minimum
+for each protected pair. To declare other sizes before opening, add e.g.
+`"samples":{"validate":8,"confirm":4}` to the policy. Each specified count
+is exact (1–64) and can be smaller or larger than exploration. The writer
+freezes these bounds at selection, then pins each actual population and
+key before either arm starts. Raw pass counts and targets apply separately
+to each phase. Choose meaningful bounds for those counts.
+
+The allowlist contains 2–128 distinct configurations. It expresses permitted
 parameter combinations directly. Installation validation still checks each
 setting. Use one coordinate and one repetition per arm. Registered inference
 and agent plans use complete resolved settings, for example
@@ -108,11 +126,16 @@ first-wins ties after initial coverage. A researcher can implement this
 exchange in any language without changing the writer. Keep executable
 extensions isolated. The example has no service or controller dependency.
 
-Exploration metrics are visible. Validation and confirmation feedback is
-withheld under `none`. The `verdict` option shares a decision bit and
-`aggregate` shares challenger metrics. The window covers the latest 64
-scored trials on the branch. Each item names its outcome event. The
-custodian's history and receipts include more detail and must stay private.
+Exploration metrics are visible. The writer withholds validation under
+`none`. For validation only, `verdict` shares a decision bit and `aggregate`
+shares challenger metrics. Confirmation never enters the feedback window.
+The writer selects the last 64 **permitted** scores on the branch. Each item
+names the outcome that links to its trial and cases. The private receipt
+pins the recipient, view digest, baseline decision, latest family comparison
+and the history revision through which scheduling may reveal prior work.
+Keep these records private. A participant may still infer earlier decisions
+from the current baseline, remaining budget or another invitation. Treat
+selection as adaptive even when the next confirmation uses fresh material.
 
 ## Run and assess trials
 
@@ -126,7 +149,7 @@ funding and case membership and creates pending experiments atomically.
 |---|---|---|
 | `explore` | Accepted proposal ID | One challenger |
 | `validate` | Frozen comparison ID | Challenger and compared baseline on matching material |
-| `confirm` | Same comparison after scored validation | Another matched pair on fresh material |
+| `confirm` | Same comparison after accepted validation | Another matched pair on fresh material |
 
 Resume each returned `experiment` through the usual workflow, including
 `reference.experiment` for pairs. Reconcile effects and verify retirement
@@ -145,12 +168,29 @@ explorations must have matching populations. For each objective specify
 configured `token_limit`. A limit describes configuration. It cannot measure
 actual savings. Missing objectives cannot establish an improvement.
 
-A candidate dominates another when it improves at least one objective
-beyond tolerance and loses none beyond tolerance. The controller removes
-dominated choices and uses objective priority order on the frontier,
-keeping the earlier trial on ties. An empty frontier fails closed. A
-baseline winner needs no promotion. Record the reason to stop or continue
-with another proposal. Targets stop new exploration across the family.
+Only complete feasible vectors enter selection. Strict Pareto dominance
+requires no loss on any objective and a gain on at least one. On that
+frontier compare exact values in declared priority order and direction,
+then ascending candidate name and trial ID. The frozen selection includes
+every branch nomination, with references and reasons for exclusions,
+including stale, untried, released and abandoned trials. An empty frontier
+fails closed. A baseline winner needs no promotion.
+
+Apply tolerances only to matched pairs. Both vectors must be complete.
+A feasible challenger beats a demonstrably infeasible reference. When
+both are feasible, the challenger needs a gain strictly beyond one
+tolerance and no loss beyond any tolerance. An infeasible challenger
+always fails. Exploration targets are advisory. A promotion stops family
+exploration at that head only if the challenger also meets all targets
+in validation and any confirmation. Retention leaves exploration open
+within the remaining budget. Reversal creates a different head.
+
+Only one comparison of a candidate against a given revision may be
+pending across the family. After retention or abandonment, a new freeze
+requires a reason and a new frontier observation of that challenger from
+an offer issued after the decision. The continuation links both records.
+Forking, reusing an earlier offer or exploring only a different candidate
+cannot authorize the retry. Prior costs and exposures still count.
 
 ## Decide and recover
 
@@ -164,6 +204,18 @@ independent evaluators nor statistical generalization. Matching uses exact
 canonical task input, ignoring renamed tasks and changed keys. Maintain
 upstream custody for semantically related cases, altered encodings, material
 known outside this installation and earlier disclosures across homes.
+
+Represented catalog inspections, submissions and plan previews require
+the writer to bind a protected access record before returning the view.
+The custodian's own private preparation remains inside the trusted boundary.
+The controller checks ordinary plans, standalone runs, related trials,
+represented disclosures, proposal views and authenticated imports. It
+rechecks confirmation at promotion. Exact JSON copies in strategy settings
+count as disclosure. Pending confirmation arms cannot be exported. An
+opaque or summary import cannot establish case separation. A known overlap
+or unknown independence blocks promotion with confirmation, and a decision
+to retain can record either finding. Explicit non-independent validation
+remains subject to the declared reuse limits.
 
 The writer conditionally advances the expected head once. On
 `baseline_changed`, inspect the new head, finish any outstanding work and

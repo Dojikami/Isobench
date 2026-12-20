@@ -47,7 +47,13 @@ impl CatalogCommand {
                     .db
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mut registered = BTreeMap::new();
+                let mut submitted = BTreeSet::new();
                 for definition in defs {
+                    if actor.is_some()
+                        && let Body::Workload(w) = &definition.body
+                    {
+                        submitted.extend(crate::governance::case_pins(&w.tasks)?);
+                    }
                     let key = definition.id.clone();
                     ensure!(
                         !registered.contains_key(&key),
@@ -95,14 +101,30 @@ impl CatalogCommand {
                     }
                     registered.insert(key, sha);
                 }
-                crate::governance::authorize(&tx, &store.history, "catalog_write", "*")?;
+                if actor.is_some() {
+                    crate::governance::material_view(
+                        &tx,
+                        &store.history,
+                        "catalog.register",
+                        &digest(&registered)?,
+                        &submitted,
+                    )?;
+                } else {
+                    crate::governance::authorize(&tx, &store.history, "catalog_write", "*")?;
+                }
                 store.history.commit(tx, "catalog.register")?;
                 Ok(json!({"registered":registered}))
             }
             Self::Inspect { revision } => {
-                let graph = session
-                    .open(actor, || Store::catalog(home))?
-                    .resolve(std::slice::from_ref(&revision))?;
+                let store = session.open(actor, || Store::view_store(home, actor))?;
+                let graph = store.resolve(std::slice::from_ref(&revision))?;
+                if actor.is_some() {
+                    store.disclose(
+                        "catalog.inspect",
+                        &digest(&graph[&revision])?,
+                        &graph_members(&graph)?,
+                    )?;
+                }
                 Ok(
                     json!({"revision":revision,"sha":digest(&graph[&revision])?,"definitions":graph}),
                 )
@@ -164,7 +186,36 @@ fn load(db: &Connection, roots: &[String]) -> Result<Graph> {
     validate(&graph, roots)?;
     Ok(graph)
 }
+pub(crate) fn graph_members(graph: &Graph) -> Result<BTreeSet<String>> {
+    let mut members = BTreeSet::new();
+    for entry in graph.values() {
+        if let Body::Workload(work) = &entry.definition.body {
+            members.extend(crate::governance::case_pins(&work.tasks)?);
+        }
+    }
+    Ok(members)
+}
+
 impl Store {
+    pub(crate) fn view_store(home: &Path, actor: Option<&str>) -> Result<Self> {
+        if actor.is_some() {
+            Self::for_write(home, false)
+        } else {
+            Self::catalog(home)
+        }
+    }
+    pub(crate) fn disclose(
+        &mut self,
+        view: &str,
+        revision: &str,
+        members: &BTreeSet<String>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::governance::material_view(&tx, &self.history, view, revision, members)?;
+        self.history.commit(tx, "material.disclose")
+    }
     pub fn resolve(&self, roots: &[String]) -> Result<Graph> {
         self.permit("catalog_read", "*")?;
         load(&self.db, roots)

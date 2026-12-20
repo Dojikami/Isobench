@@ -448,6 +448,30 @@ pub(crate) fn verify_imports(
     s: &Store,
     entries: impl Iterator<Item = Result<Value>>,
 ) -> Result<()> {
+    visit_imports(s, entries, |_, _| Ok(()))
+}
+
+// Reuse the recovery inventory and receipt checks. A summary or an opaque
+// import carries no trustworthy list of the originally executed cases.
+pub(crate) fn inspect_cases(
+    s: &Store,
+    entries: impl Iterator<Item = Result<Value>>,
+    mut inspect: impl FnMut(Option<&Record>) -> Result<()>,
+) -> Result<()> {
+    visit_imports(s, entries, |info, package| {
+        if info["readable"] == true && info["format"] == "record/3" {
+            inspect(Some(&wire::decode(&package.0["records/run.jsonl"])?))
+        } else {
+            inspect(None)
+        }
+    })
+}
+
+fn visit_imports(
+    s: &Store,
+    entries: impl Iterator<Item = Result<Value>>,
+    mut visit: impl FnMut(&Value, &Package) -> Result<()>,
+) -> Result<()> {
     let root = s.root.join("imports");
     let mut namespaces = BTreeSet::new();
     let checkpoint = s.history.status();
@@ -465,13 +489,14 @@ pub(crate) fn verify_imports(
                 namespaces.insert(name.to_owned()),
                 "duplicate import receipt"
             );
-            check(
+            let (info, package, _) = check(
                 &root.join(name),
                 c["manifest_sha"].as_str().context("manifest")?,
                 c["sender"].as_str().context("sender")?,
                 recipient,
                 true,
             )?;
+            visit(&info, &package)?;
         }
     }
     if !namespaces.is_empty() || root.try_exists()? {
