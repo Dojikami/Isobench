@@ -12,6 +12,10 @@ pub enum Cli {
         command_id: Option<String>,
     },
     List,
+    /// Inspect organization revisions, assignments and coordination receipts.
+    Team {
+        organization: String,
+    },
     Audit {
         #[arg(long)]
         actor: Option<String>,
@@ -32,6 +36,8 @@ pub enum Cli {
 #[derive(Deserialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
 enum Change {
+    #[serde(rename = "organization.define/1")]
+    Team(crate::organization::Team),
     #[serde(rename = "actor.create/1")]
     Actor {
         actor: String,
@@ -118,6 +124,9 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
     }
     let mut response = json!({"revision":rev});
     match c {
+        Change::Team(team) => {
+            response["organization"] = team.apply(db, h)?.into();
+        }
         Change::Actor { actor, kind, roles } => {
             ensure!(
                 wire::id(&actor)
@@ -374,6 +383,7 @@ impl Cli {
                 json!({"actor":"local","principal":store.history.owner(),"checkpoint":store.history.status()}),
             ),
             Self::List => list(&store.db),
+            Self::Team { organization } => crate::organization::show(&store.db, &organization),
             Self::Audit { actor } => {
                 let mut entries = vec![];
                 // Link checks only to effects recorded by the corresponding

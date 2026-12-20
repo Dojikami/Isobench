@@ -236,6 +236,14 @@ impl Resolution {
 }
 
 impl Selection {
+    pub fn reviewed_isolation(&self) -> Result<bool> {
+        let config = &self.selected()?.configuration;
+        Ok(self
+            .resolution
+            .reviews
+            .iter()
+            .any(|q| &q.configuration == config && q.member_isolation()))
+    }
     fn profile(&self) -> Result<&catalog::Configuration> {
         let Body::Profile(p) = catalog::body(
             &self.resolution.definitions,

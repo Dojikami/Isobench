@@ -1,7 +1,7 @@
 //! Only this private pipe binds a workload to the assignment. Workload
 //! replies carry neither authority nor destinations, sequence selects the call.
 use super::*;
-use crate::harness::{Progress, Runtime, Workspace};
+use crate::harness::{Coordination, Progress, Runtime, Workspace};
 use wire::Output;
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +40,36 @@ impl Work<'_> {
     }
     fn elapsed(&self) -> u64 {
         self.started.elapsed().as_micros() as u64
+    }
+    fn coordinate(&self, seq: u32, request: &Coordination) -> Result<String> {
+        let operation = crate::id();
+        let deadline = match request {
+            Coordination::Wait { timeout_ms, .. } => self
+                .end
+                .min(Instant::now() + Duration::from_millis(*timeout_ms)),
+            _ => self.end,
+        };
+        loop {
+            self.check()?;
+            ensure!(Instant::now() < deadline, supervision::Deadline);
+            let reply = self.lease.coordinate(&operation, seq, request, deadline)?;
+            self.check()?;
+            ensure!(Instant::now() < deadline, supervision::Deadline);
+            if let Some(text) = reply {
+                return Ok(text);
+            }
+            // Only a wait may be pending. Recheck the same durable operation,
+            // retaining this assignment, REPL, transport and reservations.
+            ensure!(
+                matches!(request, Coordination::Wait { .. }),
+                "unexpected wait"
+            );
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
+        }
     }
     fn trajectory(
         &mut self,
@@ -81,6 +111,7 @@ impl Work<'_> {
             json!({"scope":self.scope,"request":request,"admitted_at":admitted})
         };
         let mut generated = false;
+        let mut coordinated = 0;
         // The final response may hand off the workspace after the last
         // authorized call. It cannot start another service operation.
         for seq in 1..=max_calls + 1 {
@@ -119,12 +150,24 @@ impl Work<'_> {
                 Output::Generate(_) | Output::Tool(_) => {}
                 _ => return Ok(json!({"failure":Failure::InvalidReply})),
             }
+            if seq > max_calls {
+                return Ok(json!({"failure":Failure::BudgetExhausted}));
+            }
+            if let Some(request) = Coordination::parse(budget.plan.team, &output)? {
+                ensure!(runtime.is_some(), "team session required");
+                self.phase = "coordination";
+                coordinated += 1;
+                let result = self.coordinate(coordinated as u32, &request)?;
+                message =
+                    json!({"schema":"agent.result/1","seq":seq,"action":"tool","result":result});
+                continue;
+            }
             let plan = budget.plan.clone();
             let Some(call) = plan.call(output)? else {
                 return Ok(json!({"failure":Failure::InvalidReply}));
             };
             let tool = call.action == "tool";
-            if seq > max_calls || !budget.fits(tool)? {
+            if !budget.fits(tool)? {
                 return Ok(json!({"failure":Failure::BudgetExhausted}));
             }
             let mut child = self.scope.clone();
@@ -141,7 +184,8 @@ impl Work<'_> {
             let offer = call.offer(&child, &plan, &op);
             let sha = digest(&offer)?;
             budget.reserve(&offer, tool)?;
-            let mut reservation = json!({"seq":seq,"offer":offer,"revision":self.authority.revision,"maximum":plan.tariff.maximum(tool)?});
+            // Only external services consume this contiguous settlement sequence.
+            let mut reservation = json!({"seq":seq-coordinated,"offer":offer,"revision":self.authority.revision,"maximum":plan.tariff.maximum(tool)?});
             self.progress.attach(&mut reservation);
             self.journal.append("reserved", reservation)?;
             let reserved = self.elapsed();
@@ -304,6 +348,13 @@ pub(super) fn run(
             "environment_instance_mismatch"
         );
         plan.bind_instance(&mut binding.args)?;
+        if let Some(position) = plan.guest_position {
+            ensure!(
+                plan.instance_sha.is_some() && position > 0,
+                "missing guest binding"
+            );
+            binding.args.push(position.to_string());
+        }
         let mut channel = Session::start(&binding.program, &binding.args)?;
         let until = (Instant::now() + Duration::from_secs(8)).min(budget.started + duration);
         if let Some(rt) = &plan.runtime {

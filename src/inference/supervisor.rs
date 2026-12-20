@@ -20,12 +20,16 @@ use wire::commands::canonical;
 #[serde(deny_unknown_fields)]
 pub struct Allocation {
     pub(super) parent: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) team: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) runtime: Option<crate::harness::Runtime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workload_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) instance_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) guest_position: Option<u32>,
     installation: String,
     generation: String,
     pub(super) run: String,
@@ -125,8 +129,10 @@ impl Allocation {
         let tool = r.definition.pins.tool.clone();
         Ok(Self {
             parent: parent.into(),
+            team: crate::organization::assigned(db, parent)?,
             runtime,
             workload_sha: r.definition.pins.workload_sha.clone(),
+            guest_position: crate::admission::guest_position(db, &r.definition, parent)?,
             instance_sha: db.query_row(
                 "SELECT instance_sha FROM admissions WHERE operation=?",
                 [parent],
@@ -700,9 +706,11 @@ mod tests {
         let now = governance::now()?;
         let plan = Allocation {
             parent: crate::id(),
+            team: false,
             runtime: None,
             workload_sha: None,
             instance_sha: None,
+            guest_position: None,
             installation: crate::id(),
             generation: "1".into(),
             run: crate::id(),

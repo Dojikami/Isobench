@@ -17,6 +17,70 @@ def call(seq, action, body, **extra):
     return result["result"]
 
 
+def collaborate(mode, query):
+    import hashlib
+    # Only this synthetic guest exposes the position in its directory name.
+    # No identity is sent by the runtime. Authorization uses the parent pipe.
+    lead = Path.cwd().parent.name.startswith("guest-1")
+    peer = "beta" if lead else "alpha"
+    seq = 1
+
+    def team(action, key, **fields):
+        nonlocal seq
+        seq += 1
+        body = dict(action=action, key=key, peer=peer, **fields)
+        return json.loads(call(seq, "tool", "team/1 " + json.dumps(body)))
+
+    if mode == "team-cycle":
+        team("wait", "missing", timeout_ms=15000)
+        raise AssertionError("unexpected cycle delivery")
+    if mode == "team-timeout":
+        team("wait", "missing", timeout_ms=500)
+        raise AssertionError("unexpected delivery")
+    if mode in ("team-control", "team-failure"):
+        if lead:
+            team("wait", "missing", timeout_ms=15000)
+            raise AssertionError("unexpected delivery")
+        Path("held").touch()
+        deadline = time.monotonic() + 9
+        while not Path("release").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        if mode == "team-failure":
+            sys.exit(42)
+        return seq + 1
+    if mode == "team-spoof":
+        team("send", "request", actor="reviewer", text=query)
+        raise AssertionError("unexpected authority")
+
+    def send_text(key, text):
+        receipt = team("send", key, text=text)
+        assert receipt["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+        assert receipt["key"] == key
+
+    def wait(key):
+        message = team("wait", key, timeout_ms=15000)
+        assert message["from"] == peer and message["key"] == key
+        assert message["sha256"] == hashlib.sha256(message["text"].encode()).hexdigest()
+        return message["text"]
+
+    if mode == "team-overwrite":
+        send_text("request", query)
+        send_text("request", "replacement")
+        raise AssertionError("overwrote an immutable handoff")
+
+    if lead:
+        assert team("ready", "answer")["ready"] is False
+        send_text("request", query)
+        result = wait("answer")
+        assert result == "checked:" + query
+    else:
+        request = wait("request")
+        assert request == query
+        send_text("answer", "checked:" + request)
+    return seq + 1
+
+
 def native_query(mode, instructions):
     fn = dict(name="query", description="Return development rows", parameters=dict(
         type="object", properties=dict(sql=dict(type="string")), required=["sql"],
@@ -65,7 +129,8 @@ if mode == "replay":
     call(1, "inference", start["instructions"])
 if mode == "repeat":
     query = call(2, "inference", start["instructions"])
-rows = json.loads(call(3 if mode == "repeat" else 2, "tool", query))["rows"]
+ordinal = collaborate(mode, query) if mode.startswith("team-") else (3 if mode == "repeat" else 2)
+rows = json.loads(call(ordinal, "tool", query))["rows"]
 if mode == "overspend":
     call(3, "tool", query)
 send(schema="agent.progress/1", phase="editing")

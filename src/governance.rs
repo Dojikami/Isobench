@@ -7,7 +7,7 @@ use crate::{
     storage::{Store, id},
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use assignment::{index, issue};
+pub use assignment::{fence, index, issue};
 pub use management::Cli;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

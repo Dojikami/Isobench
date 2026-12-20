@@ -101,7 +101,7 @@ pub fn transition(
     r: &Record,
     caller: &str,
     executor_ceased: bool,
-    session: Option<&crate::harness::Runtime>,
+    installation: Option<&crate::installation::Installation>,
 ) -> Result<()> {
     let Some(mut w) = work(tx, &r.run)? else {
         return Ok(());
@@ -178,7 +178,7 @@ pub fn transition(
             "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
             params![op, r.run],
         )?;
-        crate::admission::issue(tx, r, op, instance, session)?;
+        crate::admission::issue(tx, r, op, instance, installation)?;
         if role == Role::Executor
             && r.definition.pins.tool.is_none()
             && let Some(pin) = &r.definition.pins.inference
@@ -266,6 +266,7 @@ pub fn transition(
             "operation_closed"
         );
         if delegated {
+            crate::organization::finish(tx, op, reason)?;
             crate::inference::agent::finish_assignment(tx, op, resolved, reason)?;
         } else {
             tx.execute("UPDATE assignments SET state=?,revision=revision+1,reason=? WHERE id=(SELECT assignment FROM operations WHERE id=?)",params![assignment,reason,op])?;
@@ -569,13 +570,7 @@ pub fn permit_next(
         "pending" => {
             installation.instance(&store.db, &run)?;
             let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
-            crate::inference::precheck(
-                store,
-                &d,
-                e.as_str(),
-                work.work.as_str(),
-                installation.session.as_ref(),
-            )?;
+            crate::inference::precheck(store, &d, e.as_str(), work.work.as_str(), &installation)?;
         }
         "running"
             if store.db.query_row(
@@ -671,13 +666,7 @@ fn step(
         }
         store.permit("execute", e.as_str())?;
         install.instance(&store.db, &run)?;
-        crate::inference::precheck(
-            store,
-            &d,
-            e.as_str(),
-            w.work.as_str(),
-            install.session.as_ref(),
-        )?;
+        crate::inference::precheck(store, &d, e.as_str(), w.work.as_str(), install)?;
     }
     if !store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)",
@@ -858,7 +847,11 @@ mod tests {
             "command_id":"e".repeat(32), "request":{"schema":"evaluation.cancel/1",
               "experiment":experiment,"evaluation":evaluation}
         }))?)?;
-        let (receipt, fresh) = super::super::accept(store, None, &command, &sha)?;
+        let Acceptance::Done(receipt, fresh) =
+            super::super::accept(store, None, &command, &sha, None)?
+        else {
+            bail!("unexpected observer")
+        };
         assert_eq!(receipt["references"]["state"], "cancelled");
         Ok(fresh)
     }
@@ -1208,7 +1201,7 @@ mod tests {
             |row| row.get::<_, bool>(0),
         )?);
         tx.commit()?;
-        let err = crate::inference::reconcile(&store, e.as_str(), &op, dir.path())
+        let err = crate::inference::reconcile(&store, e.as_str(), &op, dir.path(), None)
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "execution_evidence_unavailable");
@@ -1265,7 +1258,7 @@ mod tests {
         )?);
         store.history.commit(tx, "fixture.preparation")?;
         // Still eligible for status lookup, though this fixture has no observer.
-        let err = crate::inference::reconcile(&store, e.as_str(), &op, dir.path())
+        let err = crate::inference::reconcile(&store, e.as_str(), &op, dir.path(), None)
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "execution_evidence_unavailable");

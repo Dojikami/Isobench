@@ -275,7 +275,11 @@ class Historical(Fixture):
         self.cmd = [test_inference.BIN, *self.offline[1:]]
         self.assertEqual(self.action("measurement", self.cut, "--replay"), old)
         self.query(error="stale or unavailable")
+        self.apply("metric", metric=self.definition(2), error="schema 1700 requires integrity --upgrade")
         self.assertEqual(self.cli("integrity"), checkpoint)
+        self.cli("integrity", "--upgrade")
+        self.assertEqual(self.action("measurement", self.cut, "--replay"), old)
+        self.query(error="stale or unavailable")
         fresh = self.compute(2)
         self.assertEqual(fresh["output"]["schema"], "operating-range/2")
         self.assertEqual(self.query()["point"]["reliability"]["dispatched"], 1)

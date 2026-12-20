@@ -98,10 +98,26 @@ pub struct Evidence {
     elapsed_us: Option<i64>,
 }
 
-pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) -> Result<Evidence> {
-    // The writer excludes new launches. A concurrent supervisor awaiting
-    // its cancelled client must finish cleanup before we inspect status.
+pub enum Resolution {
+    Ready(Box<Evidence>),
+    Observing(std::thread::JoinHandle<Result<Value>>),
+}
+
+pub fn reconcile(
+    store: &Store,
+    e: &str,
+    op: &str,
+    profile: &std::path::Path,
+    observed: Option<Result<Value>>,
+) -> Result<Resolution> {
+    // Offline reconciliation excludes launches. The resident controller
+    // checks the specific run before and after a concurrent observation.
     let _guard = supervisor_lock(store)?;
+    ensure!(
+        !store.runtime.as_ref().is_some_and(|rt| rt.observing),
+        "controller_busy"
+    );
+    let busy = store.runtime.as_ref().is_some_and(|rt| !rt.live.is_empty());
     let parent = store
         .db
         .query_row(
@@ -132,14 +148,13 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
         )
         .optional()?;
     if let Some((run, assignment, request, revision, state, instance)) = parent {
+        ensure!(!store.running(&run), "inference_in_progress");
         let record = store.load(&run)?;
         let pins = &record.definition.pins;
         ensure!(
             pins.observer_sha.is_some(),
             "execution_evidence_unavailable"
         );
-        let mut observer = Installation::status_channel(profile, pins, false)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
         // Assessor/checker assignments have no guest, even on a workspace run.
         let workspace = instance.is_some() && pins.session_sha.is_some();
         let (status, ceased) = if workspace {
@@ -152,8 +167,28 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
         if let Some(id) = &instance {
             query["instance_sha"] = json!(id);
         }
-        observer.send(&query, deadline)?;
-        let value = observer.receive(deadline, || Ok(()))?;
+        // The pinned observer can spend seconds reading retirement evidence.
+        // Give it only immutable inputs. Keep all checks, including the
+        // second ownership and authority check, on the same controller.
+        let value = if let Some(result) = observed {
+            result?
+        } else {
+            let profile = profile.to_owned();
+            let deployed = pins.clone();
+            let observer = move || {
+                let mut channel = Installation::status_channel(&profile, &deployed, false)?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                channel.send(&query, deadline)?;
+                channel.receive(deadline, || Ok(()))
+            };
+            if busy {
+                ensure!(workspace, "inference_in_progress");
+                return Ok(Resolution::Observing(
+                    std::thread::Builder::new().spawn(observer)?,
+                ));
+            }
+            observer()?
+        };
         ensure!(
             value["schema"] != "execution.unknown/1" && value["schema"] != "execution.unknown/2",
             "execution_evidence_unavailable"
@@ -203,14 +238,22 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
                 _ => anyhow::bail!("retirement_mismatch"),
             }
         }
-        return Ok(Evidence {
+        return Ok(Resolution::Ready(Box::new(Evidence {
             report: Effect::Execution(fact, permit),
             digest,
             revision,
             finish: None,
             elapsed_us: None,
-        });
+        })));
     }
+    ensure!(observed.is_none(), "reconciliation_unavailable");
+    ensure!(!busy, "inference_in_progress");
+    service(store, e, op, profile)
+        .map(Box::new)
+        .map(Resolution::Ready)
+}
+
+fn service(store: &Store, e: &str, op: &str, profile: &std::path::Path) -> Result<Evidence> {
     let (run, offer, parameters, revision, adapter, tool) = store
         .db
         .query_row(

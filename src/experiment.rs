@@ -540,15 +540,21 @@ pub fn get(
     bail!("receipt_missing")
 }
 
+enum Acceptance {
+    Done(Value, bool),
+    Observing(std::thread::JoinHandle<Result<Value>>),
+}
+
 fn accept(
     store: &mut Store,
     profile: Option<&Path>,
     cmd: &Command,
     sha: &str,
-) -> Result<(Value, bool)> {
+    observed: Option<Result<Value>>,
+) -> Result<Acceptance> {
     let owner = store.history.owner().to_owned();
     if let Some(v) = receipt(&store.db, &store.history, &cmd.command_id, Some(sha))? {
-        return Ok((v, false));
+        return Ok(Acceptance::Done(v, false));
     }
     let (action, scope) = match &cmd.request {
         Action::Analyze { experiment, .. } => ("analyze", experiment.as_str()),
@@ -637,12 +643,18 @@ fn accept(
             operation,
         } => {
             store.permit("read", scope)?;
-            effect = Some(crate::inference::reconcile(
+            match crate::inference::reconcile(
                 store,
                 experiment.as_str(),
                 operation.as_str(),
                 profile.context("installation_required")?,
-            )?);
+                observed,
+            )? {
+                crate::inference::Resolution::Ready(evidence) => effect = Some(*evidence),
+                crate::inference::Resolution::Observing(job) => {
+                    return Ok(Acceptance::Observing(job));
+                }
+            }
             None
         }
         Action::CancelEvaluation {
@@ -755,7 +767,7 @@ fn accept(
             cmd.command_id.as_str()
         ),
     )?;
-    Ok((result, true))
+    Ok(Acceptance::Done(result, true))
 }
 
 fn deliver(
@@ -781,8 +793,61 @@ fn deliver(
             &json!({"command_id":cmd.command_id,"fingerprint":sha}),
         )?;
     }
-    let (result, new) = match accept(store, profile, &cmd, sha) {
-        Ok(v) => v,
+    decide(store, profile, cmd, sha, None)
+}
+
+pub(crate) struct Observation {
+    job: std::thread::JoinHandle<Result<Value>>,
+    profile: PathBuf,
+    command: Command,
+    sha: String,
+}
+
+impl Observation {
+    pub async fn finish(self, writer: &crate::runtime::Writer<'_>) -> Result<Value> {
+        let result = crate::runtime::wait(self.job, || Ok(())).await;
+        let mut store = writer.borrow_mut();
+        store
+            .runtime
+            .as_mut()
+            .context("missing controller")?
+            .observing = false;
+        // A restriction or a concurrent receipt can supersede the request.
+        // Re-evaluate before accepting the result or committing any release.
+        decide(
+            &mut store,
+            Some(&self.profile),
+            self.command,
+            &self.sha,
+            Some(result),
+        )
+    }
+}
+
+fn decide(
+    store: &mut Store,
+    profile: Option<&Path>,
+    cmd: Command,
+    sha: &str,
+    observed: Option<Result<Value>>,
+) -> Result<Value> {
+    let (result, new) = match accept(store, profile, &cmd, sha, observed) {
+        Ok(Acceptance::Done(result, new)) => (result, new),
+        Ok(Acceptance::Observing(job)) => {
+            let rt = store.runtime.as_mut().context("missing controller")?;
+            ensure!(rt.launch.is_none() && !rt.observing, "controller_busy");
+            rt.launch = Some(crate::runtime::Launch::Observe(
+                store.history.actor().into(),
+                Box::new(Observation {
+                    job,
+                    profile: profile.context("installation_required")?.to_owned(),
+                    command: cmd,
+                    sha: sha.to_owned(),
+                }),
+            ));
+            rt.observing = true;
+            return Ok(Value::Null);
+        }
         Err(err) => {
             if !err.to_string().starts_with("outcome_unknown") {
                 crate::governance::denial(
@@ -825,7 +890,7 @@ fn deliver(
         };
         if let Some(rt) = &mut store.runtime {
             ensure!(rt.launch.is_none(), "resume in progress");
-            rt.launch = Some(launch);
+            rt.launch = Some(crate::runtime::Launch::Resume(Box::new(launch)));
         } else {
             crate::runtime::offline(launch.run(&std::cell::RefCell::new(store)))?;
         }

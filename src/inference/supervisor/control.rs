@@ -2,7 +2,24 @@
 //! installation pin is checked against independent protected storage. An
 //! ownership digest binds every subsequent message to this one offer.
 use super::*;
+use crate::harness::Coordination;
 use std::{cell::Cell, sync::OnceLock};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamCall {
+    operation: String,
+    seq: u32,
+    request: Coordination,
+    until_ms: u64,
+}
+
+fn wall_ms() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -216,28 +233,79 @@ impl<'a> Lease<'a> {
         if self.since.get().elapsed() < Duration::from_millis(400) {
             return Ok(());
         }
+        self.renew(None, self.end)?;
+        Ok(())
+    }
+
+    // A team call travels on the assignment's protected control pipe. It
+    // requires a fresh round even if the last ordinary renewal was recent.
+    pub fn coordinate(
+        &self,
+        operation: &str,
+        seq: u32,
+        request: &Coordination,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
+        self.fast()?;
+        let now = wall_ms()?;
+        let left = self
+            .remaining()
+            .min(deadline.saturating_duration_since(Instant::now()));
+        let until = now + left.as_millis() as u64;
+        ensure!(until > now, supervision::Deadline);
+        let team = json!({"operation":operation,"seq":seq,"request":request,"until_ms":until});
+        self.renew(Some(team), deadline)
+    }
+
+    fn renew(&self, team: Option<Value>, deadline: Instant) -> Result<Option<String>> {
         self.fenced.set(true);
         let start = Instant::now();
-        let request = json!({"schema":"supervision.status/1","owner":self.owner,"revision":self.revision,
+        let mut request = json!({"schema":"supervision.status/1","owner":self.owner,"revision":self.revision,
             "round":self.round.get()+1,"challenge":crate::id()});
+        if let Some(call) = team {
+            request["team"] = call;
+        }
         {
             let mut out = io::stdout().lock();
             serde_json::to_writer(&mut out, &request)?;
             out.write_all(b"\n")?;
             out.flush()?;
         }
-        let reply = self.input.recv_timeout(self.remaining())?;
+        let mut reply = self.input.recv_timeout(
+            self.remaining()
+                .min(deadline.saturating_duration_since(Instant::now())),
+        )?;
+        let result = if request.get("team").is_some() {
+            let result = reply
+                .as_object_mut()
+                .and_then(|obj| obj.remove("result"))
+                .context("missing team decision")?;
+            let text: Option<String> = serde_json::from_value(result)?;
+            ensure!(
+                text.as_ref().is_none_or(
+                    |s| s.len() <= 32768 && crate::preservation::permitted(s.as_bytes())
+                ),
+                "invalid team result"
+            );
+            text
+        } else {
+            None
+        };
         let mut expected = request;
         expected["schema"] = json!("supervision.renew/1");
         ensure!(
-            reply == expected && !self.remaining().is_zero() && governance::now()? < self.expiry,
+            reply == expected
+                && !self.remaining().is_zero()
+                && Instant::now() < deadline
+                && governance::now()? < self.expiry,
             "lost renewal"
         );
         self.watchdog.send(Some(start))?;
         self.since.set(start);
         self.round.set(self.round.get() + 1);
         self.fenced.set(false);
-        self.fast()
+        self.fast()?;
+        Ok(result)
     }
     pub fn progress(&self) -> Value {
         json!({"owner":self.owner,"revision":self.revision,"renewals":self.round.get(),"expires":self.expiry})
@@ -266,26 +334,65 @@ impl Link {
     pub fn respond(
         &mut self,
         session: &mut Session,
-        mut value: Value,
+        value: Value,
         deadline: Instant,
+        resident: Option<(&mut Store, &str)>,
     ) -> Result<Option<Value>> {
         if value["schema"] != "supervision.status/1" {
             return Ok(Some(value));
         }
-        ensure!(
-            value["owner"] == self.owner
-                && value["revision"] == self.revision
-                && value["round"] == self.round + 1
-                && value["challenge"].as_str().is_some_and(crate::valid_id),
-            "stale status"
-        );
-        value["schema"] = json!("supervision.renew/1");
-        self.round += 1;
+        let revision = self.revision;
+        let reply = self.renewal(value, |call| {
+            let (store, parent) = resident.context("team requires resident controller")?;
+            ensure!(Instant::now() < deadline, supervision::Deadline);
+            crate::organization::coordinate(
+                store,
+                parent,
+                revision,
+                &call.operation,
+                call.seq,
+                &call.request,
+                call.until_ms,
+            )
+        })?;
         session.send(
-            &value,
+            &reply,
             deadline.min(Instant::now() + Duration::from_millis(100)),
         )?;
         Ok(None)
+    }
+    fn renewal(
+        &mut self,
+        mut value: Value,
+        decide: impl FnOnce(TeamCall) -> Result<Option<String>>,
+    ) -> Result<Value> {
+        ensure!(
+            !self.stopped
+                && value["schema"] == "supervision.status/1"
+                && value["owner"] == self.owner
+                && value["revision"] == self.revision
+                && value["round"] == self.round + 1
+                && value["challenge"].as_str().is_some_and(crate::valid_id)
+                && value
+                    .as_object()
+                    .is_some_and(|m| m.len() == 5 + usize::from(m.contains_key("team"))),
+            "stale status"
+        );
+        if let Some(team) = value.get("team") {
+            let call: TeamCall = serde_json::from_value(team.clone())?;
+            call.request.validate()?;
+            let remaining = call.until_ms.saturating_sub(wall_ms()?);
+            ensure!(
+                crate::valid_id(&call.operation)
+                    && (1..=64).contains(&call.seq)
+                    && (1..=LEASE.as_millis() as u64).contains(&remaining),
+                "invalid team call"
+            );
+            value["result"] = json!(decide(call)?);
+        }
+        value["schema"] = json!("supervision.renew/1");
+        self.round += 1;
+        Ok(value)
     }
     pub fn stop(&mut self, session: &mut Session) {
         if std::mem::replace(&mut self.stopped, true) {
@@ -363,6 +470,57 @@ mod tests {
                 assert!(elapsed >= budget && elapsed < budget + Duration::from_secs(1));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_fresh_team_rounds_can_request_a_decision() -> Result<()> {
+        let mut link = Link {
+            owner: hash(b"owner"),
+            revision: 3,
+            round: 0,
+            stopped: false,
+        };
+        let mut status = json!({"schema":"supervision.status/1","owner":link.owner,
+            "revision":3,"challenge":crate::id(),"round":1,
+            "team":{"operation":crate::id(),"seq":1,"until_ms":wall_ms()?+1400,
+                "request":{"action":"wait","peer":"beta","key":"reply","timeout_ms":5000}}});
+        let refuse = |_| -> Result<Option<String>> { panic!("unexpected dispatch") };
+        for (key, val) in [
+            ("owner", json!(hash(b"other"))),
+            ("revision", json!(4)),
+            ("round", json!(2)),
+            ("result", json!("forged")),
+        ] {
+            let mut wrong = status.clone();
+            wrong[key] = val;
+            assert!(link.renewal(wrong, refuse).is_err());
+        }
+        for (key, val) in [
+            ("until_ms", json!(wall_ms()?)),
+            ("operation", json!("fake")),
+            ("seq", json!(65)),
+            ("actor", json!("beta")),
+        ] {
+            let mut wrong = status.clone();
+            wrong["team"][key] = val;
+            assert!(link.renewal(wrong, refuse).is_err());
+        }
+        let pending = link.renewal(status.clone(), |call| {
+            assert_eq!(call.operation, status["team"]["operation"]);
+            Ok(None)
+        })?;
+        assert_eq!(pending.get("result"), Some(&Value::Null));
+        assert!(link.renewal(status.clone(), refuse).is_err());
+        status["round"] = json!(2);
+        status["challenge"] = json!(crate::id());
+        let reply = link.renewal(status.clone(), |_| Ok(Some("answer".into())))?;
+        assert_eq!(reply["result"], "answer");
+        assert_eq!(reply["team"], status["team"]);
+        assert_eq!(reply["challenge"], status["challenge"]);
+        link.stopped = true;
+        status["round"] = json!(3);
+        assert!(link.renewal(status, refuse).is_err());
         Ok(())
     }
 

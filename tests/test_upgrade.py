@@ -11,6 +11,7 @@ from unittest.mock import patch
 import test_inference
 from test_agent import AgentFixture
 from test_inference import ServiceFixture
+from test_workspace_retirement import Custody
 
 
 class Upgrade:
@@ -40,7 +41,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1700,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2000,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT subject,target FROM grants WHERE action='analyze'").fetchall(),
                              [("local", "*")])
@@ -124,6 +125,62 @@ class M10InferenceUpgrade(FromAdmission, InferenceUpgrade):
 
 class M10ToolUpgrade(FromAdmission, ToolUpgrade):
     pass
+
+
+class FromM192:
+    source = "ISOBENCH_M192"
+    version = "isobench 0.19.3"
+
+    def upgrade(self):
+        def records(db):
+            return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                    for table in ("actors", "grants", "assignments", "assignment_authority",
+                                  "operations", "admissions", "reservations", "balances", "charges", "receipts")}
+
+        store = self.home / "controller.sqlite"
+        with closing(sqlite3.connect(store)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1700,))
+            prior = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
+            retained = records(db)
+        view = super().upgrade()
+        with closing(sqlite3.connect(store)) as db:
+            history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
+            self.assertEqual(history[:-1], prior)
+            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1700 2000")
+            self.assertEqual(records(db), retained)
+            for table in ("teams", "seats", "exchanges"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
+        return view
+
+
+class M192InferenceUpgrade(FromM192, InferenceUpgrade):
+    pass
+
+
+class M192ToolUpgrade(FromM192, ToolUpgrade):
+    pass
+
+
+class M192GuestUpgrade(FromM192, Upgrade, Custody):
+    def test_held_guest_requires_original_retirement_before_upgrade(self):
+        self.execute(self.run_id, "1"*64)
+        self.preserve()
+        checkpoint = self.cli("integrity")
+        self.stop()
+        resident = self.cmd
+        self.cmd = [test_inference.BIN, *self.offline[1:]]
+        self.cli("integrity", "--upgrade", error="reconcile with the pinned controller")
+        self.assertEqual(self.cli("integrity"), checkpoint)
+        self.cmd = resident
+        self.serve()
+        self.refused(self.fact, "retirement_mismatch")
+        self.release()
+        retired = self.show()
+        self.stop()
+        self.cmd = self.offline.copy()
+        view = self.upgrade()
+        for field in ("reservations", "execution_evidence"):
+            self.assertEqual(view[field], retired[field])
 
 
 class FromVT3:
@@ -367,7 +424,7 @@ class CompletionUpgrade(Upgrade, ServiceFixture):
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
             history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             self.assertEqual(history[:-1], prior)
-            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 1700")
+            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 2000")
             for table in ("replications", "analysis_revisions", "analysis_inputs"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
         checkpoint = self.cli("integrity")

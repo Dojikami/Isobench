@@ -23,32 +23,31 @@ mod native;
 mod reconciliation;
 mod stream;
 pub mod supervisor;
-pub use reconciliation::{Conflict, Evidence, reconcile};
+pub use reconciliation::{Conflict, Evidence, Resolution, reconcile};
 
 pub fn precheck(
     store: &Store,
     d: &crate::record::Definition,
     e: &str,
     a: &str,
-    session: Option<&crate::harness::Runtime>,
+    installation: &Installation,
 ) -> Result<()> {
     if let Some(pin) = &d.pins.inference {
         if let Some(tool) = &d.pins.tool {
-            ensure!(
-                store.db.query_row(
-                    "SELECT kind='agent' FROM actors WHERE id=?",
-                    [store.history.actor()],
-                    |r| r.get::<_, bool>(0)
-                )?,
-                "agent_actor_required"
-            );
+            crate::organization::precheck(store, a)?;
             store.permit("tool", &tool.destination)?;
         }
         store.permit("inference", &pin.destination)?;
     }
-    if let Err(err) =
-        crate::admission::precheck(&store.db, d, e, a, store.history.actor(), false, session)
-    {
+    if let Err(err) = crate::admission::precheck(
+        &store.db,
+        d,
+        e,
+        a,
+        store.history.actor(),
+        false,
+        Some(installation),
+    ) {
         governance::denial(&store.history, "admission", &err.to_string())?;
         return Err(err);
     }
@@ -245,7 +244,7 @@ async fn receive(
                     })?;
                     ensure!(allowed(db, op, activated)?, "authority lost");
                     if let Some(ref mut lease) = link {
-                        if let Some(value) = lease.respond(session, reply, deadline)? {
+                        if let Some(value) = lease.respond(session, reply, deadline, None)? {
                             return Ok(value);
                         }
                     } else {
@@ -276,7 +275,12 @@ async fn poll_supervisor(
         ensure!(Instant::now() < deadline, supervision::Deadline);
         if let Some(reply) = session.poll()? {
             if let Some(ref mut lease) = link {
-                if let Some(value) = lease.respond(session, reply, deadline)? {
+                if let Some(value) = lease.respond(
+                    session,
+                    reply,
+                    deadline,
+                    Some((&mut writer.borrow_mut(), op)),
+                )? {
                     return Ok(value);
                 }
             } else {

@@ -65,6 +65,9 @@ pub fn issue(
     )?
     .require()?;
     if let Some((_, _, assignment)) = linked {
+        if role == Role::Executor {
+            crate::organization::bind(db, run, operation, h.actor())?;
+        }
         index(db, h, &assignment, &d)?;
         let mut services=db.prepare("SELECT kind,resource FROM reservations WHERE operation=? AND kind IN ('inference','tool')")?;
         let mut rows = services.query([operation])?;
@@ -74,8 +77,8 @@ pub fn issue(
             if action == "tool" {
                 ensure!(
                     db.query_row(
-                        "SELECT kind='agent' FROM actors WHERE id=?",
-                        [h.actor()],
+                        "SELECT kind='agent' OR EXISTS(SELECT 1 FROM seats WHERE parent=?2 AND principal=?1) FROM actors WHERE id=?1",
+                        params![h.actor(),operation],
                         |r| r.get::<_, bool>(0)
                     )?,
                     "agent_actor_required"
@@ -194,15 +197,20 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
             || d.expires()
                 .is_some_and(|end| previous_expiry.is_none_or(|old| end < old))
         {
-            crate::inference::agent::restrict(db, h, id)?;
-            db.execute("UPDATE assignments SET state='closing',reason='authority_lost',revision=revision+1 WHERE id=? AND state='active'", [id])?;
-            db.execute(
-                "UPDATE assignments SET reason='authority_lost' WHERE id=? AND state='issued'",
-                [id],
-            )?;
+            fence(db, h, id)?;
         }
     }
     Ok(rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len())
+}
+
+pub fn fence(db: &Connection, h: &History, id: &str) -> Result<()> {
+    crate::inference::agent::restrict(db, h, id)?;
+    db.execute("UPDATE assignments SET state='closing',reason='authority_lost',revision=revision+1 WHERE id=? AND state='active'", [id])?;
+    db.execute(
+        "UPDATE assignments SET reason='authority_lost' WHERE id=? AND state='issued'",
+        [id],
+    )?;
+    Ok(())
 }
 
 pub fn affected(

@@ -9,6 +9,7 @@ mod identity;
 mod inference;
 mod installation;
 mod integrity;
+mod organization;
 mod planning;
 mod portable;
 mod preservation;
@@ -122,7 +123,7 @@ enum Command {
         /// Finish only a verified pending publication under the installation writer lock.
         #[arg(long, conflicts_with = "snapshot")]
         finish_publication: bool,
-        /// Upgrade a verified, idle installation through schema 1401 to 1700 in place.
+        /// Upgrade a verified, idle installation through schema 1700 to 2000 in place.
         #[arg(long, conflicts_with_all=["snapshot","finish_publication"])]
         upgrade: bool,
         /// Close one verified uncommitted intent by its independently checked digest.
@@ -283,7 +284,7 @@ async fn drive(
                 operation: operation.clone(),
                 request_sha: digest(&req)?,
             },
-            installation.session.as_ref(),
+            Some(installation),
             None,
         )?;
         let exchange = writer
@@ -721,6 +722,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             let target = db.run_scope(&run)?;
             db.permit("read", &target)?;
             db.permit_copy("export", &target, &dir)?;
+            ensure!(!db.running(&run), "inference_in_progress");
             experiment::execution::exportable(db, &run)?;
             let r = db.load(&run)?;
             ensure!(!r.verify()?.running(), "operation unresolved");

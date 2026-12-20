@@ -17,7 +17,7 @@ use wire::digest;
 pub(crate) mod locks;
 pub(crate) use locks::{Live, RecoveryLocks, home_path};
 
-const SCHEMA: i64 = 1700;
+const SCHEMA: i64 = 2000;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -113,8 +113,11 @@ fn migrate(db: &Connection) -> Result<()> {
     if from < 1401 {
         db.execute_batch(include_str!("measurement_revision.sql"))?;
     }
-    db.execute_batch(include_str!("replication.sql"))?;
-    db.execute_batch(include_str!("analysis.sql"))?;
+    if from < 1700 {
+        db.execute_batch(include_str!("replication.sql"))?;
+        db.execute_batch(include_str!("analysis.sql"))?;
+    }
+    db.execute_batch(include_str!("organization.sql"))?;
     // Only the installation owner receives newly introduced actions.
     // Fresh installations receive all grants from governance::bootstrap.
     if db.query_row(
@@ -143,7 +146,7 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
     ensure!(
         matches!(
             v,
-            0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400 | 1401 | SCHEMA
+            0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400 | 1401 | 1700 | SCHEMA
         ),
         "incompatible controller schema"
     );
@@ -165,6 +168,9 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
         ("replications", v >= 1700),
         ("analysis_revisions", v >= 1700),
         ("analysis_inputs", v >= 1700),
+        ("teams", v >= 2000),
+        ("seats", v >= 2000),
+        ("exchanges", v >= 2000),
         ("measurement_dependencies", v >= 1700),
         ("held_position", v >= 1000),
         ("supervisor_checkpoints", v >= 907),
@@ -239,7 +245,14 @@ fn require_idle_for_upgrade(db: &Connection, version: i64) -> Result<()> {
                        WHERE a.state IN ('pending','running','finalizing'))"
             )?
             && (version < 1200
-                || !exists("SELECT EXISTS(SELECT 1 FROM publications WHERE state='pending')")?),
+                || !exists("SELECT EXISTS(SELECT 1 FROM publications WHERE state='pending')")?)
+            // Retirement evidence is bound to the original executable even
+            // after a workload completes. Preserve its ability to reconcile.
+            && (version < 1700
+                || !exists(
+                    "SELECT EXISTS(SELECT 1 FROM reservations
+                     WHERE kind='guest' AND released_by IS NULL)"
+                )?),
         "reconcile with the pinned controller first"
     );
     Ok(())
@@ -821,7 +834,7 @@ impl Store {
         &mut self,
         record: &mut Record,
         event: Event,
-        session: Option<&crate::harness::Runtime>,
+        installation: Option<&crate::installation::Installation>,
         report: Option<(&str, crate::inference::supervisor::Checkpoint)>,
     ) -> Result<()> {
         let prepared = self.prepare_event(record, event)?;
@@ -829,7 +842,7 @@ impl Store {
         if let Some((op, head)) = report {
             head.commit(&tx, op)?;
         }
-        Self::stage(&tx, &self.history, record, prepared, session)?;
+        Self::stage(&tx, &self.history, record, prepared, installation)?;
         self.history.commit(tx, "run.transition")
     }
     pub fn prepare_event(&self, record: &mut Record, mut event: Event) -> Result<PreparedEvent> {
@@ -877,7 +890,7 @@ impl Store {
         history: &History,
         record: &Record,
         prepared: PreparedEvent,
-        session: Option<&crate::harness::Runtime>,
+        installation: Option<&crate::installation::Installation>,
     ) -> Result<()> {
         let PreparedEvent {
             prev,
@@ -891,7 +904,13 @@ impl Store {
         } else {
             false
         };
-        crate::experiment::execution::transition(tx, record, history.actor(), ceased, session)?;
+        crate::experiment::execution::transition(
+            tx,
+            record,
+            history.actor(),
+            ceased,
+            installation,
+        )?;
         if let Some(Event::Start {
             role,
             operation,

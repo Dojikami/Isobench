@@ -34,8 +34,31 @@ pub struct Runtime {
     queue: Receiver<Job>,
     pub supervisors: Vec<supervision::adapter::Session>,
     pub live: BTreeSet<String>,
-    pub launch: Option<Resume>,
-    pending: Option<(Resume, Value, SyncSender<Reply>, bool)>,
+    pub launch: Option<Launch>,
+    pub observing: bool,
+    pending: Option<(Launch, Value, SyncSender<Reply>, bool)>,
+}
+
+pub enum Launch {
+    Resume(Box<Resume>),
+    Observe(String, Box<experiment::Observation>),
+}
+impl Launch {
+    fn actor(&self) -> String {
+        match self {
+            Self::Resume(r) => r.actor.clone(),
+            Self::Observe(actor, _) => actor.clone(),
+        }
+    }
+    async fn run(self, writer: &Writer<'_>, receipt: Value) -> Result<Value> {
+        match self {
+            Self::Resume(r) => {
+                r.run(writer).await?;
+                Ok(receipt)
+            }
+            Self::Observe(_, pending) => pending.finish(writer).await,
+        }
+    }
 }
 
 // A task borrows the writer only for a synchronous decision. There is no
@@ -81,9 +104,8 @@ impl Resume {
 }
 struct Task<'a> {
     actor: String,
-    future: Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+    future: Pin<Box<dyn Future<Output = Result<Value>> + 'a>>,
     send: SyncSender<Reply>,
-    receipt: Value,
     framed: bool,
 }
 const TICK: Duration = Duration::from_millis(4);
@@ -322,6 +344,7 @@ impl Store {
                     cli.action,
                     Command::Experiment {
                         action: experiment::Cli::Resume { .. }
+                            | experiment::Cli::Reconcile { .. }
                             | experiment::Cli::LoadStep { .. }
                             | experiment::Cli::Evaluate { .. }
                             | experiment::Cli::Ingest { .. }
@@ -333,6 +356,8 @@ impl Store {
                             | experiment::Cli::List,
                         ..
                     } | Command::Governance { .. }
+                        | Command::Export { .. }
+                        | Command::AuthorizeRetirement(_)
                         | Command::Receipt { .. }
                         | Command::Show { .. }
                         | Command::List
@@ -391,6 +416,7 @@ impl Store {
                         Ok((
                             wire::commands::Command {
                                 request: wire::commands::Action::Cancel { .. }
+                                    | wire::commands::Action::Reconcile { .. }
                                     | wire::commands::Action::CancelEvaluation { .. }
                                     | wire::commands::Action::Resume { .. }
                                     | wire::commands::Action::Evaluate { .. },
@@ -449,6 +475,7 @@ pub fn serve(root: &Path) -> Result<()> {
         supervisors: vec![],
         live: BTreeSet::new(),
         launch: None,
+        observing: false,
         pending: None,
     });
     thread::spawn(move || {
@@ -521,9 +548,8 @@ pub fn serve(root: &Path) -> Result<()> {
                 db.runtime.as_mut().unwrap().pending.take()
             {
                 tasks.push(Task {
-                    actor: launch.actor.clone(),
-                    future: Box::pin(launch.run(&writer)),
-                    receipt,
+                    actor: launch.actor(),
+                    future: Box::pin(launch.run(&writer, receipt)),
                     send,
                     framed,
                 });
@@ -547,7 +573,7 @@ pub fn serve(root: &Path) -> Result<()> {
             if let Poll::Ready(result) = ready {
                 let task = tasks.swap_remove(index);
                 let reply = match result {
-                    Ok(()) => Ok(task.receipt),
+                    Ok(value) => Ok(value),
                     Err(err) if task.framed => Ok(experiment::public_error(err)),
                     Err(err) => Err(format!("{err:#}")),
                 };

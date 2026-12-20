@@ -18,7 +18,7 @@ def inventory(root):
     return sha(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
 
 
-class Retirement(WorkspaceFixture):
+class Custody(WorkspaceFixture):
     def setUp(self):
         super().setUp()
         self.control = self.root / "authority"
@@ -79,20 +79,23 @@ class Retirement(WorkspaceFixture):
         for field in ("reservations", "execution_evidence", "balances", "operations"):
             self.assertEqual(current[field], self.before[field])
 
-    def release(self):
+    def release(self, busy=False):
         self.source.write_text(json.dumps(dict(self.fact, retirement=self.proof)))
         command = [*self.reconcile, "--command-id", self.fact["instance_sha"][:32]]
         receipt = self.cli(*command)
         self.assertEqual(receipt["references"]["retirement"], self.proof)
         self.assertEqual(receipt, self.cli(*command))
-        self.cli(*self.reconcile, error="reconciliation_unavailable")
+        self.cli(*self.reconcile, error="inference_in_progress" if busy else "reconciliation_unavailable")
         state = self.show()
         self.assertEqual(state["execution_evidence"][-1]["source_sha"], sha(self.source.read_bytes()))
         self.assertTrue(all(r["released_by"] for r in state["reservations"]))
         for field in ("charges", "balances", "agent_calls", "runs"):
             self.assertEqual(self.before[field], state[field])
-        self.cli("integrity")
+        if not busy:
+            self.cli("integrity")
 
+
+class Retirement(Custody):
     def test_independent_custody_and_cleanup(self):
         self.execute(self.run_id, "1"*64)
         self.preserve()

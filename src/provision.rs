@@ -80,6 +80,19 @@ impl Description {
         };
         if let Some(policy) = &pins.admission {
             capabilities.extend(policy.controls(pins));
+            if policy.guest.is_some() && pins.session_sha.is_some() {
+                capabilities.push(Capability {
+                    operation: pins.method.clone(),
+                    name: "isolation".into(),
+                    scope: "member".into(),
+                    conditions: [
+                        ("context".into(), "disposable-guest".into()),
+                        ("sharing".into(), "mediated-only".into()),
+                    ]
+                    .into(),
+                    control: None,
+                });
+            }
         }
         // Only the built-in, import-free executor has a closed set of exits.
         // An operator-supplied workload launcher can expose additional routes.
@@ -249,6 +262,9 @@ pub struct Qualification {
     pub expires: Option<i64>,
 }
 impl Qualification {
+    pub fn member_isolation(&self) -> bool {
+        self.capability.name == "isolation" && self.capability.scope == "member"
+    }
     pub fn check(&self, desc: &Description) -> Result<()> {
         ensure!(
             self.schema

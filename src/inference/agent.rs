@@ -348,6 +348,7 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
         params![parent,r.run,plan.count("requests"),plan.count("calls")],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     ensure!(
         plan.parent == *parent
+            && plan.team == crate::organization::assigned(tx, parent)?
             && plan.run == r.run
             && plan.workload_sha == r.definition.pins.workload_sha
             && plan
@@ -362,6 +363,7 @@ pub(crate) fn settle_batch(tx: &Connection, h: &History, r: &Record) -> Result<b
                     [parent],
                     |row| row.get::<_, Option<String>>(0)
                 )?
+            && plan.guest_position == crate::admission::guest_position(tx, &r.definition, parent)?
             && Some(&plan.chat) == r.definition.pins.inference.as_ref()
             && plan.tool == r.definition.pins.tool
             && plan.share == crate::admission::shares(tx, parent)?

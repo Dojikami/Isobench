@@ -38,21 +38,50 @@ struct Resource<'a> {
     capacity: u32,
     sharing: Option<String>,
 }
-impl Resource<'_> {
-    fn position(&self, db: &Connection) -> Result<u32> {
+impl<'a> Resource<'a> {
+    fn guest(d: &'a Definition) -> Result<Self> {
+        let pins = &d.pins;
+        let policy = pins.admission.as_ref();
+        let pool = policy.and_then(|p| p.guest.as_ref());
+        Ok(Self {
+            kind: "guest",
+            name: pool.map_or("active-vm", |p| p.physical.as_str()),
+            physical: pool.map(|p| p.physical.as_str()),
+            capacity: pool.map_or(1, |p| p.positions),
+            sharing: if let Some(p) = pool {
+                let envelope = wire::digest(&(
+                    "guest-pool/1",
+                    &d.controller,
+                    &pins.workload_sha,
+                    &pins.observer_sha,
+                    &pins.environment_sha,
+                    policy.and_then(|p| p.location.as_ref()),
+                ))?;
+                Some(format!("{}:{envelope}", p.sharing))
+            } else {
+                None
+            },
+        })
+    }
+
+    fn position(&self, db: &Connection, requested: Option<u32>) -> Result<u32> {
+        // A deployment has one guest inventory. A renamed or resized pool
+        // must still reconcile outstanding guests, including legacy holds.
         let mut held = db.prepare(
             "SELECT position,capacity,sharing,kind,physical FROM reservations
             WHERE released_by IS NULL AND (
-                (kind=?1 AND (resource IS NULL OR resource=?2))
-                OR (?3 IS NOT NULL AND kind IN ('inference','tool') AND
-                    (physical IN (?2,?3) OR resource IN (?2,?3) OR physical IS NULL)))
+                (kind=?1 AND (?1='guest' OR resource IS NULL OR resource=?2))
+                OR (?3 IS NOT NULL AND kind IN ('inference','tool','guest') AND
+                    (physical IN (?2,?3) OR resource IN (?2,?3) OR (kind<>'guest' AND physical IS NULL))))
             ORDER BY position",
         )?;
         let mut rows = held.query(params![self.kind, self.name, self.physical])?;
         let mut next = 1;
         while let Some(row) = rows.next()? {
+            let position = row.get::<_, u32>(0)?;
             ensure!(
-                self.sharing.is_some()
+                Some(position) != requested
+                    && self.sharing.is_some()
                     && row.get::<_, String>(3)? == self.kind
                     && row.get::<_, Option<String>>(4)?.as_deref() == self.physical
                     && row.get::<_, Option<String>>(2)? == self.sharing
@@ -60,17 +89,46 @@ impl Resource<'_> {
                 "{}_capacity_unavailable",
                 self.kind
             );
-            if row.get::<_, u32>(0)? == next {
+            if position == next {
                 next += 1;
             }
         }
-        ensure!(next <= self.capacity, "{}_capacity_unavailable", self.kind);
-        Ok(next)
+        let selected = requested.unwrap_or(next);
+        ensure!(
+            (1..=self.capacity).contains(&selected),
+            "{}_capacity_unavailable",
+            self.kind
+        );
+        Ok(selected)
     }
 }
 
+/// Reconstruct the selected physical position from authoritative reservations
+/// for both dispatch and journal import. Legacy launchers receive no new args.
+pub fn guest_position(db: &Connection, d: &Definition, op: &str) -> Result<Option<u32>> {
+    let guest = Resource::guest(d)?;
+    let Some(physical) = guest.physical else {
+        return Ok(None);
+    };
+    db.query_row(
+        "SELECT r.position FROM reservations r JOIN admissions a USING(operation)
+         WHERE r.operation=? AND r.kind='guest' AND r.resource=? AND r.physical=?
+         AND r.capacity=? AND r.sharing=? AND r.released_by IS NULL AND a.instance_sha IS NOT NULL",
+        params![op, guest.name, physical, guest.capacity, guest.sharing],
+        |r| r.get(0),
+    )
+    .map(Some)
+    .context("environment_instance_mismatch")
+}
+
 impl Admission<'_> {
-    fn resources(&self, db: &Connection, d: &Definition, op: Option<&str>) -> Result<()> {
+    fn resources(
+        &self,
+        db: &Connection,
+        d: &Definition,
+        op: Option<&str>,
+        guest_position: Option<u32>,
+    ) -> Result<()> {
         let mut resources = vec![Resource {
             kind: "method",
             name: "local",
@@ -89,17 +147,29 @@ impl Admission<'_> {
                 ensure!(held < load.concurrency, "inference_capacity_unavailable");
             }
             if self.pins.workload_sha.is_some() {
-                resources.push(Resource {
-                    kind: "guest",
-                    name: "active-vm",
-                    physical: None,
-                    capacity: 1,
-                    sharing: None,
-                });
+                let guest = Resource::guest(d)?;
+                ensure!(
+                    guest.physical.is_some() == guest_position.is_some(),
+                    "environment_instance_mismatch"
+                );
+                resources.push(guest);
             }
             let policy = self.pins.admission.as_ref();
-            let target =
-                crate::provision::Description::for_installation(self.pins, &d.controller)?.target;
+            let target = if let Some(p) = policy
+                && p.guest.is_some()
+            {
+                // Reviewed guest profiles may differ in actor instructions.
+                // They must still agree on the complete service bindings.
+                wire::digest(&(
+                    "guest-services/1",
+                    &d.controller,
+                    &p.location,
+                    &self.pins.inference,
+                    &self.pins.tool,
+                ))?
+            } else {
+                crate::provision::Description::for_installation(self.pins, &d.controller)?.target
+            };
             for (kind, name, pool) in [
                 (
                     "inference",
@@ -124,7 +194,12 @@ impl Admission<'_> {
             }
         }
         for resource in resources {
-            let position = resource.position(db)?;
+            let requested = if resource.kind == "guest" {
+                guest_position
+            } else {
+                None
+            };
+            let position = resource.position(db, requested)?;
             if let Some(op) = op {
                 db.execute(
                     "INSERT INTO reservations VALUES(?,?,?,?,?,?,NULL,?)",
@@ -151,7 +226,7 @@ pub fn precheck(
     activity: &str,
     actor: &str,
     evaluation: bool,
-    session: Option<&crate::harness::Runtime>,
+    installation: Option<&crate::installation::Installation>,
 ) -> Result<()> {
     crate::experiment::measurement::available(db, experiment)?;
     let admission = Admission {
@@ -160,14 +235,14 @@ pub fn precheck(
         actor,
         assignment: "",
         evaluation,
-        session,
+        session: installation.and_then(|i| i.session.as_ref()),
         pins: &d.pins,
         tariff: (!evaluation && d.pins.inference.is_some())
             .then(|| tariff(d))
             .transpose()?,
     };
     admission.shares(db, false)?;
-    admission.resources(db, d, None)
+    admission.resources(db, d, None, installation.and_then(|i| i.guest_position()))
 }
 
 pub fn issue(
@@ -175,7 +250,7 @@ pub fn issue(
     record: &crate::record::Record,
     op: &str,
     instance: Option<&str>,
-    session: Option<&crate::harness::Runtime>,
+    installation: Option<&crate::installation::Installation>,
 ) -> Result<()> {
     let d = &record.definition;
     let (e,a,actor,id,eval,revision,plan):(String,String,String,String,bool,i64,i64)=db.query_row(
@@ -190,7 +265,7 @@ pub fn issue(
         actor: &actor,
         assignment: &id,
         evaluation: eval,
-        session,
+        session: installation.and_then(|i| i.session.as_ref()),
         pins: &d.pins,
         tariff: (!eval && d.pins.inference.is_some())
             .then(|| tariff(d))
@@ -241,7 +316,12 @@ pub fn issue(
             instance
         ],
     )?;
-    admission.resources(db, d, Some(op))?;
+    admission.resources(
+        db,
+        d,
+        Some(op),
+        installation.and_then(|i| i.guest_position()),
+    )?;
     admission.shares(db, true)?;
     // This unit counts issued role assignments, including failed attempts.
     let items = policy::Parts::from([(("admissions".into(), "issue".into()), 1)]);

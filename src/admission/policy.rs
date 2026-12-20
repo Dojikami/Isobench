@@ -26,6 +26,13 @@ pub struct Pool {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct GuestPool {
+    pub physical: String,
+    pub positions: u32,
+    pub sharing: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Prices {
     pub revision: String,
     pub max_prompt_tokens: u32,
@@ -43,6 +50,8 @@ pub struct Policy {
     pub actors: BTreeMap<String, Amounts>,
     pub inference: Option<Pool>,
     pub tool: Option<Pool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestPool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resources: BTreeMap<String, String>,
     pub location: Option<String>,
@@ -113,7 +122,26 @@ impl Policy {
                 );
             }
         }
-        if self.inference.is_some()
+        if let Some(g) = &self.guest {
+            ensure!(
+                pins.environment_sha.is_some()
+                    && wire::id(&g.physical)
+                    && wire::id(&g.sharing)
+                    && (1..=super::LOCAL_POSITIONS).contains(&g.positions)
+                    && !self.resources.values().any(|id| id == &g.physical)
+                    && !pins
+                        .inference
+                        .as_ref()
+                        .is_some_and(|i| i.destination == g.physical)
+                    && !pins
+                        .tool
+                        .as_ref()
+                        .is_some_and(|t| t.destination == g.physical),
+                "invalid guest capacity"
+            );
+        }
+        if self.guest.is_some()
+            || self.inference.is_some()
             || self.tool.is_some()
             || self
                 .limits
@@ -144,6 +172,23 @@ impl Policy {
         let Some(i) = &pins.inference else {
             return caps;
         };
+        if let Some(g) = &self.guest {
+            caps.push(Capability {
+                name: "capacity".into(),
+                operation: pins.method.clone(),
+                scope: "guest".into(),
+                conditions: [("sharing".into(), g.sharing.clone())].into(),
+                control: Some(Control {
+                    target: g.physical.clone(),
+                    location: self.location.clone().unwrap_or_default(),
+                    unit: "positions".into(),
+                    maximum: g.positions.into(),
+                    max_delay_ms: None,
+                    enforced_by: Some("controller".into()),
+                    observed_by: Some("launcher".into()),
+                }),
+            });
+        }
         for tool in [false, true] {
             let (target, ms, pool) = if tool {
                 let Some(t) = &pins.tool else { continue };

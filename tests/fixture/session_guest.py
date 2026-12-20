@@ -5,7 +5,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-broker, root, executor, images, run, op, instance = sys.argv[1:]
+broker, root, executor, images, run, op, instance, *position = sys.argv[1:]
+if position and position != [instance[0]]:
+    # Synthetic inventory encodes the expected position in its first digit.
+    raise SystemExit("guest position mismatch")
 sys.path.insert(0, str(Path(broker).parent))
 import session
 

@@ -124,6 +124,7 @@ pub struct Workload {
 struct Instance {
     run: String,
     instance_sha: String,
+    position: Option<u32>,
 }
 
 /// A separately pinned, status-only channel survives retirement of the
@@ -312,6 +313,9 @@ pub struct Installation {
     root: PathBuf,
 }
 impl Installation {
+    pub fn guest_position(&self) -> Option<u32> {
+        self.instance.as_ref()?.position
+    }
     pub fn instance(&self, db: &rusqlite::Connection, run: &str) -> Result<Option<String>> {
         if self.pins.environment_sha.is_none() {
             return Ok(None);
@@ -322,6 +326,15 @@ impl Installation {
             .context("environment_instance_required")?;
         ensure!(
             instance.run == run && crate::catalog::sha(&instance.instance_sha),
+            "environment_instance_mismatch"
+        );
+        let pool = self.pins.admission.as_ref().and_then(|p| p.guest.as_ref());
+        ensure!(
+            match (pool, instance.position) {
+                (Some(g), Some(n)) => (1..=g.positions).contains(&n),
+                (None, None) => true,
+                _ => false,
+            },
             "environment_instance_mismatch"
         );
         ensure!(

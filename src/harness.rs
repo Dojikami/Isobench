@@ -96,6 +96,69 @@ pub struct Workspace<'a> {
     initial: &'a str,
 }
 
+// Team deployments reserve a namespace on the existing serial tool pipe.
+// The actor and its grants are never part of this workload-controlled input.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Coordination {
+    Send {
+        peer: String,
+        key: String,
+        text: String,
+    },
+    Wait {
+        peer: String,
+        key: String,
+        timeout_ms: u64,
+    },
+    Ready {
+        peer: String,
+        key: String,
+    },
+}
+
+impl Coordination {
+    pub fn parse(team: bool, output: &Output) -> Result<Option<Self>> {
+        if team
+            && let Output::Tool(body) = output
+            && body.starts_with("team/")
+        {
+            // Invalid team messages must never fall through to the tool service.
+            let data = body
+                .strip_prefix("team/1 ")
+                .context("unsupported team call")?;
+            let request: Self = wire::decode(data.as_bytes())?;
+            request.validate()?;
+            return Ok(Some(request));
+        }
+        Ok(None)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let (peer, key) = match self {
+            Self::Send { peer, key, text } => {
+                ensure!(
+                    (1..=4096).contains(&text.len())
+                        && crate::preservation::permitted(text.as_bytes()),
+                    "invalid team payload"
+                );
+                (peer, key)
+            }
+            Self::Wait {
+                peer,
+                key,
+                timeout_ms,
+            } => {
+                ensure!((1..=30_000).contains(timeout_ms), "invalid team wait");
+                (peer, key)
+            }
+            Self::Ready { peer, key } => (peer, key),
+        };
+        ensure!(wire::id(peer) && wire::id(key), "invalid team address");
+        Ok(())
+    }
+}
+
 impl<'a> Workspace<'a> {
     pub fn open(plan: &'a Plan) -> Result<Self> {
         let [task] = plan.tasks.as_slice() else {
@@ -280,6 +343,46 @@ mod tests {
         let mut v = call;
         v["body"] = json!("1234567é");
         assert!(r.invoke(&v, 1, 4).is_err());
+    }
+
+    #[test]
+    fn team_namespace_is_scoped_and_rejects_ambiguous_or_unbounded_calls() -> Result<()> {
+        let parse = |body: &str| Coordination::parse(true, &Output::Tool(format!("team/1 {body}")));
+        let send = r#"{"action":"send","peer":"reviewer","key":"patch","text":"change"}"#;
+        let prior = Output::Tool(format!("team/1 {send}"));
+        assert!(Coordination::parse(false, &prior)?.is_none());
+        for malformed in ["team/1", "team/2 {}"] {
+            assert!(Coordination::parse(true, &Output::Tool(malformed.into())).is_err());
+        }
+        assert!(Coordination::parse(true, &Output::Tool("select 1".into()))?.is_none());
+        assert_eq!(serde_json::to_string(&parse(send)?.unwrap())?, send);
+        assert!(matches!(
+            parse(r#"{"action":"ready","peer":"worker","key":"reply"}"#)?,
+            Some(Coordination::Ready { .. })
+        ));
+        for ms in [0, 1, 30_000, 30_001] {
+            let request = json!({"action":"wait","peer":"worker","key":"reply","timeout_ms":ms});
+            assert_eq!(
+                parse(&request.to_string()).is_ok(),
+                matches!(ms, 1 | 30_000)
+            );
+        }
+        for path in [
+            r#"{"action":"ready","peer":"lead","peer":"other","key":"reply"}"#,
+            r#"{"action":"ready","actor":"other","peer":"lead","key":"reply"}"#,
+            r#"{"action":"ready","peer":"lead","key":"../private"}"#,
+            r#"{"action":"send","peer":"lead","key":"file","text":"password=1"}"#,
+            r#"{"action":"wait","peer":"lead","key":"file"}"#,
+        ] {
+            assert!(parse(path).is_err());
+        }
+        for n in [0, 2048, 2049] {
+            assert_eq!(
+                parse(&send.replace("change", &"é".repeat(n))).is_ok(),
+                n == 2048
+            );
+        }
+        Ok(())
     }
 
     #[test]
