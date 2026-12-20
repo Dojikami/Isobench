@@ -106,6 +106,14 @@ fn covers(scope: &str, target: &str) -> bool {
     scope == "*" || scope == target
 }
 
+pub(crate) fn protected_trial(db: &Connection, target: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM search_trials WHERE challenger=?1 OR reference=?1)",
+        [target],
+        |r| r.get(0),
+    )?)
+}
+
 struct Scope<'a> {
     actor: &'a str,
     action: &'a str,
@@ -211,29 +219,38 @@ fn resolve(
     if !eligible(db, s.actor, s.action)? {
         return Ok(Some("role_denied"));
     }
-    // Trial answers also occur in ordinary records and catalog workloads.
-    // Keep the whole arm private, even after cancellation or release. Catalog
-    // mutations and ordinary starts can otherwise probe reserved membership.
+    // A trial executor receives work through the supervisor. Its exact grants
+    // never authorize inspection of trial answers, records or catalog entries.
+    let mut trial_execution = false;
     if s.actor != local {
-        let protected: bool = if matches!(s.action, "catalog_read" | "catalog_write" | "start") {
-            db.query_row("SELECT EXISTS(SELECT 1 FROM searches)", [], |r| r.get(0))?
-        } else if s.target != "*" {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM search_trials WHERE challenger=?1 OR reference=?1)",
-                [s.target],
-                |r| r.get(0),
-            )?
-        } else {
-            false
-        };
-        if protected {
+        if matches!(s.action, "catalog_read" | "catalog_write" | "start")
+            && db.query_row("SELECT EXISTS(SELECT 1 FROM searches)", [], |r| r.get(0))?
+        {
             return Ok(Some("protected_search"));
+        }
+        if s.target != "*" && protected_trial(db, s.target)? {
+            trial_execution = matches!(s.action, "resume" | "execute")
+                && db.query_row(
+                    "SELECT kind='agent' FROM actors WHERE id=?",
+                    [s.actor],
+                    |r| r.get(0),
+                )?;
+            if !trial_execution {
+                return Ok(Some("protected_search"));
+            }
         }
     }
     let mut stmt=db.prepare("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
-         ORDER BY EXISTS(SELECT 1 FROM assignment_grants WHERE decision=? AND grant_id=grants.id) DESC,
+         AND (?5=0 OR (target=?3 AND issuer='local' AND parent IS NULL))
+         ORDER BY EXISTS(SELECT 1 FROM assignment_grants WHERE decision=?4 AND grant_id=grants.id) DESC,
                   revision DESC,id")?;
-    let mut rows = stmt.query(params![s.actor, s.action, s.target, preferred])?;
+    let mut rows = stmt.query(params![
+        s.actor,
+        s.action,
+        s.target,
+        preferred,
+        trial_execution
+    ])?;
     while let Some(row) = rows.next()? {
         let mut candidate = p.clone();
         if path(db, s, &row.get::<_, String>(0)?, &mut candidate)? {
@@ -241,7 +258,11 @@ fn resolve(
             return Ok(None);
         }
     }
-    Ok(Some("grant_denied"))
+    Ok(Some(if trial_execution {
+        "protected_search"
+    } else {
+        "grant_denied"
+    }))
 }
 
 pub struct Decision {

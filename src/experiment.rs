@@ -537,16 +537,27 @@ pub(super) fn receipt(
             crate::governance::denial(h, "receipt.read", "receipt_actor_mismatch")?;
             bail!("receipt_actor_mismatch");
         }
+        let value: Value = wire::decode(&body)?;
+        let refs = &value["references"];
+        let action = if h.actor() != "local"
+            && refs.as_object().is_some_and(|fields| fields.len() == 2)
+            && refs["experiment"] == target
+            && refs["accepted_steps"] == 1
+            && crate::governance::protected_trial(db, &target)?
+        {
+            "resume"
+        } else {
+            "read"
+        };
         crate::governance::decide(
             db,
             h,
             h.actor(),
-            "read",
+            action,
             &target,
             json!({"receipt":cmd,"replay":sha.is_some()}),
         )?
         .require()?;
-        let value: Value = wire::decode(&body)?;
         if let Some(search) = value["references"]["search"].as_str() {
             optimization::access(db, h)?;
             optimization::authorize_family(db, h, search)?;
@@ -669,9 +680,14 @@ fn accept(
         )?),
         Action::Resume {
             experiment,
+            steps,
             load: target,
-            ..
         } => {
+            if store.history.actor() != "local"
+                && crate::governance::protected_trial(&store.db, scope)?
+            {
+                ensure!(*steps == 1 && target.is_none(), "protected_search");
+            }
             decision::active(&store.db, experiment)?;
             execution::permit_next(store, experiment, load, target.as_ref())?;
             None

@@ -23,6 +23,12 @@ Use a separate home for delegated work. Once this home contains a search,
 represented actors cannot use its catalog or start experiments, including
 after the search stops. Trial arms remain private after cancellation or
 release. The local custodian can use ordinary commands to inspect them.
+To execute a protected Wasm agent arm, the custodian grants a designated
+agent `resume` and `execute` directly on that experiment and grants the
+required service routes. Invoke `experiment resume EXP --steps 1` on its
+behalf and complete assessment as the custodian. The agent can replay its
+own resume receipt under its current scoped grant. Keep this executor and
+its service bindings separate from the proposal participant.
 
 Use `experiment optimize FILE --command-id ID` for the following JSON
 changes. Choose a fresh 32-character lowercase hexadecimal ID per request.

@@ -3,9 +3,11 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 import unittest
 
 import test_governance as gov
+from test_agent import AgentFixture
 
 STRATEGY = gov.ROOT / "tools/propose.py"
 REV = hashlib.sha256(STRATEGY.read_bytes()).hexdigest()
@@ -232,3 +234,58 @@ class Search(unittest.TestCase):
         comp = self.apply("freeze", candidate="nearest", expected=self.root["baseline"],
                           reason="repeat under the same rule")["comparison"]
         self.trial("validate", comp, "held", error="material_limit")
+
+
+class ProtectedAgent(AgentFixture):
+    def test_scoped_executor_can_run_a_trial_without_reading_it(self):
+        def apply(schema, **data):
+            path = self.root / "change.json"
+            path.write_text(json.dumps(dict(schema=schema, **data)))
+            if schema.startswith("search."):
+                return self.cli("experiment", "optimize", path)["references"]
+            return self.cli("governance", "apply", path)
+
+        self.profile.write_text(json.dumps(self.binding))
+        opened = apply("search.open/1", policy=policy(
+            method="repair.1", baseline="full", space={
+                "full": {"limit": {"value": 768, "unit": "tokens"}},
+                "reduced": {"limit": {"value": 640, "unit": "tokens"}},
+            }))
+        search = opened["search"]
+        offer = apply("search.offer/1", search=search,
+                      strategy=dict(name="sweep", revision=REV, settings={}))
+        proposal = apply("search.propose/1", search=search, offer=offer["event"], candidate="reduced",
+                         reason="Explore a lower limit")["proposal"]
+        trial = apply("search.trial/1", search=search, phase="explore", selection=proposal, source="example",
+                      input=json.loads((self.example / "preview.json").read_bytes()),
+                      key=json.loads((self.example / "key.json").read_bytes()))
+        experiment = trial["experiment"]
+        until = int(time.time()) + 3600
+        apply("actor.create/1", actor="executor", kind="agent", roles=["researcher"])
+        apply("representation.issue/1", actor="executor", action="*", target="*", expires=until)
+
+        def grant(action, target):
+            return apply("grant.issue/1", subject="executor", action=action, target=target, expires=until)
+
+        for action in ("resume", "execute", "read"):
+            grant(action, "*")
+        grant("inference", "local-chat")
+        grant("tool", "development-db")
+        agent = ("--on-behalf-of", "executor")
+        resume = (*agent, "experiment", "resume", experiment)
+        self.cli(*resume, "--steps", "1", error="protected_search")
+        resume_grant = grant("resume", experiment)
+        self.cli(*resume, "--steps", "1", error="protected_search")
+        grant("execute", experiment)
+        self.cli(*resume, "--steps", "2", error="protected_search")
+        command = "7" * 32
+        receipt = self.cli(*resume, "--steps", "1", "--command-id", command)
+        self.assertEqual(self.cli(*agent, "command", "get", command), receipt)
+        self.assertEqual(self.cli(*resume, "--steps", "1", "--command-id", command), receipt)
+        self.cli(*agent, "experiment", "show", experiment, error="protected_search")
+        apply("grant.revoke/1", grant=resume_grant["grant"], revision=resume_grant["revision"])
+        self.cli(*agent, "command", "get", command, error="protected_search")
+        self.cli("experiment", "resume", experiment)
+        outcome = apply("search.score/1", search=search, trial=trial["trial"])
+        self.assertEqual(outcome["scores"][0]["metrics"]["passes"], 1)
+        self.assertEqual(len(self.server.requests), 3)
