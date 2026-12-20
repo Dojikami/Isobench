@@ -279,9 +279,9 @@ impl Channels {
         }
         Ok(())
     }
-    fn close(&mut self, harness: Session) -> bool {
+    fn close(&mut self, harness: Option<Session>) -> bool {
         Session::stop_all(
-            std::iter::once(harness).chain(
+            harness.into_iter().chain(
                 [self.chat.take(), self.tool.take()]
                     .into_iter()
                     .flatten()
@@ -519,6 +519,16 @@ mod allocation;
 pub(crate) mod role;
 pub(super) use allocation::Authority;
 
+// Keep ownership through the terminal observation window. No renewals,
+// service effects or late results are permitted during this wait.
+pub(super) async fn observe_stop(link: &mut Link, session: &mut Session) {
+    link.stop(session);
+    let until = Instant::now() + OBSERVE;
+    while Instant::now() < until && session.poll().is_ok() {
+        crate::runtime::turn().await;
+    }
+}
+
 fn contact(input: &mpsc::Receiver<Value>) -> Result<()> {
     ensure!(
         matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -607,7 +617,7 @@ pub fn run() -> Result<()> {
             &allocation,
             deadline,
             || contact(&input),
-            || {},
+            || cleaning.store(true, Ordering::Release),
         )?;
         journal.append("received",json!({"allocation":allocation,"owner":owner,"settings":control::settings(&allocation),"offer":sha,"actor":allocation.actor,
             "adapter_session":mode,"setup_us":setup.elapsed().as_micros(),
@@ -615,7 +625,9 @@ pub fn run() -> Result<()> {
         let check = || contact(&input);
         let offered = Instant::now();
         let accepted = adapter
-            .send_checked(offer, deadline, check)
+            .send_fenced(offer, deadline, check, || {
+                cleaning.store(true, Ordering::Release)
+            })
             .and_then(|_| adapter.receive(deadline, check));
         let accepted = match accepted {
             Ok(value) if accepted_challenge(&value, &sha).is_some() => value,
@@ -623,6 +635,8 @@ pub fn run() -> Result<()> {
                 // Seal a normal discovery refusal before leaving. No activation
                 // can follow on this channel, even with a late adapter reply.
                 let value = refusal(&sha);
+                cleaning.store(true, Ordering::Release);
+                ensure!(channels.close(None), "unconfirmed local termination");
                 journal.append("refused", json!({"digest":digest(&value)?}))?;
                 journal.reply(value)?;
                 return Ok(());
@@ -686,26 +700,42 @@ pub fn run() -> Result<()> {
                 Instant::now() < deadline && governance::now()? < expires,
                 "expired activation"
             );
-            adapter.send_checked(activation, deadline, || lease.fast())?;
+            adapter.send_fenced(
+                activation,
+                deadline,
+                || lease.fast(),
+                || allocation::fence(&lease, &cleaning),
+            )?;
             adapter.receive(deadline, || {
                 lease.check()?;
                 ensure!(governance::now()? < expires, "expired activation");
                 Ok(())
             })
         })();
+        // The last read ends execution even on a successful one-use call.
+        // A delayed OS wait cannot race an unfenced activation watchdog.
+        allocation::fence(&lease, &cleaning);
         let Ok(value) = result else {
-            journal.append("stop", json!({"cessation":"unconfirmed"}))?;
+            let ceased = channels.close(None);
+            journal.append(
+                "stop",
+                json!({"cessation":"unconfirmed","local_ceased":ceased}),
+            )?;
             break;
         };
-        let reuse = adapter.retain(reuse)?;
+        let reuse = reuse && adapter.idle();
+        let ceased = (!reuse).then(|| adapter.stop_and_wait());
         journal.append(
             "observed",
-            json!({"digest":digest(&value)?,"control":lease.progress(),"adapter_retained":reuse}),
+            json!({"digest":digest(&value)?,"control":lease.progress(),"adapter_retained":reuse,"local_ceased":ceased}),
         )?;
-        journal.reply(value.clone())?;
         if !reuse {
+            // Check the cached stop result before handoff or replacement.
             channels.retire(false, || Ok(()))?;
         }
+        journal.reply(value)?;
+        drop(lease);
+        cleaning.store(false, Ordering::Release);
     }
     Ok(())
 }

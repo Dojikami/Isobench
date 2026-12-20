@@ -729,6 +729,9 @@ async fn dispatch(
         return fail(Failure::Unconfirmed);
     }
     let response = receive(writer, &mut session, op, deadline, Some(&mut link)).await?;
+    if response.is_err() {
+        supervisor::observe_stop(&mut link, &mut session).await;
+    }
     let store = &mut **writer.borrow_mut();
     if response.is_ok()
         && let Some(rt) = &mut store.runtime

@@ -267,15 +267,11 @@ pub async fn run(
         )?
     };
     let expired = Instant::now() >= deadline || governance::now()? >= authority.expires;
-    if response.is_err() && plan.runtime.is_some() {
+    if response.is_err() {
         // Admission is already fenced. Keep the supervisor's control pipe
         // open through nested service and broker cleanup. Never renew or
         // import a reply here. Its lease watchdog remains independent.
-        link.stop(&mut session);
-        let until = Instant::now() + supervisor::OBSERVE;
-        while Instant::now() < until && session.poll().is_ok() {
-            crate::runtime::turn().await;
-        }
+        supervisor::observe_stop(&mut link, &mut session).await;
     }
     let store = &mut **writer.borrow_mut();
     if !active(&store.db, parent)? {

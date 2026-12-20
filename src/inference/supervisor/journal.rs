@@ -359,7 +359,10 @@ pub(super) fn read_segment(
         ensure!(
             canonical(&json!(note))? == payload
                 && seal == teardown_digest(op, seq, &head, &note)?.as_bytes()
-                && entries[0]["data"]["allocation"]["runtime"].is_object()
+                && (entries[0]["data"]["allocation"]["runtime"].is_object()
+                    || (entries[0]["data"]["allocation"]["tool"].is_object()
+                        && note.stop_sent.is_none()
+                        && note.progress.is_empty()))
                 && entries[2]["event"] == "dispatch_intent"
                 && entries[n - 1]["event"] != "finished"
                 && control["owner"] == note.owner

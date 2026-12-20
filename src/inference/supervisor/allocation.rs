@@ -509,9 +509,7 @@ pub(super) fn run(
         }
     };
     let runtime = budget.plan.runtime.is_some();
-    if runtime {
-        fence(&work.lease, cleaning);
-    }
+    fence(&work.lease, cleaning);
     let mut stop_sent = None;
     if budget.plan.runtime.is_some() && result.get("failure").is_some() {
         // No acknowledgement can release a remote hold. Bound the attempt
@@ -527,7 +525,7 @@ pub(super) fn run(
         );
     }
     let transport_ceased = if runtime || result.get("failure").is_some() {
-        channels.close(work.harness)
+        channels.close(Some(work.harness))
     } else {
         work.harness.stop_and_wait()
     };
@@ -543,9 +541,6 @@ pub(super) fn run(
         finish["diagnostic"] = detail;
     }
     if let Err(err) = work.journal.append("finished", finish.clone()) {
-        if budget.plan.runtime.is_none() {
-            return Err(err);
-        }
         // The only permitted post-fence write is an observation in the
         // protected witness. Its existence grants no activation or release.
         work.journal.teardown(journal::Teardown {

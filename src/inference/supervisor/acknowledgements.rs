@@ -97,7 +97,10 @@ impl Prefix {
                                 && (event == "accepted" || (event == "refused" && tail.is_empty())),
                         3 => event == "dispatch_intent",
                         4 => match event {
-                            "stop" => v["data"] == json!({"cessation":"unconfirmed"}),
+                            "stop" =>
+                                v["data"] == json!({"cessation":"unconfirmed"})
+                                    || [true, false].into_iter().any(|ceased| v["data"]
+                                        == json!({"cessation":"unconfirmed","local_ceased":ceased})),
                             "observed" => v["data"]["digest"]
                                 .as_str()
                                 .is_some_and(crate::catalog::sha),
