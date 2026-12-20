@@ -182,6 +182,12 @@ impl Admission<'_> {
                     policy.and_then(|p| p.tool.as_ref()),
                 ),
             ] {
+                if kind == "tool"
+                    && name.is_some()
+                    && !crate::organization::activity_tools(db, self.activity)?
+                {
+                    continue;
+                }
                 if let Some(name) = name {
                     resources.push(Resource {
                         kind,

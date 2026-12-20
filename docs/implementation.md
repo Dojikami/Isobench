@@ -210,7 +210,7 @@ The [external installation locks](recovery.md#transition-to-external-locks)
 survive data directory loss. The controller serializes writers with
 `session.lock` in the protected sibling directory. The separate
 `writer.lock` binds the installation and gates publication. The controller
-writes schema 2000 and uses SQLite
+writes schema 2001 and uses SQLite
 WAL, FULL synchronization, foreign keys and immediate write transactions.
 The [local identity binding](../src/identity.rs) uses the process token's
 user SID on Windows and the effective UID on Unix. A single account owns the
@@ -733,8 +733,8 @@ data, including report content, as untrusted.
 
 Use the [historical readback guide](history.md) for earlier method, study, panel,
 ablation and program records.
-The [schema 2000 upgrade](history.md#upgrade-to-schema-2000) accepts
-9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400, 1401 and 1700.
+The [schema 2001 upgrade](history.md#upgrade-to-schema-2001) accepts
+9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400, 1401, 1700 and 2000.
 A journal can have a committed prefix of two events and a later stop
 suffix after cancellation or loss of contact. Reconciliation alone does
 not promote that suffix. Acknowledgement checks the exact continuation

@@ -89,7 +89,7 @@ The controller refuses policies that require a guaranteed live stop delay.
 A prospective inference or tool decision cannot start a service call.
 
 For a new deployment use a **fresh private home and checkpoint directory**.
-For a previous installation, read the [schema 2000 upgrade procedure](docs/history.md#upgrade-to-schema-2000).
+For a previous installation, read the [schema 2001 upgrade procedure](docs/history.md#upgrade-to-schema-2001).
 Keep the original binaries, stores, seals and decision records for earlier
 installations.
 

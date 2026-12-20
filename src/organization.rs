@@ -21,6 +21,40 @@ struct Member {
     role: String,
     actor: String,
     run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tools: Option<bool>,
+}
+
+/// Scope the optional external tool independently of the team pipe.
+/// Runs which predate teams retain their original allocation.
+pub fn tools(db: &Connection, run: &str) -> Result<bool> {
+    let definition: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT t.definition FROM seats s JOIN teams t ON t.revision=s.joined WHERE s.run=?",
+            [run],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(bytes) = definition else {
+        return Ok(true);
+    };
+    let team: Team = wire::decode(&bytes)?;
+    Ok(team
+        .members
+        .iter()
+        .find(|m| m.run == run)
+        .context("missing team member")?
+        .tools
+        .unwrap_or(true))
+}
+
+pub fn activity_tools(db: &Connection, activity: &str) -> Result<bool> {
+    let run: String = db.query_row(
+        "SELECT id FROM executions WHERE activity=?",
+        [activity],
+        |r| r.get(0),
+    )?;
+    tools(db, &run)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,7 +65,12 @@ pub struct Team {
     mode: Mode,
     members: Vec<Member>,
     routes: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<crate::admission::Amounts>,
 }
+
+mod funding;
+pub use funding::available;
 
 fn current(db: &Connection, org: &str) -> Result<Option<(i64, Team)>> {
     let row:Option<(i64,Vec<u8>)>=db.query_row(
@@ -50,6 +89,7 @@ impl Team {
         }
     }
     fn validate(&self, db: &Connection, old: Option<&Team>) -> Result<()> {
+        self.validate_budget(old)?;
         let n = self.members.len();
         ensure!(
             n <= crate::admission::LOCAL_POSITIONS as usize
@@ -88,6 +128,16 @@ impl Team {
             let d = wire::decode::<crate::record::Definition>(&data)?.at(c.into(), r.into())?;
             let p = &d.pins;
             let policy = p.admission.as_ref().context("missing_team_capacity")?;
+            if let Some(budget) = &self.budget {
+                ensure!(
+                    budget.keys().all(|u| matches!(
+                        u.as_str(),
+                        "admissions" | "requests" | "calls"
+                    ) || policy.limits.contains_key(u))
+                        && policy.limits.keys().all(|u| budget.contains_key(u)),
+                    "incompatible_organization_budget"
+                );
+            }
             let guest = policy.guest.as_ref().context("missing_team_capacity")?;
             ensure!(
                 p.session_sha.is_some()
@@ -97,7 +147,12 @@ impl Team {
                     && p.tool.is_some()
                     && guest.positions as usize >= n
                     && policy.inference.as_ref().map_or(1, |v| v.positions) as usize >= n
-                    && policy.tool.as_ref().map_or(1, |v| v.positions) as usize >= n,
+                    && policy.tool.as_ref().map_or(1, |v| v.positions) as usize
+                        >= self
+                            .members
+                            .iter()
+                            .filter(|member| member.tools.unwrap_or(true))
+                            .count(),
                 "insufficient_team_capacity"
             );
             if self.mode == Mode::Isolated {
@@ -277,22 +332,29 @@ fn millis() -> Result<i64> {
         .try_into()?)
 }
 
-pub fn finish(db: &Connection, parent: &str, reason: &str) -> Result<()> {
-    db.execute(
-        "UPDATE exchanges SET outcome=CASE WHEN deadline<=? THEN 'timeout' ELSE ? END,ended=?
-        WHERE parent=? AND outcome='waiting'",
-        params![millis()?, reason, millis()?, parent],
-    )?;
-    Ok(())
-}
-
 mod exchange;
-pub use exchange::coordinate;
+pub(crate) mod proof;
+pub(crate) use exchange::{TeamCall, coordinate, finish, interrupt_waits, micros, restrict};
 
 pub fn show(db: &Connection, org: &str) -> Result<Value> {
     let (rev, team) = current(db, org)?.context("unknown_organization")?;
     let mut output = json!({"organization":org,"revision":rev,"requested":team.mode,"members":team.members,
         "routes":team.routes,"independently_verified":false});
+    if let Some(budget) = &team.budget {
+        output["budget"] = funding::report(db, org, budget)?;
+    }
+    // A schema 2000 reader must leave historical wall-only records intact.
+    let extra = if crate::storage::current(db)? {
+        ",'start_us',start_us,'deadline_us',deadline_us,'end_us',end_us,'start_authority',start_authority,
+         'start_decision',start_decision,'terminal_revision',terminal_revision,
+         'terminal_authority',terminal_authority,'terminal_decision',terminal_decision"
+    } else {
+        ""
+    };
+    let exchanges = format!("SELECT json_object('id',e.id,'parent',e.parent,'seq',seq,'revision',revision,'authority',authority,'actor',s.principal,
+        'run',s.run,'peer_run',recipient,'action',action,'key',label,'sha256',sha256,'source',source,'started_ms',started,
+        'ended_ms',ended,'outcome',outcome,'deadline_ms',deadline,'decision_us',decision_us{extra})
+        FROM exchanges e JOIN seats s ON s.run=e.sender WHERE s.organization=? ORDER BY e.rowid");
     for (field,sql) in [
         ("history","SELECT json_object('revision',revision,'issuer',issuer,'definition',json(CAST(definition AS TEXT))) FROM teams WHERE organization=? ORDER BY revision"),
         ("assignments","SELECT json_object('run',s.run,'name',s.name,'principal',s.principal,'joined',s.joined,'departed',s.departed,'parent',s.parent,
@@ -310,9 +372,7 @@ pub fn show(db: &Connection, org: &str) -> Result<Value> {
         'policies',json((SELECT json_group_array(revision) FROM assignment_policies WHERE decision=d.decision)))
         FROM seats s JOIN operations o ON o.id=s.parent JOIN assignment_authority d ON d.assignment=o.assignment
         JOIN actors local ON local.id='local' WHERE s.organization=? ORDER BY d.rowid"),
-        ("exchanges","SELECT json_object('id',e.id,'parent',e.parent,'seq',seq,'revision',revision,'authority',authority,'actor',s.principal,
-        'run',s.run,'peer_run',recipient,'action',action,'key',label,'sha256',sha256,'source',source,'started_ms',started,
-        'ended_ms',ended,'outcome',outcome,'deadline_ms',deadline,'decision_us',decision_us) FROM exchanges e JOIN seats s ON s.run=e.sender WHERE s.organization=? ORDER BY e.rowid")
+        ("exchanges", exchanges.as_str())
     ]{
         let mut stmt=db.prepare(sql)?;
         let items=stmt.query_map([org],|r|r.get::<_,String>(0))?

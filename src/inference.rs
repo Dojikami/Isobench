@@ -35,7 +35,9 @@ pub fn precheck(
     if let Some(pin) = &d.pins.inference {
         if let Some(tool) = &d.pins.tool {
             crate::organization::precheck(store, a)?;
-            store.permit("tool", &tool.destination)?;
+            if crate::organization::activity_tools(&store.db, a)? {
+                store.permit("tool", &tool.destination)?;
+            }
         }
         store.permit("inference", &pin.destination)?;
     }

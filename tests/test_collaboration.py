@@ -138,9 +138,34 @@ class Collaboration(Duo):
         row, = self.team()["exchanges"]
         self.assertEqual(row["outcome"], "timeout")
         self.assertEqual(row["deadline_ms"] - row["started_ms"], 500)
+        self.assertEqual(row["deadline_us"] - row["start_us"], 500000)
+        self.assertGreaterEqual(row["end_us"], row["deadline_us"])
         self.assertLess(row["ended_ms"] - row["started_ms"], 5000)
         self.assertEqual(len(self.server.requests), 1)
         self.assertFalse(self.cli("experiment", "show", self.beta)["operations"])
+        self.cli("integrity")
+
+    def test_queued_message_survives_sender_exit_but_can_only_be_consumed_once(self):
+        self.pair("team-double-read")
+        self.finish(self.launch_member(1))
+        self.finish(self.launch_member(2))
+        sent, receipt, repeated = self.team()["exchanges"]
+        self.assertEqual(sent["outcome"], "sent")
+        self.assertEqual(receipt["outcome"], "received")
+        self.assertEqual(receipt["source"], sent["id"])
+        self.assertEqual(repeated["outcome"], "key_consumed")
+        self.assertIsNone(repeated["source"])
+        self.assertIsNone(repeated["sha256"])
+        self.cli("integrity")
+
+    def test_route_removal_prevents_consuming_a_queued_message(self):
+        self.pair("team-double-read")
+        self.finish(self.launch_member(1))
+        before = self.team()
+        self.apply(**dict(self.definition, previous=before["revision"], routes=[]))
+        self.finish(self.launch_member(2))
+        self.assertEqual(self.team()["exchanges"], before["exchanges"])
+        self.assertEqual(self.cli("show", self.second)["execution"], "failed")
         self.cli("integrity")
 
     def waiting(self, script="team-control"):
@@ -153,6 +178,9 @@ class Collaboration(Duo):
             a, b = state["assignments"]
             if (directory / "held").exists() and a["state"] == "waiting":
                 break
+            for client in (lead, peer):
+                if client.poll() is not None:
+                    self.fail((client.communicate(timeout=2), state))
             self.assertLess(time.monotonic(), until, state)
             time.sleep(0.05)
         self.assertEqual(b["state"], "runnable")
@@ -173,6 +201,8 @@ class Collaboration(Duo):
             grant, = [g for g in self.cli("governance", "list")["grants"]
                       if g["subject"] == "coder" and g["action"] == "execute" and g["target"] == self.alpha]
             self.apply("grant.revoke/1", grant=grant["grant"], revision=grant["revision"])
+        elif method == "route":
+            self.apply(**dict(self.definition, previous=before["revision"], routes=[["alpha", "beta"]]))
         else:
             change = dict(self.definition, previous=before["revision"],
                           members=self.definition["members"][1:], routes=[])
@@ -189,7 +219,13 @@ class Collaboration(Duo):
         self.assertEqual(row["id"], before["exchanges"][0]["id"])
         self.assertLess(row["ended_ms"], row["deadline_ms"])
         self.assertEqual(row["revision"], before["revision"])
-        self.assertEqual(row["outcome"], "owner_cancelled" if method == "cancel" else "authority_lost")
+        expected = {"cancel": "owner_cancelled", "route": "route_removed"}.get(method, "authority_lost")
+        self.assertEqual(row["outcome"], expected)
+        self.assertLess(row["end_us"], row["deadline_us"])
+        self.assertEqual(row["terminal_revision"], state["revision"])
+        self.assertGreater(row["terminal_decision"], row["start_decision"])
+        if method in ("route", "revoke"):
+            self.assertEqual(row["terminal_authority"], row["terminal_decision"])
         if method == "remove":
             self.assertGreater(a["departed"], a["joined"])
             self.assertEqual(a["departed"], state["revision"])
@@ -212,6 +248,76 @@ class Collaboration(Duo):
 
     def test_remove_waiting_member(self):
         self.interrupt("remove")
+
+    def test_remove_incoming_route_keeps_peer_running(self):
+        self.interrupt("route")
+
+    def test_remove_awaited_peer_closes_wait_in_same_revision(self):
+        lead, peer, _ = self.waiting()
+        before = self.team()
+        result = self.apply(**dict(self.definition, previous=before["revision"],
+                                   members=self.definition["members"][:1], routes=[]))
+        after = self.team()
+        row, = after["exchanges"]
+        self.assertEqual(row["outcome"], "peer_removed")
+        self.assertEqual(row["revision"], before["revision"])
+        for key in ("terminal_revision", "terminal_decision", "terminal_authority"):
+            self.assertEqual(row[key], result["revision"])
+        self.finish(lead, peer)
+        self.assertEqual(after["exchanges"], self.team()["exchanges"])
+        self.cli("integrity")
+
+    def test_receive_uses_current_route_and_preserves_original_wait(self):
+        lead, peer, directory = self.waiting("team-held-reply")
+        original, = self.team()["exchanges"]
+        update = self.apply(**dict(self.definition, previous=original["revision"], routes=[["beta", "alpha"]]))
+        self.assertEqual(self.team()["exchanges"], [original])
+        (directory / "release").touch()
+        self.finish(lead, peer)
+        receipt, sent = self.team()["exchanges"]
+        self.assertEqual((receipt["outcome"], sent["outcome"]), ("received", "sent"))
+        self.assertEqual(receipt["source"], sent["id"])
+        for k in ("id", "revision", "start_decision", "authority", "start_authority", "start_us", "deadline_us"):
+            self.assertEqual(receipt[k], original[k])
+        for k in ("terminal_revision", "terminal_authority"):
+            self.assertEqual(receipt[k], update["revision"])
+        self.assertGreater(receipt["terminal_decision"], sent["terminal_decision"])
+        self.assertLess(receipt["end_us"], receipt["deadline_us"])
+        for exp in (self.alpha, self.beta):
+            self.assertEqual(self.cli("experiment", "show", exp)["tool_budget"]["consumed"], 1)
+        self.cli("integrity")
+
+    def test_late_reply_cannot_reopen_a_timed_out_key(self):
+        lead, peer, directory = self.waiting("team-late")
+        self.finish(lead)
+        expired, = self.team()["exchanges"]
+        self.assertEqual(expired["outcome"], "timeout")
+        (directory / "release").touch()
+        self.finish(peer)
+        first, late = self.team()["exchanges"]
+        self.assertEqual(first, expired)
+        self.assertEqual(late["outcome"], "late_reply")
+        self.assertIsNone(late["source"])
+        self.assertIsNone(late["sha256"])
+        self.cli("integrity")
+
+    def test_writer_restart_never_resumes_a_live_wait(self):
+        lead, peer, _ = self.waiting()
+        before, = self.team()["exchanges"]
+        self.retire(self.controller)
+        for client in (lead, peer):
+            client.communicate(timeout=10)
+        self.serve()
+        after, = self.team()["exchanges"]
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["outcome"], "interrupted")
+        self.assertIsNone(after["end_us"])
+        self.assertIsNone(after["source"])
+        self.assertTrue(all(a["held"] for a in self.team()["assignments"]))
+        self.stop()
+        self.serve()
+        self.assertEqual(self.team()["exchanges"], [after])
+        self.cli("integrity")
 
     def test_peer_failure_ends_wait(self):
         lead, peer, directory = self.waiting("team-failure")

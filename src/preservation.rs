@@ -15,6 +15,17 @@ use wire::{Submission, digest, hash};
 mod files;
 pub(crate) use files::{directory, measurement_file, parents, report, single};
 
+/// The sealed team projection includes decisions about other principals.
+/// Apply the same disclosure rule to both full-record copy formats.
+pub(crate) fn permit_record(store: &Store, r: &Record) -> Result<bool> {
+    let team = matches!(r.log.get(1), Some(Event::Seal { capture: Some(c), .. })
+        if c.collaboration.is_some());
+    if team {
+        store.permit("administer", "*")?;
+    }
+    Ok(team)
+}
+
 pub(crate) fn objects(r: &Record) -> Result<Vec<(String, Vec<u8>)>> {
     let Some((_, b)) = sealed(r)? else {
         return Ok(vec![]);
@@ -181,6 +192,8 @@ pub fn limit(pins: &Pins) -> Option<u32> {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) collaboration: Option<Value>,
     publication: String,
     experiment: String,
     activity: String,
@@ -189,6 +202,14 @@ pub struct Capture {
     manifest_sha: String,
 }
 impl Capture {
+    pub(crate) fn team_seal(&self, r: &Record, op: &str, sub: &Submission) -> Result<String> {
+        let proof = self
+            .collaboration
+            .as_ref()
+            .context("missing collaboration")?;
+        crate::organization::proof::validate(proof, &r.run, op, &self.actor)?;
+        digest(&("submission/3", &r.run, op, &r.fingerprint, sub, proof))
+    }
     fn manifest_id(&self) -> Result<String> {
         digest(&("manifest/1", &self.publication))
     }
@@ -234,13 +255,27 @@ pub fn prepare(db: &Connection, r: &Record, event: &mut Event) -> Result<()> {
         ensure!(capture.is_none(), "unexpected publication");
         return Ok(());
     }
+    let collaboration = crate::organization::proof::snapshot(db, op)?;
     let mut c=db.query_row("SELECT x.experiment,o.activity,o.assignment,o.actor FROM operations o
         JOIN executions x ON x.id=o.run AND o.activity=x.activity JOIN admissions a ON a.operation=o.id
         WHERE o.id=? AND o.run=? AND o.request_sha=? AND a.instance_sha IS ? AND o.action='execute' AND o.state='running'",
         params![op,r.run,request,instance],|row|Ok(Capture{
+            collaboration,
             publication:capture.as_ref().map_or_else(id,|c|c.publication.clone()),
             experiment:row.get(0)?,activity:row.get(1)?,assignment:row.get(2)?,actor:row.get(3)?,manifest_sha:String::new()
         }))?;
+    if c.collaboration.is_some() {
+        let expected = c.team_seal(r, op, submission)?;
+        ensure!(
+            if capture.is_none() {
+                *seal == r.seal(op, submission)?
+            } else {
+                *seal == expected
+            },
+            "unbound collaboration"
+        );
+        *seal = expected;
+    }
     c.manifest_sha = digest(&build(r, submission, seal, &c)?.manifest)?;
     ensure!(
         capture.as_deref().is_none_or(|prior| prior == &c),
@@ -394,6 +429,9 @@ fn build<'a>(r: &Record, sub: &'a Submission, seal: &str, c: &Capture) -> Result
     b.manifest["attempts"] = json!(attempts);
     b.manifest["gaps"] = json!(gaps);
     b.manifest["observations"] = json!(observations);
+    if let Some(proof) = &c.collaboration {
+        b.manifest["collaboration_sha"] = json!(digest(proof)?);
+    }
     b.manifest["terminal_sequence"] = if pins.inference.is_some() {
         json!(sub.events.len())
     } else {
@@ -545,6 +583,12 @@ pub fn attach(tx: &Connection, r: &Record, success: bool) -> Result<()> {
 
 pub fn verify(store: &Store, r: &Record) -> Result<()> {
     if let Some((c, b)) = sealed(r)? {
+        if c.collaboration.is_some() {
+            ensure!(
+                c.collaboration == crate::organization::proof::snapshot(&store.db, start(r)?.0)?,
+                "team provenance mismatch"
+            );
+        }
         ensure!(
             store.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM publications WHERE run=? AND operation=?

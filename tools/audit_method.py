@@ -453,7 +453,80 @@ def verify_manifest(folder, r, sealed):
                     policy=policy, access="restricted", retention="operator_managed", store="private_local_volume",
                     entries=entries, attempts=attempts, observations=observations, gaps=gaps,
                     terminal_sequence=len(observations) if "inference" in pins else None)
+    if "collaboration" in c:
+        expected["collaboration_sha"] = digest(c["collaboration"])
     need(raw == encode(ordered(expected)).encode(), "incomplete or substituted manifest")
+
+
+def collaboration(proof, work, run, capture):
+    """Check controller commitments. Neither payload possession nor use is inferred."""
+    need(proof["schema"] == "collaboration/1" and proof["run"] == run
+         and proof["parent"] == work["operation"] and proof["coverage"] == "controller_commits_only"
+         and proof["peer_content"] == "not_included", "unbound team")
+    versions = {h["revision"]: h["definition"] for h in proof["revisions"]}
+    endpoints = {s["run"]: s for s in proof["endpoints"]}
+    need(len(versions) == len(proof["revisions"]) and len(endpoints) == len(proof["endpoints"]))
+    owner = endpoints[run]
+    need(owner["assignment"] == capture["assignment"] and owner["principal"] == capture["actor"]
+         and owner["parent"] == work["operation"])
+
+    def member(r, version):
+        seat = endpoints[r]
+        definition = versions[version]
+        need(definition["organization"] == proof["organization"])
+        row, = [m for m in definition["members"] if m["run"] == r]
+        original = versions[seat["joined"]]
+        need(row in original["members"] and original["mode"] == definition["mode"])
+        principal = proof["organization"] if definition["mode"] == "cooperative" else row["actor"]
+        need(principal == seat["principal"] and row["name"] == seat["name"])
+        return row
+
+    def activation(r, revision):
+        seat = endpoints[r]
+        m = member(r, seat["joined"])
+        decisions = [a for a in proof["authority"] if a["parent"] == seat["parent"]
+                     and a["revision"] == revision]
+        expected = {"execute", "inference"}
+        if m.get("tools", True):
+            expected.add("tool")
+        need({d["action"] for d in decisions} == expected, "wrong service authority")
+        for d in decisions:
+            need(d["actor"] == seat["principal"] and d["caller"] and d["permitted"]
+                 and d["grants"] and d["decision"] and isinstance(d["policies"], list))
+            grants = {g["grant"] for g in d["grants"]}
+            need(all(g["revision"] > 0 and (g["parent"] is None or g["parent"] in grants)
+                     for g in d["grants"]), "missing grant path")
+
+    activation(run, proof["activation"])
+    need(len(proof["turns"]) <= 64)
+    seen = set()
+    sources = iter(proof["sources"])
+    def check_turn(x):
+        need(x["id"] not in seen and x["parent"] == endpoints[x["run"]]["parent"])
+        seen.add(x["id"])
+        need(x["actor"] == endpoints[x["run"]]["principal"] and "payload" not in x)
+        need(x["start_us"] <= x["end_us"] and x["start_decision"] <= x["terminal_decision"])
+        for version in (x["revision"], x["terminal_revision"]):
+            route = [member(r, version)["name"] for r in (x["run"], x["peer_run"])]
+            if x["action"] != "send":
+                route.reverse()
+            need(route in versions[version]["routes"], "route missing")
+        activation(x["run"], x["authority"])
+
+    for n, x in enumerate(proof["turns"], 1):
+        check_turn(x)
+        need(x["seq"] == n and x["run"] == run and x["authority"] == proof["activation"])
+        need((x["action"], x["outcome"]) in (("wait", "received"), ("send", "sent"), ("ready", "observed")))
+        if x["action"] == "wait":
+            sent = next(sources)
+            check_turn(sent)
+            need(sent["action"] == "send" and sent["outcome"] == "sent" and sent["id"] == x["source"]
+                 and x["end_us"] < x["deadline_us"] and sent["terminal_decision"] < x["terminal_decision"]
+                 and sent["peer_run"] == run and sent["run"] == x["peer_run"]
+                 and sent["key"] == x["key"] and sent["sha256"] == x["sha256"], "unbound receive")
+        else:
+            need(x["source"] is None)
+    need(next(sources, None) is None, "excess source proof")
 
 
 def audit(folder, seal, journal=None):
@@ -473,6 +546,10 @@ def audit(folder, seal, journal=None):
     need(len({e["operation"] for e in (work, judge, check)}) == 3)
     sub = sealed["submission"]
     target = digest(["submission/2", r["run"], work["operation"], r["fingerprint"], sub])
+    team = (sealed.get("capture") or {}).get("collaboration")
+    if team is not None:
+        collaboration(team, work, r["run"], sealed["capture"])
+        target = digest(["submission/3", r["run"], work["operation"], r["fingerprint"], sub, team])
     need(target == sealed["seal"])
     verify_manifest(folder, r, sealed)
     t = dict(plan=p, submission=sub, seal=target, key=d["key"])
@@ -482,7 +559,7 @@ def audit(folder, seal, journal=None):
     if p["method"] == "workspace.1":
         need(journal is None, "workspace audit covers the sealed handoff only")
         expected, findings = workspace(r, work, sealed)
-        scope = "sealed_workspace_and_assessment"
+        scope = "sealed_workspace_and_assessment" if team is None else "workspace_assessment_and_controller_collaboration"
     elif p["method"] == "repair.1":
         expected, findings = repair(r, sub, journal)
         scope = "journal_actions_and_development_assessment"

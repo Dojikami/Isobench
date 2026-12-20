@@ -91,13 +91,18 @@ impl Admission<'_> {
     // Workload and evaluation are separate activities. The latter can fund
     // the assessor and checker under distinct represented actors.
     pub(super) fn shares(&self, db: &Connection, commit: bool) -> Result<Amounts> {
+        let session = !self.evaluation && self.pins.session_sha.is_some();
+        let collective = if session {
+            crate::organization::available(db, self.activity, self.actor)?
+        } else {
+            None
+        };
+        let tools = self.pins.tool.is_some()
+            && (!session || crate::organization::activity_tools(db, self.activity)?);
         let mut amounts = Amounts::new();
         let mut wanted = Amounts::from([("admissions".into(), 1)]);
         if let Some(tariff) = &self.tariff {
-            for tool in [false, true]
-                .into_iter()
-                .filter(|t| !*t || self.pins.tool.is_some())
-            {
+            for tool in [false, true].into_iter().filter(|t| !*t || tools) {
                 for (u, n) in tariff.maximum(tool)? {
                     wanted
                         .entry(u)
@@ -135,6 +140,11 @@ impl Admission<'_> {
             let mut n = assignment.min(activity);
             if let Some(scope) = ceiling {
                 n = n.min(available(db, scope, &unit)?.context("budget_frozen")?);
+            }
+            if let Some(shared) = &collective {
+                let free = *shared.get(&unit).context("unfunded organization unit")?;
+                ensure!(free >= min, "budget_exhausted organization {unit}");
+                n = n.min(free);
             }
             if n < min {
                 match unit.as_str() {

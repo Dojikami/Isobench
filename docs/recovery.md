@@ -125,7 +125,7 @@ of the directory cannot re-establish ownership.
    and outstanding obligations before changing the writer.
 2. For pre-transition schema 1401 through VT5.1, run
    `isobench --home HOME integrity --migrate-locks` offline as the
-   original owner. Follow this with [integrity --upgrade](history.md#upgrade-to-schema-2000).
+   original owner. Follow this with [integrity --upgrade](history.md#upgrade-to-schema-2001).
    Installations on 0.16.4 and schemas before 1401 use the upgrade directly.
    Check the original home and checkpoint paths before either command.
    Existing `control/1` review stores are outside this transition.
@@ -297,8 +297,8 @@ When N is still current, use exact-cut verification unless an independent
 portable import has advanced the evidence store. In that case forward
 verification restores the later admission with zero SQLite changes. The verifier reconstructs the
 authenticated image at N in isolation and requires a contiguous
-`recovery/4` suffix under schema 2000. Earlier formats can occur in the
-prefix. After the [schema upgrade](history.md#upgrade-to-schema-2000),
+`recovery/4` suffix under schema 2001. Earlier formats can occur in the
+prefix. After the [schema upgrade](history.md#upgrade-to-schema-2001),
 rehearse a new full set. For each sequence it checks
 installation, generation, predecessor, authority, intent, checkpoint,
 changes and before values. Authorized abandonment advances history

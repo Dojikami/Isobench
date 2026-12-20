@@ -468,6 +468,7 @@ pub fn serve(root: &Path) -> Result<()> {
     let mut store = Store::resident(root)?;
     store.history.check_session(&store.db)?;
     store.permit("administer", "*")?;
+    crate::organization::interrupt_waits(&mut store)?;
     let mut listener = channel::Listener::bind(&store.root)?;
     let (send, queue) = mpsc::sync_channel(32);
     store.runtime = Some(Runtime {

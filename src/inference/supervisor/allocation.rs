@@ -8,7 +8,7 @@ use wire::Output;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Authority {
     pub execute: String,
-    pub tool: String,
+    pub tool: Option<String>,
     pub inference: String,
     pub revision: i64,
     pub expires: i64,
@@ -16,6 +16,7 @@ pub(crate) struct Authority {
 
 struct Work<'a> {
     lease: control::Lease<'a>,
+    cleaning: &'a AtomicBool,
     frame: &'a Value,
     journal: Journal,
     harness: Session,
@@ -25,6 +26,15 @@ struct Work<'a> {
     started: Instant,
     phase: &'static str,
     progress: Progress,
+}
+
+pub(super) fn fence(lease: &control::Lease<'_>, cleaning: &AtomicBool) {
+    // A failed pipe write can get here while the activation guard is
+    // still held. Never send a second watchdog transition or reset its clock.
+    if !cleaning.load(Ordering::Acquire) {
+        lease.end_execution();
+        cleaning.store(true, Ordering::Release);
+    }
 }
 
 impl Work<'_> {
@@ -43,16 +53,23 @@ impl Work<'_> {
     }
     fn coordinate(&self, seq: u32, request: &Coordination) -> Result<String> {
         let operation = crate::id();
-        let deadline = match request {
-            Coordination::Wait { timeout_ms, .. } => self
-                .end
-                .min(Instant::now() + Duration::from_millis(*timeout_ms)),
-            _ => self.end,
+        let (deadline, wait_until_us) = match request {
+            Coordination::Wait { timeout_ms, .. } => {
+                let start = crate::organization::micros()?;
+                (
+                    self.end
+                        .min(Instant::now() + Duration::from_millis(*timeout_ms)),
+                    Some(start + (*timeout_ms as i64) * 1000),
+                )
+            }
+            _ => (self.end, None),
         };
         loop {
             self.check()?;
             ensure!(Instant::now() < deadline, supervision::Deadline);
-            let reply = self.lease.coordinate(&operation, seq, request, deadline)?;
+            let reply = self
+                .lease
+                .coordinate(&operation, seq, request, deadline, wait_until_us)?;
             self.check()?;
             ensure!(Instant::now() < deadline, supervision::Deadline);
             if let Some(text) = reply {
@@ -86,6 +103,7 @@ impl Work<'_> {
             supervision::Deadline
         );
         let runtime = budget.plan.runtime.clone();
+        let abort = || fence(&self.lease, self.cleaning);
         let max_calls = runtime.as_ref().map_or(64, Runtime::max_calls);
         let turn = runtime
             .as_ref()
@@ -120,7 +138,7 @@ impl Work<'_> {
             let begin = self.elapsed();
             let deadline = (Instant::now() + turn).min(self.end);
             self.harness
-                .send_checked(&message, deadline, || self.lease.check())?;
+                .send_fenced(&message, deadline, || self.lease.check(), abort)?;
             let reply = loop {
                 let value = self.harness.receive(deadline, || self.check())?;
                 self.check()?;
@@ -174,7 +192,7 @@ impl Work<'_> {
             let op = crate::id();
             child.assignment = Some(crate::id().try_into().map_err(anyhow::Error::msg)?);
             child.authorization = if tool {
-                self.authority.tool.clone()
+                self.authority.tool.clone().context("no tool permission")?
             } else {
                 self.authority.inference.clone()
             };
@@ -196,10 +214,14 @@ impl Work<'_> {
             );
             let discovery = (Instant::now() + remaining.min(Duration::from_secs(10))).min(self.end);
             let setup = Instant::now();
-            let (session, reuse, mode) =
-                channels.connect(tool, self.frame[protocol].clone(), &plan, discovery, || {
-                    self.check()
-                })?;
+            let (session, reuse, mode) = channels.connect(
+                tool,
+                self.frame[protocol].clone(),
+                &plan,
+                discovery,
+                || self.check(),
+                abort,
+            )?;
             let setup_us = setup.elapsed().as_micros();
             self.check()?;
             self.phase = "offer";
@@ -207,14 +229,15 @@ impl Work<'_> {
             let transport = self.frame[protocol]["run_transport"] == true;
             if transport {
                 ensure!(session.transport_idle(), "transport lost before offer");
-                session.send_checked(
+                session.send_fenced(
                     &json!({"schema":"transport.start/1","operation":op,
                     "offer_sha":sha}),
                     discovery,
                     || self.check(),
+                    abort,
                 )?;
             }
-            session.send_checked(&offer, discovery, || self.check())?;
+            session.send_fenced(&offer, discovery, || self.check(), abort)?;
             self.phase = if tool { "tool_accept" } else { "discovery" };
             let accepted = session.receive(discovery, || self.check())?;
             let accept_us = offered.elapsed().as_micros();
@@ -250,10 +273,11 @@ impl Work<'_> {
                     governance::now()? < child.expires && Instant::now() < deadline,
                     supervision::Deadline
                 );
-                session.send_checked(
+                session.send_fenced(
                     &activation,
                     deadline.min(Instant::now() + Duration::from_millis(120)),
                     || lease.fast(),
+                    abort,
                 )
             })?;
             self.phase = "service_reply";
@@ -275,7 +299,7 @@ impl Work<'_> {
                 worker = Some(pid);
                 false
             } else {
-                session.retain(reuse)?
+                session.retain_checked(reuse, || self.lease.fast())?
             };
             self.check()?;
             budget.observe(tool, &result)?;
@@ -296,7 +320,7 @@ impl Work<'_> {
                 return Ok(json!({"failure":Failure::Restricted}));
             }
             if !reuse && !transport {
-                channels.retire(tool)?;
+                channels.retire(tool, || self.lease.fast())?;
             }
             generated |= !tool;
             message = json!({"seq":seq,"action":call.action,"result":result.text});
@@ -424,7 +448,13 @@ pub(super) fn run(
         confirm["schema"] == "agent.activate/1"
             && confirm["challenge"] == challenge
             && confirm["scope"] == frame["scope"]
-            && [&authority.execute, &authority.tool, &authority.inference]
+            && authority
+                .tool
+                .as_ref()
+                .map_or(plan.team && plan.count("calls") == 0, |s| {
+                    crate::catalog::sha(s)
+                })
+            && [&authority.execute, &authority.inference]
                 .into_iter()
                 .all(|d| crate::catalog::sha(d))
             && authority.revision > 0
@@ -444,6 +474,7 @@ pub(super) fn run(
         .min(Instant::now() + Duration::from_secs((authority.expires - now) as u64));
     let mut work = Work {
         lease,
+        cleaning,
         frame,
         journal,
         harness,
@@ -479,8 +510,7 @@ pub(super) fn run(
     };
     let runtime = budget.plan.runtime.is_some();
     if runtime {
-        work.lease.end_execution();
-        cleaning.store(true, Ordering::Release);
+        fence(&work.lease, cleaning);
     }
     let mut stop_sent = None;
     if budget.plan.runtime.is_some() && result.get("failure").is_some() {

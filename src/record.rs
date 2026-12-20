@@ -264,13 +264,18 @@ impl Record {
                     }
                 }
                 Event::Seal {
-                    submission, seal, ..
+                    submission,
+                    seal,
+                    capture,
                 } if stage == Executing => {
                     submission.validate(&self.definition.plan)?;
-                    ensure!(
-                        self.seal(op, submission)? == *seal,
-                        "submission digest mismatch"
-                    );
+                    let expected =
+                        if let Some(c) = capture.as_ref().filter(|c| c.collaboration.is_some()) {
+                            c.team_seal(self, op, submission)?
+                        } else {
+                            self.seal(op, submission)?
+                        };
+                    ensure!(expected == *seal, "submission digest mismatch");
                     Sealed
                 }
                 Event::Assessed { assessment } if stage == Assessing => {

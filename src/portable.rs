@@ -530,6 +530,9 @@ impl Action {
                         Some(json!({"id":key,"from":digest(&r)?,"method":"stage-only/1"})),
                     )
                 } else {
+                    if preservation::permit_record(&db, &r)? {
+                        omissions[0] = "live authority, peer message content, service journals, credentials and unrelated revisions omitted. Includes historical team decisions".into();
+                    }
                     for (_, bytes) in preservation::objects(&r)? {
                         pkg.object(bytes);
                     }

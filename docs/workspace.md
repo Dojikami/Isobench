@@ -336,6 +336,14 @@ chat and tool trees in parallel and includes prior failed stops in the
 result. False means at least one tree lacked confirmation. A missing
 observation is unknown.
 
+During execution, service retirement polls the lease through cooperative
+close and tree confirmation. Losing the lease leaves that slot owned for
+terminal cleanup. A stalled write signals the receiving tree and fences
+execution before waiting for termination, with the activation guard still
+held when dispatch is in progress. This transition is one-way. It cannot
+renew the lease, replay an offer or restart the cleanup clock. Controller
+EOF and an unresponsive supervisor retain independent emergency exits.
+
 After fencing its lease, the supervisor can spend 40 ms sending a stop,
 allow a failed workload launcher 850 ms to report exit and give service
 launchers 160 ms to cooperate. Local tree termination polls for up to

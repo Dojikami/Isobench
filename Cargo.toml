@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "isobench"
-version = "0.20.0"
+version = "0.20.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Run, verify and compare bounded AI experiments"
@@ -22,7 +22,7 @@ sha2 = "0.10"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version="0.61.2", features=["Win32_Security","Win32_System_IO","Win32_System_Pipes","Win32_System_Threading","Win32_Foundation","Win32_Storage_FileSystem"] }
+windows-sys = { version="0.61.2", features=["Win32_Security","Win32_System_IO","Win32_System_Performance","Win32_System_Pipes","Win32_System_Threading","Win32_Foundation","Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

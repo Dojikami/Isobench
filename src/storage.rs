@@ -17,7 +17,7 @@ use wire::digest;
 pub(crate) mod locks;
 pub(crate) use locks::{Live, RecoveryLocks, home_path};
 
-const SCHEMA: i64 = 2000;
+const SCHEMA: i64 = 2001;
 
 // Preserve historical row contents and identities. Replace the v901
 // state guards and widen the assignment decision key in one transaction.
@@ -117,7 +117,10 @@ fn migrate(db: &Connection) -> Result<()> {
         db.execute_batch(include_str!("replication.sql"))?;
         db.execute_batch(include_str!("analysis.sql"))?;
     }
-    db.execute_batch(include_str!("organization.sql"))?;
+    if from < 2000 {
+        db.execute_batch(include_str!("organization.sql"))?;
+    }
+    db.execute_batch(include_str!("exchange.sql"))?;
     // Only the installation owner receives newly introduced actions.
     // Fresh installations receive all grants from governance::bootstrap.
     if db.query_row(
@@ -146,7 +149,8 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
     ensure!(
         matches!(
             v,
-            0 | 9 | 901..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400 | 1401 | 1700 | SCHEMA
+            0 | 9 | 901
+                ..=908 | 1000 | 1100 | 1101 | 1200 | 1300 | 1400 | 1401 | 1700 | 2000 | SCHEMA
         ),
         "incompatible controller schema"
     );

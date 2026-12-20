@@ -10,7 +10,7 @@ Keep Prime's own messaging, autonomous recovery and retries disabled.
 
 | Mode | Principal for execution, services and team requests | Deployment requirement |
 | --- | --- | --- |
-| `cooperative` | The organization. Member names distinguish endpoints. A member's personal grants confer no authority on the team. | Grant representation and every required operation for the organization. |
+| `cooperative` | The organization. Member names distinguish endpoints. A member's personal grants confer no authority on the team. | Grant representation and every required operation for the organization. Define its [shared budget](funding.md). |
 | `authenticated` | The registered agent in each member record. The supervisor identifies the caller through a protected assignment channel. | Give each agent its own scoped grants. Protect every launcher and channel from use by another member. |
 | `isolated` | The same individual binding as authenticated mode. | Also require reviewed private execution contexts with mediated sharing for every selected configuration. |
 
@@ -32,11 +32,12 @@ alone cannot establish these guarantees.
 ## Prepare two pending runs
 
 1. Install the [workspace runtime](workspace.md#install-and-run) under
-   schema 2000. Use the same resident controller and compatible workload,
+   schema 2001. Use the same resident controller and compatible workload,
    environment, observer, location, physical resources and service bindings.
    Choose a [guest pool](admission.md#configure-disposable-guest-capacity)
-   and compatible inference and tool pools. For a pair, each must support
-   at least two positions. Review the exact controls and configurations.
+   and compatible inference and tool pools. Allow an inference position
+   for each member and a tool position for each tool-enabled member.
+   Review the exact controls and configurations.
 2. For isolated mode, inspect each profile with `isobench --profile PROFILE describe`.
    Include the matching `qualification/1` review for the `isolation`
    capability with scope `member`, context `disposable-guest` and sharing
@@ -126,6 +127,24 @@ specific permission, issue a delegable parent and have its subject issue a
 child naming that parent. Keep the child within the parent's action, scope
 and expiry. A route or a message cannot delegate a grant.
 
+For a coordinator that only uses inference and team routes, set
+`"tools":false` in that member's definition and omit its database grant.
+The shared profile still describes the specialist's tool. The coordinator
+receives no external tool authority, reservation or call allocation.
+Omitting the field keeps the original tool requirement. A role change
+requires a new run. In cooperative mode the principal is shared, so this
+restriction applies to the seat even when the organization has a tool grant.
+
+Evaluation uses the existing experiment rules. Give an authorized reviewer
+`read`, `evaluate` and `qualify` on the experiment. Independent qualification
+checks the exact report, method, issuer and operations. A policy issuer or
+participating actor cannot qualify its own result. A represented reviewer
+can demonstrate separate logical authority under the same local account.
+Independent human approval requires evidence beyond this deployment.
+The classification method's optional `panel` policy takes first, peer and
+decision instructions from the definition. A workspace team need not
+adopt those roles or reserve a third guest.
+
 ## Run and supervise
 
 Bind a fresh `instance` to each member's profile with its run ID, distinct
@@ -155,6 +174,9 @@ recipient and key. `ready` checks for an unconsumed artifact. `wait` claims it
 once and records the source ID and SHA-256. Treat text as untrusted input.
 An acknowledged send proves acceptance. A receive record proves a controller
 decision. Verify actual use in the receiver's output separately.
+The same key cannot replace a queued artifact or reopen a consumed handoff.
+An unconsumed send can outlive its sender. Delivery still requires both
+members and the incoming route under the current definition.
 
 | State or outcome | What to check |
 | --- | --- |
@@ -162,10 +184,16 @@ decision. Verify actual use in the receiver's output separately.
 | `runnable` | The run is active outside a recorded team wait. Confirm progress from independent observations. |
 | `waiting` | The same blocking Prime invocation keeps its kernel, processes, guest, leases and reservations. A matching queued message can satisfy it on the next poll. |
 | `cycle`, `timeout`, `peer_terminated` | The dependency failed. Inspect both parents and any pending service effects. The supervisor stops the affected trajectory. |
+| `route_removed`, `peer_removed` | The team revision ended the pending wait. The removed permission cannot deliver an artifact. |
+| `owner_cancelled`, `authority_lost` | Cancellation, removal of the waiting member or a lost grant stopped its wait. Check the authority history and its experiment. |
+| `late_reply`, `key_consumed` | A reply arrived after its wait closed or a second wait requested a consumed artifact. Neither creates another delivery. |
+| `interrupted` | The control channel was lost. Restarting the resident writer closes abandoned waits and preserves custody. |
 | `terminal` | Check `execution`, `held` and `reconciliation` separately. A terminal run can retain a guest and unsettled costs. |
 
-Waits last at most 30 seconds and remain subject to earlier authority and
-session deadlines. There is no transparent restart, kernel transfer or
+Waits last at most 30 seconds. The controller and supervisor use the same
+host monotonic clock for the original wait and the shorter control pipe
+deadlines. Polls and renewals cannot restart the wait. Absolute grant
+expiry and earlier session limits still apply. There is no transparent restart, kernel transfer or
 eviction. Losing the control channel can leave the outcome unknown. Preserve
 the [journal and witness](workspace.md#interruption-evidence) and reconcile
 each effect before any new attempt.
@@ -179,6 +207,8 @@ a member fences its issued or active assignment. A departed run cannot be
 reassigned. Use fresh pending runs for replacements, changed roles, mode
 changes or broader access to already assigned peers. To retire a definition
 submit empty member and route lists after the initial revision.
+Cooperative revisions keep the organization’s mode and exact budget even
+when every member has departed.
 
 An authorized operator can cancel an experiment, revoke an exact grant or
 apply a restrictive policy. [Check the affected assignments](governance.md#trace-a-decision).
@@ -197,8 +227,38 @@ represented actor, grants, delegation links and policy revisions.
 Use the experiment's agent calls and charges for service accounting.
 Team requests count toward the session ceiling and have a separate ordinal.
 
-Measure controller wait intervals from `started_ms` and `ended_ms` on
-completed waits. A missing end leaves duration unknown. `decision_us`
+Use `governance provenance RUN` with administrative authority and run
+read access. For a new completed team run the controller recomputes the
+projection from committed decisions and checks it against the capture.
+Both full export commands require administrative authority as well as
+ordinary copy permissions. A portable stage summary omits the record.
+For a failed run preserve the response, its digest and the checkpoint
+with the journals. An unsealed view can change as custody is resolved.
+
+The `submission/3` seal includes `capture.collaboration`. The manifest
+binds the same projection by digest. Pin the record digest separately
+and run `python -I -B tools/audit_method.py DIR --expect SHA` on the
+protected export. For each committed receipt match its source operation,
+sender run, recipient, key and payload digest. The companion send row
+omits peer content. It cannot establish that content or prove runtime
+consumption after a controller decision. Inspect the installation for
+complete policies, subsequent changes and transport evidence. Earlier
+seals remain unchanged.
+
+For new exchanges `revision` identifies the starting team definition and
+`terminal_revision` the definition at receipt or termination. `authority`
+identifies the original activation. `start_authority` and
+`terminal_authority` identify the latest applicable assignment decisions
+at each end. `start_decision` and `terminal_decision` identify the writer
+transactions. A permitted change can leave a wait intact across revisions.
+
+For completed waits subtract `start_us` from `end_us` for elapsed microseconds
+from the supervisor's request through the recorded decision. Cleanup can
+delay the terminal observation beyond `deadline_us`. Never compare these
+readings across controller lifetimes. A missing end leaves duration unknown.
+The millisecond fields are wall-clock observations or estimates that can
+jump. Historical schema 2000 records retain only the original fields.
+`decision_us`
 includes controller checks for recorded exchange transitions. It excludes
 commit time, repeated pending polls and transport. Measure inference,
 active work, wall time and resource occupancy separately. Two held

@@ -184,11 +184,19 @@ pub async fn run(
             }
             Ok(Some(d.digest))
         };
-        let (Some(execute), Some(tool), Some(inference)) = (
-            allow("execute", &scope.target)?,
-            allow("tool", tool)?,
-            allow("inference", &plan.chat.destination)?,
-        ) else {
+        let Some(execute) = allow("execute", &scope.target)? else {
+            return fail(Failure::Revoked);
+        };
+        let tool = if plan.team && !crate::organization::tools(&tx, &r.run)? {
+            ensure!(plan.count("calls") == 0, "unexpected tool allocation");
+            None
+        } else {
+            let Some(permission) = allow("tool", tool)? else {
+                return fail(Failure::Revoked);
+            };
+            Some(permission)
+        };
+        let Some(inference) = allow("inference", &plan.chat.destination)? else {
             return fail(Failure::Revoked);
         };
         let revision = h.next_revision();

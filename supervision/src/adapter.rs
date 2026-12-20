@@ -71,13 +71,20 @@ impl Session {
     }
     /// Confirm the owned local tree independently of the state of its pipes.
     pub fn stop_and_wait(&mut self) -> bool {
+        self.stop_checked(|| Ok(())).unwrap_or(false)
+    }
+    /// During a trajectory, poll the lease throughout cooperative close and
+    /// tree confirmation. An interrupted close keeps ownership for teardown.
+    pub fn stop_checked(&mut self, mut check: impl FnMut() -> Result<()>) -> Result<bool> {
         if let Some(b) = self.stopped {
-            return b;
+            return Ok(b);
         }
         self.input.take();
         if !self.cooperative_stop.is_zero() {
             let until = Instant::now() + self.cooperative_stop;
+            self.cooperative_stop = Duration::ZERO;
             while Instant::now() < until {
+                check()?;
                 if self.child.try_wait().is_ok_and(|s| s.is_some()) {
                     break;
                 }
@@ -85,13 +92,13 @@ impl Session {
             }
         }
         let stopped = if let Some(tree) = &self.tree {
-            tree.stop(&mut self.child)
+            tree.stop_checked(&mut self.child, check)?
         } else {
             let _ = self.child.kill();
             self.child.wait().is_ok()
         };
         self.stopped = Some(stopped);
-        stopped
+        Ok(stopped)
     }
     pub fn idle(&mut self) -> bool {
         matches!(self.transport, Transport::Ordinary)
@@ -138,12 +145,22 @@ impl Session {
     /// A successful reply can race a descendant which closed or redirected
     /// its output. Verify membership before caching even the last request.
     pub fn retain(&mut self, persistent: bool) -> Result<bool> {
+        self.retain_checked(persistent, || Ok(()))
+    }
+    pub fn retain_checked(
+        &mut self,
+        persistent: bool,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
         if persistent && self.idle() {
             return Ok(true);
         }
         // One-use workers also own transports. Close their input first
         // and retain the bounded grace selected by the trusted launcher.
-        ensure!(self.stop_and_wait(), "unconfirmed adapter tree termination");
+        ensure!(
+            self.stop_checked(check)?,
+            "unconfirmed adapter tree termination"
+        );
         Ok(false)
     }
     pub fn poll(&self) -> Result<Option<Value>> {
@@ -252,7 +269,16 @@ impl Session {
         &mut self,
         message: &Value,
         deadline: Instant,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.send_fenced(message, deadline, check, || {})
+    }
+    pub fn send_fenced(
+        &mut self,
+        message: &Value,
+        deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
+        abort: impl FnOnce(),
     ) -> Result<()> {
         ensure!(
             !matches!(self.transport, Transport::Invalid),
@@ -292,6 +318,12 @@ impl Session {
         })();
         if result.is_err() {
             self.cooperative_stop = Duration::ZERO;
+            // Revoke the receiving tree before granting any cleanup grace.
+            // Keep the admission guard until the stop result is recorded.
+            if let Some(tree) = &self.tree {
+                tree.terminate();
+            }
+            abort();
             self.stop_and_wait();
         }
         result

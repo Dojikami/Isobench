@@ -202,15 +202,23 @@ mod host {
 
 impl Tree {
     pub fn stop(&self, child: &mut Child) -> bool {
+        self.stop_checked(child, || Ok(())).unwrap_or(false)
+    }
+    pub(crate) fn stop_checked(
+        &self,
+        child: &mut Child,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
         self.terminate();
         let until = Instant::now() + Duration::from_millis(500);
         loop {
             if child.try_wait().is_ok_and(|s| s.is_some()) && self.empty() {
-                return true;
+                return Ok(true);
             }
             if Instant::now() >= until {
-                return false;
+                return Ok(false);
             }
+            check()?;
             thread::sleep(Duration::from_millis(4));
         }
     }

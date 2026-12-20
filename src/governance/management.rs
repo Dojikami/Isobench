@@ -16,6 +16,10 @@ pub enum Cli {
     Team {
         organization: String,
     },
+    /// Restricted collaboration status, including interrupted assignments without a seal.
+    Provenance {
+        run: String,
+    },
     Audit {
         #[arg(long)]
         actor: Option<String>,
@@ -259,6 +263,7 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
         }
     }
     response["reassessed"] = assignment::reassess(db, h)?.into();
+    crate::organization::restrict(db)?;
     Ok(response)
 }
 fn apply(store: &mut Store, file: &Path, cmd: String) -> Result<Value> {
@@ -384,6 +389,10 @@ impl Cli {
             ),
             Self::List => list(&store.db),
             Self::Team { organization } => crate::organization::show(&store.db, &organization),
+            Self::Provenance { run } => {
+                store.permit("read", &store.run_scope(&run)?)?;
+                crate::organization::proof::report(store, &run)
+            }
             Self::Audit { actor } => {
                 let mut entries = vec![];
                 // Link checks only to effects recorded by the corresponding

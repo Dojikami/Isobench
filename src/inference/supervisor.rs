@@ -268,10 +268,13 @@ impl Channels {
     }
     // Keep the owner in its slot from spawn through handshake, dispatch
     // and close receipt. A failed stop stays there with its negative result.
-    fn retire(&mut self, tool: bool) -> Result<()> {
+    fn retire(&mut self, tool: bool, check: impl FnMut() -> Result<()>) -> Result<()> {
         let slot = self.slot(tool);
         if let Some((_, session)) = slot {
-            ensure!(session.stop_and_wait(), "unconfirmed adapter termination");
+            ensure!(
+                session.stop_checked(check)?,
+                "unconfirmed adapter termination"
+            );
             *slot = None;
         }
         Ok(())
@@ -293,6 +296,7 @@ impl Channels {
         allocation: &Allocation,
         deadline: Instant,
         mut check: impl FnMut() -> Result<()>,
+        abort: impl FnOnce(),
     ) -> Result<(&mut Session, bool, &'static str)> {
         let (program, mut args, persistent, transport, mut sha) = if tool {
             let a: ToolAdapter = serde_json::from_value(config)?;
@@ -345,7 +349,7 @@ impl Channels {
             }
             // Only replace a lost channel before offering this operation.
             // Once sent, even a broken write never triggers redelivery.
-            self.retire(tool)?;
+            self.retire(tool, &mut check)?;
             if compatible { "idle_lost" } else { "changed" }
         } else if transport {
             "transport_opened"
@@ -365,7 +369,7 @@ impl Channels {
         if transport {
             let mut binding = json!({"schema":"transport.open/1","service":if tool {"tool"} else {"chat"},
                 "run":allocation.run,"parent":allocation.parent,"instance_sha":allocation.instance_sha});
-            session.send_checked(&binding, deadline, &mut check)?;
+            session.send_fenced(&binding, deadline, &mut check, abort)?;
             binding["schema"] = json!("transport.ready/1");
             ensure!(
                 session.receive(deadline, check)? == binding,
@@ -373,7 +377,12 @@ impl Channels {
             );
             session.bind_transport()?;
         } else if persistent {
-            session.send_checked(&json!({"schema":"session.open/1"}), deadline, &mut check)?;
+            session.send_fenced(
+                &json!({"schema":"session.open/1"}),
+                deadline,
+                &mut check,
+                abort,
+            )?;
             ensure!(
                 session.receive(deadline, check)? == json!({"schema":"session.ready/1"}),
                 "adapter session unavailable"
@@ -407,15 +416,18 @@ fn control(cleaning: Arc<AtomicBool>) -> mpsc::Receiver<Value> {
             }
         }
         drop(tx);
-        // Fallback for a stuck preparatory call before the first lease.
-        let until = Instant::now() + control::CLEANUP;
-        std::thread::sleep(Duration::from_millis(500));
-        if cleaning.load(Ordering::Acquire) {
-            std::thread::sleep(until.saturating_duration_since(Instant::now()));
-        }
-        std::process::exit(1);
+        eof_fence(&cleaning);
     });
     rx
+}
+
+fn eof_fence(cleaning: &AtomicBool) -> ! {
+    let until = Instant::now() + control::CLEANUP;
+    std::thread::sleep(Duration::from_millis(500));
+    if cleaning.load(Ordering::Acquire) {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    }
+    std::process::exit(1);
 }
 
 pub(super) fn channel(store: &mut Store) -> Result<Session> {
@@ -595,6 +607,7 @@ pub fn run() -> Result<()> {
             &allocation,
             deadline,
             || contact(&input),
+            || {},
         )?;
         journal.append("received",json!({"allocation":allocation,"owner":owner,"settings":control::settings(&allocation),"offer":sha,"actor":allocation.actor,
             "adapter_session":mode,"setup_us":setup.elapsed().as_micros(),
@@ -691,7 +704,7 @@ pub fn run() -> Result<()> {
         )?;
         journal.reply(value.clone())?;
         if !reuse {
-            channels.retire(false)?;
+            channels.retire(false, || Ok(()))?;
         }
     }
     Ok(())

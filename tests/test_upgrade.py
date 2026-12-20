@@ -41,7 +41,7 @@ class Upgrade:
         self.cli("integrity", "--upgrade")
         self.cli("integrity")
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2000,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2001,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT subject,target FROM grants WHERE action='analyze'").fetchall(),
                              [("local", "*")])
@@ -130,6 +130,7 @@ class M10ToolUpgrade(FromAdmission, ToolUpgrade):
 class FromM192:
     source = "ISOBENCH_M192"
     version = "isobench 0.19.3"
+    schema = 1700
 
     def upgrade(self):
         def records(db):
@@ -139,17 +140,25 @@ class FromM192:
 
         store = self.home / "controller.sqlite"
         with closing(sqlite3.connect(store)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1700,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (self.schema,))
             prior = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             retained = records(db)
+            teams = {}
+            if self.schema == 2000:
+                for table in ("teams", "seats", "exchanges"):
+                    teams[table] = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
         view = super().upgrade()
         with closing(sqlite3.connect(store)) as db:
             history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             self.assertEqual(history[:-1], prior)
-            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1700 2000")
+            self.assertEqual(json.loads(history[-1][1])["decision"], f"schema.upgrade {self.schema} 2001")
             self.assertEqual(records(db), retained)
             for table in ("teams", "seats", "exchanges"):
-                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
+                rows = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                untouched = teams.get(table, [])
+                if table == "exchanges":
+                    untouched = [row + (None,)*8 for row in untouched]
+                self.assertEqual(rows, untouched)
         return view
 
 
@@ -181,6 +190,24 @@ class M192GuestUpgrade(FromM192, Upgrade, Custody):
         view = self.upgrade()
         for field in ("reservations", "execution_evidence"):
             self.assertEqual(view[field], retired[field])
+
+
+class FromM20RC1(FromM192):
+    source = "ISOBENCH_M20RC1"
+    version = "isobench 0.20.0"
+    schema = 2000
+
+
+class M20InferenceUpgrade(FromM20RC1, InferenceUpgrade):
+    pass
+
+
+class M20ToolUpgrade(FromM20RC1, ToolUpgrade):
+    pass
+
+
+class M20GuestUpgrade(FromM20RC1, M192GuestUpgrade):
+    pass
 
 
 class FromVT3:
@@ -424,7 +451,7 @@ class CompletionUpgrade(Upgrade, ServiceFixture):
         with closing(sqlite3.connect(self.home / "controller.sqlite")) as db:
             history = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
             self.assertEqual(history[:-1], prior)
-            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 2000")
+            self.assertEqual(json.loads(history[-1][1])["decision"], "schema.upgrade 1401 2001")
             for table in ("replications", "analysis_revisions", "analysis_inputs"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
         checkpoint = self.cli("integrity")

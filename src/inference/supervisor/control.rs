@@ -3,23 +3,8 @@
 //! ownership digest binds every subsequent message to this one offer.
 use super::*;
 use crate::harness::Coordination;
+use crate::organization::TeamCall;
 use std::{cell::Cell, sync::OnceLock};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TeamCall {
-    operation: String,
-    seq: u32,
-    request: Coordination,
-    until_ms: u64,
-}
-
-fn wall_ms() -> Result<u64> {
-    Ok(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?)
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -245,15 +230,21 @@ impl<'a> Lease<'a> {
         seq: u32,
         request: &Coordination,
         deadline: Instant,
+        wait_until_us: Option<i64>,
     ) -> Result<Option<String>> {
         self.fast()?;
-        let now = wall_ms()?;
+        // Charge time already spent on the pipe against the same lease.
+        let now = crate::organization::micros()?;
         let left = self
             .remaining()
             .min(deadline.saturating_duration_since(Instant::now()));
-        let until = now + left.as_millis() as u64;
+        let mut until = now + i64::try_from(left.as_micros())?;
+        if let Some(end) = wait_until_us {
+            until = until.min(end);
+        }
         ensure!(until > now, supervision::Deadline);
-        let team = json!({"operation":operation,"seq":seq,"request":request,"until_ms":until});
+        let team = json!({"operation":operation,"seq":seq,"request":request,
+            "until_us":until,"wait_until_us":wait_until_us});
         self.renew(Some(team), deadline)
     }
 
@@ -345,15 +336,7 @@ impl Link {
         let reply = self.renewal(value, |call| {
             let (store, parent) = resident.context("team requires resident controller")?;
             ensure!(Instant::now() < deadline, supervision::Deadline);
-            crate::organization::coordinate(
-                store,
-                parent,
-                revision,
-                &call.operation,
-                call.seq,
-                &call.request,
-                call.until_ms,
-            )
+            crate::organization::coordinate(store, parent, revision, &call, deadline)
         })?;
         session.send(
             &reply,
@@ -380,14 +363,7 @@ impl Link {
         );
         if let Some(team) = value.get("team") {
             let call: TeamCall = serde_json::from_value(team.clone())?;
-            call.request.validate()?;
-            let remaining = call.until_ms.saturating_sub(wall_ms()?);
-            ensure!(
-                crate::valid_id(&call.operation)
-                    && (1..=64).contains(&call.seq)
-                    && (1..=LEASE.as_millis() as u64).contains(&remaining),
-                "invalid team call"
-            );
+            call.validate(LEASE)?;
             value["result"] = json!(decide(call)?);
         }
         value["schema"] = json!("supervision.renew/1");
@@ -417,6 +393,72 @@ pub(super) fn settings(plan: &Allocation) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_activation_fences_before_stop_confirmation() -> Result<()> {
+        const CASE: &str = "ISOBENCH_TEST_STALLED_ACTIVATION";
+        let Ok(mode) = std::env::var(CASE) else {
+            for mode in ["expiry", "eof"] {
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .arg("stalled_activation_fences_before_stop_confirmation")
+                    .env(CASE, mode)
+                    .output()?;
+                assert!(result.status.success(), "{mode}: {:?}", result);
+            }
+            return Ok(());
+        };
+        // No reader. Force an actual blocked write in an owned child.
+        let mut channel =
+            Session::start(&std::env::current_exe()?, &["sleeping_pipe_target".into()])?;
+        let cache = Session::start(&std::env::current_exe()?, &["sleeping_pipe_target".into()])?;
+        let cleaning = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let end = start
+            + if mode == "expiry" {
+                Duration::from_millis(110)
+            } else {
+                Duration::from_secs(4)
+            };
+        let lease = Lease {
+            input: &rx,
+            owner: crate::id(),
+            revision: 1,
+            expiry: governance::now()? + 30,
+            since: Cell::new(start),
+            round: Cell::new(0),
+            fenced: Cell::new(false),
+            end,
+            watchdog: watchdog(start, end),
+        };
+        let marker = cleaning.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(if mode == "eof" { 90 } else { 1500 }));
+            drop(tx);
+            super::super::eof_fence(&marker)
+        });
+        let result = channel.send_fenced(
+            &json!("x".repeat(256 * 1024)),
+            end,
+            || lease.fast(),
+            || {
+                super::super::allocation::fence(&lease, &cleaning);
+                // Model a slow OS confirmation after tree termination. RC1's
+                // expiry and EOF watchdogs both preempted this close.
+                std::thread::sleep(Duration::from_millis(660));
+            },
+        );
+        assert!(result.is_err() && cleaning.load(Ordering::Acquire));
+        assert!(lease.check().is_err() && lease.round.get() == 0);
+        assert!(Session::stop_all([channel, cache]));
+        assert!(start.elapsed() < CLEANUP);
+        Ok(())
+    }
+    #[test]
+    fn sleeping_pipe_target() {
+        if std::env::args().any(|a| a == "sleeping_pipe_target") {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
     #[test]
     fn tight_expiry_fences_dispatch_but_allows_terminal_cleanup() -> Result<()> {
         // Exercise the actual watchdog in a subprocess: a stuck supervisor
@@ -483,7 +525,8 @@ mod tests {
         };
         let mut status = json!({"schema":"supervision.status/1","owner":link.owner,
             "revision":3,"challenge":crate::id(),"round":1,
-            "team":{"operation":crate::id(),"seq":1,"until_ms":wall_ms()?+1400,
+            "team":{"operation":crate::id(),"seq":1,"until_us":crate::organization::micros()?+1_400_000,
+                "wait_until_us":crate::organization::micros()?+4_900_000,
                 "request":{"action":"wait","peer":"beta","key":"reply","timeout_ms":5000}}});
         let refuse = |_| -> Result<Option<String>> { panic!("unexpected dispatch") };
         for (key, val) in [
@@ -497,7 +540,18 @@ mod tests {
             assert!(link.renewal(wrong, refuse).is_err());
         }
         for (key, val) in [
-            ("until_ms", json!(wall_ms()?)),
+            ("until_us", json!(crate::organization::micros()?)),
+            (
+                "until_us",
+                json!(crate::organization::micros()? + 5_000_000),
+            ),
+            ("wait_until_us", json!(crate::organization::micros()?)),
+            (
+                "wait_until_us",
+                json!(crate::organization::micros()? + 6_000_000),
+            ),
+            ("wait_until_us", Value::Null),
+            ("until_ms", json!(1)),
             ("operation", json!("fake")),
             ("seq", json!(65)),
             ("actor", json!("beta")),

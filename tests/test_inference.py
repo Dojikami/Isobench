@@ -116,7 +116,7 @@ class ServiceFixture(unittest.TestCase):
                                         target=target, rule=rule)))
         return self.cli("governance", "apply", path)
 
-    def hold_reply(self, cancel, service="inference"):
+    def intercept_reply(self, service):
         # A test-only pipe holds the final line AFTER durable adapter output.
         held = self.root / "held"
         proxy = self.root / "hold.py"
@@ -148,6 +148,10 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
         self.binding[service]["args"][:0] = ["-I", "-B", str(proxy), str(held)]
         self.binding[service]["dependencies"].append(str(proxy))
         self.profile.write_text(json.dumps(self.binding))
+        return held
+
+    def hold_reply(self, cancel, service="inference"):
+        held = self.intercept_reply(service)
         self.start()
         args = [*getattr(self, "run_agent", self.resume), "--command-id", "5"*32]
         with subprocess.Popen([*self.cmd, *args], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:

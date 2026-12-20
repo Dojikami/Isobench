@@ -49,7 +49,16 @@ A missing input stays missing.
 | milestone-19.1 | Version 0.19.2, schema 1700. Single-use workspace sessions, grouped native calls and protected interruption evidence. |
 | milestone-19.2 | Version 0.19.3, schema 1700. Optional assignment-scoped Windows service transport with fresh workers. Preserve original transport and teardown observations. |
 
-## Upgrade to schema 2000
+## Upgrade to schema 2001
+
+Version 0.20.1 adds [exchange timing and decision references](../src/exchange.sql).
+Schema 2000 rows retain their wall times and identifiers. New fields are
+unknown for those rows. An earlier seal has its original coverage even
+when the installation still contains separate exchange records.
+Never infer a missing collective limit from historical member grants.
+A cooperative team without a budget is for historical readback and
+restriction only. Use a fresh authorized definition under a new identifier
+for new work. As with schema 1700, a guest hold blocks this upgrade.
 
 Version 0.20.0 adds [team revisions, seats and exchanges](../src/organization.sql)
 to the controller database. Existing assignments acquire no inferred
@@ -63,7 +72,7 @@ decision.
 For new execution prefer a fresh private home with independent checkpoints.
 For an existing installation the [upgrade](../src/storage.rs) accepts
 verified schemas 9, 901 through 908, 1000, 1100, 1101, 1200, 1300, 1400,
-1401 and 1700. It applies the necessary earlier transitions in order.
+1401, 1700 and 2000. It applies the necessary earlier transitions in order.
 
 1. Rehearse offline on a disposable installation. Preserve the original
    executable, dependencies, profiles, ownership records, checkpoints and

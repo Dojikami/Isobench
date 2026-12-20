@@ -37,10 +37,11 @@ def collaborate(mode, query):
     if mode == "team-timeout":
         team("wait", "missing", timeout_ms=500)
         raise AssertionError("unexpected delivery")
-    if mode in ("team-control", "team-failure"):
+    if mode in ("team-control", "team-failure", "team-held-reply", "team-late"):
         if lead:
-            team("wait", "missing", timeout_ms=15000)
-            raise AssertionError("unexpected delivery")
+            reply = team("wait", "missing", timeout_ms=2000 if mode == "team-late" else 15000)
+            assert mode == "team-held-reply" and reply["text"] == query
+            return seq + 1
         Path("held").touch()
         deadline = time.monotonic() + 9
         while not Path("release").exists():
@@ -48,6 +49,9 @@ def collaborate(mode, query):
             time.sleep(0.02)
         if mode == "team-failure":
             sys.exit(42)
+        if mode in ("team-held-reply", "team-late"):
+            team("send", "missing", text=query)
+            assert mode != "team-late"
         return seq + 1
     if mode == "team-spoof":
         team("send", "request", actor="reviewer", text=query)
@@ -68,6 +72,13 @@ def collaborate(mode, query):
         send_text("request", query)
         send_text("request", "replacement")
         raise AssertionError("overwrote an immutable handoff")
+    if mode == "team-double-read":
+        if lead:
+            send_text("request", query)
+            return seq + 1
+        assert wait("request") == query
+        wait("request")
+        raise AssertionError("consumed the same handoff twice")
 
     if lead:
         assert team("ready", "answer")["ready"] is False
@@ -130,7 +141,10 @@ if mode == "replay":
 if mode == "repeat":
     query = call(2, "inference", start["instructions"])
 ordinal = collaborate(mode, query) if mode.startswith("team-") else (3 if mode == "repeat" else 2)
-rows = json.loads(call(ordinal, "tool", query))["rows"]
+if mode == "team-no-tool" and Path.cwd().parent.name.startswith("guest-1"):
+    rows = [[51]]
+else:
+    rows = json.loads(call(ordinal, "tool", query))["rows"]
 if mode == "overspend":
     call(3, "tool", query)
 send(schema="agent.progress/1", phase="editing")

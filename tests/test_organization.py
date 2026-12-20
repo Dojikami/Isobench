@@ -43,8 +43,29 @@ class Organization(Duo):
         self.assertFalse(self.show()["operations"])
         self.assertFalse(self.server.requests)
 
+    def test_explicit_budget_cannot_be_replaced_or_dropped(self):
+        self.pair(mode="cooperative", define=False)
+        budget = dict(admissions=2, requests=10, calls=4)
+        self.submit(self.definition, "organization_budget_required")
+        for proposal in (dict(requests=10), dict(budget, calls=-1)):
+            self.submit(dict(self.definition, budget=proposal), "invalid_organization_budget")
+        self.submit(dict(self.definition, budget=dict(budget, requests=2**53)), "wide or fractional")
+        self.submit(dict(self.definition, budget=dict(budget, extra=1)), "incompatible_organization_budget")
+        self.submit(dict(self.definition, mode="authenticated", budget=budget), "unexpected_organization_budget")
+        initial = dict(self.definition, budget=budget)
+        first = self.submit(initial)
+        self.submit(initial, "stale_team_revision")
+        revision = dict(self.definition, previous=first["revision"], routes=[])
+        self.submit(revision, "immutable_organization_budget")
+        self.submit(dict(revision, budget=dict(budget, calls=8)), "immutable_organization_budget")
+        self.submit(dict(revision, budget=budget))
+        self.assertEqual([row["definition"]["budget"] for row in self.team()["history"]], [budget, budget])
+        self.assertFalse(self.team()["budget"]["shares"])
+
     def test_cooperative_roles_do_not_contribute_personal_authority(self):
-        self.pair(mode="cooperative")
+        self.pair(mode="cooperative", define=False)
+        self.definition["budget"] = dict(admissions=2, requests=12, calls=12)
+        self.submit(self.definition)
         self.assertEqual([a["principal"] for a in self.team()["assignments"]], ["duo", "duo"])
         self.cli("--on-behalf-of", "duo", *self.resume, "--steps", "1", error="representation_denied")
         self.cli("--on-behalf-of", "reviewer", *self.resume, "--steps", "1", error="team_member_denied")

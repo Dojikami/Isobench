@@ -98,6 +98,18 @@ class Evaluations(unittest.TestCase):
         self.action("measure", doc("metric", metric=work(criteria=["fixture.1"], eligibility="independent",
                                                         perspective="retrospective")))
         until = int(time.time())+600
+        # The named issuer of this evaluation policy cannot also supply
+        # independent qualification, even with every required action grant.
+        govern("actor.create", actor="reviewer", roles=["evaluator"], kind="human")
+        govern("representation.issue", actor="reviewer", action="*", target="*", expires=until)
+        for action in ["read", "evaluate", "qualify"]:
+            govern("grant.issue", subject="reviewer", action=action, target=self.e,
+                   parent=None, delegable=False, expires=until)
+        self.cli("--on-behalf-of", "reviewer", "experiment", "measure", self.e,
+                 doc("qualification", evaluation=first["id"], report_sha=first["report_sha"],
+                     method_sha=first["method_sha"], proof=proof("reviewer")), ok=False)
+        self.assertEqual(self.show()["evaluations"][0]["report_sha"], first["report_sha"])
+        self.assertEqual(compute()[1]["status"], "unsupported")
         govern("actor.create", actor="auditor", roles=["evaluator"], kind="human")
         govern("representation.issue", actor="auditor", action="*", target="*", expires=until)
         for action in ["read", "evaluate", "qualify"]:
