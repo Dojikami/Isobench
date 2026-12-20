@@ -5,6 +5,7 @@ import runpy
 import unittest
 
 from test_adapters import frames
+from test_admission import Reviewed, limit, priced
 from test_workspace import BROKER, WorkspaceFixture
 
 
@@ -24,6 +25,25 @@ class Broker(unittest.TestCase):
                         dict(turn_ms=20, duration_ms=19), dict(inference_format="other")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 broker["binding"](dict(session, **invalid))
+
+
+class SessionReservations(Reviewed, WorkspaceFixture):
+    def test_each_unit_is_bounded_by_session_and_lower_policy(self):
+        self.binding["session"]["max_calls"] = 2
+        self.binding["admission"] = priced(calls=limit(6, 6, 1))
+        self.launch()
+        self.cli(*self.run_agent)
+        state = self.show()
+        self.check_balances(state)
+        self.assertEqual([c["action"] for c in state["agent_calls"]], ["inference", "tool"])
+        parent = state["operations"][0]
+        allocated = {b["unit"]: b["original"] for b in state["balances"]
+                     if b["scope"] == parent["assignment"]}
+        # Each request can cost up to 1,723 microdollars under the fixture tariff.
+        expected = dict(requests=2, calls=1, tokens=1536, service_ms=10000, usd_micros=3446)
+        self.assertEqual(allocated, dict(expected, admissions=1))
+        plan = next(frames(self.home, parent["id"]))["data"]["allocation"]
+        self.assertEqual(plan["share"], expected)
 
 
 class Limits(WorkspaceFixture):
@@ -74,6 +94,8 @@ class Limits(WorkspaceFixture):
         self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "budget_exhausted")
         self.assertEqual(state["inference_budget"]["consumed"], 1)
         self.assertEqual(state["tool_budget"]["consumed"], 0)
+        plan = next(frames(self.home, state["operations"][0]["id"]))["data"]["allocation"]
+        self.assertEqual(plan["share"], dict(requests=1, calls=1))
         self.assertEqual(len(list(self.journal.iterdir())), 1)
 
     def test_oversized_edit_retains_charges(self):

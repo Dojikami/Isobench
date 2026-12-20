@@ -333,6 +333,11 @@ impl Record {
         let mut expected = self.definition.pins.clone();
         if install.pins.inference.is_none() {
             if expected.session_sha.is_some() {
+                // Session admission can reference retired services. The sealed
+                // definition still validates it. Compare it if supplied locally.
+                if install.pins.admission.is_none() {
+                    expected.admission = None;
+                }
                 expected.session_sha = None;
                 expected.workload_sha = None;
                 expected.environment_sha = None;

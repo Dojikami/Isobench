@@ -108,15 +108,20 @@ impl Admission<'_> {
         }
         let policy = self.pins.admission.as_ref();
         let actor = actor_scope(self.experiment, self.actor);
+        // Each unit covers its worst case over the same shared call budget.
+        // The supervisor enforces that aggregate bound across both services.
+        let calls = if self.evaluation || self.pins.tool.is_none() {
+            1
+        } else if let Some(pin) = &self.pins.session_sha {
+            let runtime = self.session.context("missing session for admission")?;
+            ensure!(&runtime.pin()? == pin, "installation_changed");
+            runtime.max_calls() as i64
+        } else {
+            64
+        };
         for (unit, min) in wanted {
             let limit = policy.and_then(|p| p.limits.get(&unit));
-            let count = if unit == "admissions" {
-                1
-            } else if self.pins.tool.is_some() {
-                64
-            } else {
-                1
-            };
+            let count = if unit == "admissions" { 1 } else { calls };
             let max = min.saturating_mul(count);
             let cap = limit.map_or(if self.evaluation { 2 } else { max }, |l| l.activity);
             let assignment = limit.map_or(max, |l| l.assignment).min(max);

@@ -15,7 +15,8 @@ import time
 
 
 ADAPTER = Path(__file__).resolve().parents[1] / "adapters" / "prime.py"
-CELL = """from pathlib import Path
+CELL = """from __future__ import annotations
+from pathlib import Path
 path = Path("report.txt")
 value = tool("sample")
 print(value)

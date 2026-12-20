@@ -52,6 +52,30 @@ impl Journal {
     pub(super) fn append(&mut self, event: &str, data: Value) -> Result<()> {
         self.admit(event, data, || Ok(()))
     }
+    // A cancellation may have imported the last admitted prefix already.
+    // Never reopen it, advance its cursor, or send an effect after the fence.
+    // The independent witness can retain one bounded teardown observation.
+    pub(super) fn teardown(&self, observation: Teardown) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = lock(self.witness.as_deref().context("missing witness")?, true)?;
+        ensure!(
+            self.seq >= 3 && file.metadata()?.len() == u64::from(self.seq) * 64 + 1,
+            "missing or sealed fence"
+        );
+        file.seek(SeekFrom::End(-65))?;
+        let mut last = [0; 65];
+        file.read_exact(&mut last)?;
+        ensure!(
+            last[64] == b'!' && last[..64] == *self.head.as_bytes(),
+            "changed fence"
+        );
+        let data = canonical(&json!(observation))?;
+        ensure!(data.len() <= MAX_TEARDOWN, "oversize teardown");
+        let seal = teardown_digest(&self.op, self.seq, &self.head, &observation)?;
+        file.write_all(&[seal.as_bytes(), &data].concat())?;
+        file.sync_all()?;
+        Ok(())
+    }
     // A control change and the last local dispatch check share this lock.
     // No adapter read, discovery or external wait owns the lock.
     pub(super) fn admit(
@@ -110,6 +134,22 @@ impl Journal {
     }
 }
 const MAX_FRAME: usize = 256 * 1024;
+const MAX_TEARDOWN: usize = 4096;
+pub(super) const WITNESS_LIMIT: u64 = 200 * 64 + 1 + 64 + MAX_TEARDOWN as u64;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Teardown {
+    pub owner: String,
+    pub revision: i64,
+    pub elapsed_us: u64,
+    pub stop_sent: Option<bool>,
+    pub transport_ceased: bool,
+    pub progress: Vec<Value>,
+}
+fn teardown_digest(op: &str, seq: u32, head: &str, note: &Teardown) -> Result<String> {
+    digest(&("supervision.teardown/1", op, seq, head, note))
+}
 fn witness(dir: &Path, op: &str) -> Result<PathBuf> {
     ensure!(
         crate::valid_id(op) && std::fs::symlink_metadata(dir)?.is_dir(),
@@ -227,6 +267,7 @@ pub(crate) struct Segment {
     pub cursor: Checkpoint,
     pub entries: Vec<Value>,
     pub interrupted: bool,
+    pub teardown: Option<Value>,
 }
 
 // The admission lock also protects recovery. Only an active allocation can
@@ -250,11 +291,13 @@ pub(super) fn read_segment(
 ) -> Result<Segment> {
     let mut pin = lock(&witness(dir, op)?, stop)?;
     let mut bytes = Vec::new();
-    (&mut pin).take(200 * 64 + 2).read_to_end(&mut bytes)?;
-    let stopped = bytes.last() == Some(&b'!');
-    if stopped {
-        bytes.pop();
-    }
+    (&mut pin).take(WITNESS_LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= WITNESS_LIMIT, "oversize witness");
+    let (bytes, suffix) = match bytes.iter().position(|b| *b == b'!') {
+        Some(i) => (&bytes[..i], Some(&bytes[i + 1..])),
+        None => (&bytes[..], None),
+    };
+    let stopped = suffix.is_some();
     let n = bytes.len() / 64;
     ensure!(
         (2..=200).contains(&n)
@@ -294,10 +337,45 @@ pub(super) fn read_segment(
         !settled || head == anchor.head,
         "allocation checkpoint mismatch"
     );
+    let teardown = if let Some(raw) = suffix.filter(|s| !s.is_empty()) {
+        ensure!(
+            !interrupted && seq >= 3 && raw.len() > 64 && raw.len() <= 64 + MAX_TEARDOWN,
+            "invalid teardown boundary"
+        );
+        let (seal, payload) = raw.split_at(64);
+        let note: Teardown = wire::decode(payload)?;
+        let control = &entries[2]["data"]["control"];
+        let mut progress = crate::harness::Progress::default();
+        for item in &note.progress {
+            let received = item["received_us"].as_u64().context("missing offset")?;
+            ensure!(received <= note.elapsed_us, "late progress");
+            progress.observe(
+                &json!({"schema":"agent.progress/1","phase":item["reported"]}),
+                received,
+            )?;
+        }
+        let mut checked = json!({"progress":[]});
+        progress.attach(&mut checked);
+        ensure!(
+            canonical(&json!(note))? == payload
+                && seal == teardown_digest(op, seq, &head, &note)?.as_bytes()
+                && entries[0]["data"]["allocation"]["runtime"].is_object()
+                && entries[2]["event"] == "dispatch_intent"
+                && entries[n - 1]["event"] != "finished"
+                && control["owner"] == note.owner
+                && control["revision"] == note.revision
+                && checked["progress"] == json!(note.progress),
+            "invalid teardown evidence"
+        );
+        Some(json!(note))
+    } else {
+        None
+    };
     Ok(Segment {
         cursor: Checkpoint { seq, head },
         entries,
         interrupted,
+        teardown,
     })
 }
 
@@ -324,19 +402,20 @@ fn verify_heads(db: &Connection, root: &Path, dir: &Path, only: Option<&str>) ->
             seq: row.get(1)?,
             head: row.get(2)?,
         };
-        if row.get::<_, bool>(3)? {
+        let delegated = row.get::<_, bool>(3)?;
+        if delegated {
             read_segment(root, dir, &op, &anchor, false, row.get(4)?)?;
         } else {
             verify(root, &op, anchor.seq, &anchor.head)?;
-            if schema >= 1101 && anchor.seq == 2 {
-                let ack: Option<String> = db.query_row(
-                    "SELECT processed FROM supervisor_checkpoints WHERE operation=?",
-                    [&op],
-                    |r| r.get(0),
-                )?;
-                if let Some(raw) = ack {
-                    super::acknowledgements::verify_suffix(&raw, root, dir, &op, &anchor)?;
-                }
+        }
+        if schema >= 1101 && (delegated || anchor.seq == 2) {
+            let ack: Option<String> = db.query_row(
+                "SELECT processed FROM supervisor_checkpoints WHERE operation=?",
+                [&op],
+                |r| r.get(0),
+            )?;
+            if let Some(raw) = ack {
+                super::acknowledgements::verify_suffix(&raw, root, dir, &op, &anchor, delegated)?;
             }
         }
     }

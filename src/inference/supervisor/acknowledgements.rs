@@ -30,23 +30,43 @@ pub(super) fn verify_suffix(
     dir: &Path,
     op: &str,
     cursor: &Checkpoint,
+    delegated: bool,
 ) -> Result<()> {
     let ack: Ack = serde_json::from_str(raw)?;
     ensure!(
         ack.prefix.operation == op
             && ack.prefix.sequence == cursor.seq
             && ack.prefix.head == cursor.head
-            && !ack.prefix.delegated
+            && ack.prefix.delegated == delegated
             && ack.prefix.verify(root, dir)?,
         "processed journal changed"
     );
     Ok(())
 }
 impl Prefix {
+    fn teardown(&self, note: Option<Value>) -> Result<Option<Suffix>> {
+        note.map(|v| {
+            Ok(Suffix {
+                sequence: self.sequence,
+                head: digest(&v)?,
+                event: "teardown".into(),
+            })
+        })
+        .transpose()
+    }
     // The original admission cursor is never a claim about a later effect.
     // Only a complete canonical continuation can receive its own coverage.
     fn suffix(&self, root: &Path, witness: &Path) -> Result<Option<Suffix>> {
-        if self.delegated || self.sequence != 2 {
+        if self.delegated {
+            let cursor = Checkpoint {
+                seq: self.sequence,
+                head: self.head.clone(),
+            };
+            let segment =
+                journal::read_segment(root, witness, &self.operation, &cursor, false, true)?;
+            return self.teardown(segment.teardown);
+        }
+        if self.sequence != 2 {
             return Ok(None);
         }
         let (bytes, _) = self.files(root, witness)?;
@@ -104,16 +124,18 @@ impl Prefix {
         let name = format!("{}.log", self.operation);
         let log = evidence::read_file(&root.join("supervisor").join(&name), LIMIT, false)?;
         let pins = if self.delegated {
-            Some(evidence::read_file(&witness.join(name), 12801, false)?)
+            Some(evidence::read_file(
+                &witness.join(name),
+                journal::WITNESS_LIMIT,
+                false,
+            )?)
         } else {
             None
         };
         Ok((log, pins))
     }
     fn verify(&self, root: &Path, witness: &Path) -> Result<bool> {
-        let (log, pins) = self.files(root, witness)?;
         if self.delegated {
-            ensure!(self.suffix.is_none(), "invalid delegated suffix");
             let segment = journal::read_segment(
                 root,
                 witness,
@@ -125,8 +147,13 @@ impl Prefix {
                 false,
                 true,
             )?;
+            ensure!(
+                self.suffix == self.teardown(segment.teardown)?,
+                "changed delegated suffix"
+            );
             return Ok(segment.entries[0]["data"].get("owner").is_some());
         }
+        let (log, pins) = self.files(root, witness)?;
         ensure!(
             self.suffix == self.suffix(root, witness)?,
             "changed journal suffix"
@@ -319,8 +346,12 @@ pub fn acknowledge(store: &mut Store, backup: Option<&Path>) -> Result<Value> {
             if covered.is_some() || (backup.is_none() && processed.is_some()) {
                 continue;
             }
+            if row.get::<_, String>(6)? == "running" {
+                withheld += 1;
+                continue;
+            }
             prefix.suffix = prefix.suffix(&store.root, &guard)?;
-            if row.get::<_, String>(6)? == "running" || !prefix.verify(&store.root, &guard)? {
+            if !prefix.verify(&store.root, &guard)? {
                 withheld += 1;
                 continue;
             }

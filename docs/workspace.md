@@ -106,9 +106,11 @@ A passing fixture cannot qualify a deployment.
    with `python -I -B tools/audit_method.py EXPORT --expect SEAL` using
    the controller's independent record digest. The Python audit checks
    file capture and judgment. It does not certify runtime behavior.
-   Retain the original profile for the CLI check when admission limits
-   reference the installed services. A method-only profile cannot verify
-   those allocation pins. Checking an export does not invoke a service.
+   For offline method verification use the saved method-only profile with
+   `--profile`. It may omit the session's admission policy and retired
+   service bindings. The original policy remains part of the verified
+   record. Checking an export neither invokes a service nor establishes
+   that the recorded limits were enforced.
 6. Verify the full export or independently establish preactivation refusal.
    Check the ledger, service journals and any ambiguous effects. Follow
    the [attended retirement procedure](preservation.md#verify-retirement-of-a-workspace-session).
@@ -135,6 +137,18 @@ defaults. Explicit null, unknown and out-of-range fields fail validation.
 
 Keep an independently enforced environment deadline. Supervisor waits
 cannot guarantee when a remote process ceases or a submitted request ends.
+The controller caps its activation wait by the session duration and the
+remaining authority. Whole-second authorization expiry rounds outwards,
+subject to the original 300 second ceiling. The supervisor uses monotonic
+time from preparation and allows at most eight seconds for broker
+readiness. Container creation and kernel startup after activation also
+consume the first turn. The broker records phase offsets in
+`startup.jsonl` outside the writable mount. These diagnostics confer no
+authority and cannot extend the deadlines.
+
+Each assignment's inference and tool reservations are individually capped
+by `max_calls` and any tighter applicable limits. The shared counter still
+applies across both services. Activity budgets remain independent.
 
 ### Native chat
 
@@ -159,9 +173,15 @@ No prefix, Markdown extraction or model-specific code parser is involved.
 The local endpoint translates completed replies to streaming frames for
 Prime. Direct streaming remains separate.
 
-A truncated or malformed call with a verified terminal usage receipt is
-charged before the supervisor stops the session. Missing or ambiguous
-evidence remains subject to reconciliation. Never resend a generation
+The supervisor checks the conversation before reserving the service.
+The adapter validates the request independently. An attributable single
+terminal choice with valid usage is chargeable even when delivery fails.
+Only a valid `stop` or `tool_calls` payload can continue the session.
+`length`, `content_filter` and legacy `function_call` terminate it without
+delivering content. A verified terminal response without reliable usage
+can establish slot availability on reconciliation while the charge stays
+unresolved. Unknown finish reasons, ambiguous choices and error envelopes
+cannot establish termination. Never resend a generation
 to repair a reply. Keep the original session binding for late observation
 checks. Tool and model usage can be verified independently of the edit.
 
@@ -201,6 +221,25 @@ in the field order shown above. Activation sends `workspace.start/1` with
 failure retains the instance hold. A journal created during an interrupted
 acceptance with no committed checkpoint still blocks backup. Preserve it
 for investigation. Do not delete it to force recovery.
+
+### Interruption evidence
+
+Cancellation and revocation fence the admitted journal under the same
+lock used for dispatch. After the stop marker the protected allocation
+witness can receive one bounded teardown observation. Its digest binds
+the operation, final sequence, admitted head, owner, authority revision,
+elapsed time, stop and local transport observations and pending progress.
+This leaves the admitted head unchanged. No new call, response, handoff
+or settlement can be imported from the observation.
+
+Preserve both the journal and its separate witness. Once the supervisor
+has exited, acknowledge and back up the exact pair using the offline
+integrity commands. Verification rejects changes to covered observations.
+Before acknowledgement the protection depends on the independent witness
+store. A bare stop marker leaves shutdown unobserved. A torn or altered
+observation fails verification. A watchdog or lost pipe may prevent
+reporting. In every case independently establish remote exit, settle each
+service effect from its own evidence and verify disposal before release.
 
 ### Runtime exchange
 

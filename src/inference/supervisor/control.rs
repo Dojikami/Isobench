@@ -228,6 +228,7 @@ pub(crate) struct Link {
     pub owner: String,
     pub revision: i64,
     round: u32,
+    stopped: bool,
 }
 impl Link {
     pub fn new(owner: &Owner, revision: i64) -> Result<Self> {
@@ -235,6 +236,7 @@ impl Link {
             owner: digest(owner)?,
             revision,
             round: 0,
+            stopped: false,
         })
     }
     pub fn confirm(&self, body: Value) -> Value {
@@ -265,7 +267,10 @@ impl Link {
         )?;
         Ok(None)
     }
-    pub fn stop(&self, session: &mut Session) {
+    pub fn stop(&mut self, session: &mut Session) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
         let _ = session.send(
             &json!({"schema":"supervision.stop/1","owner":self.owner,"revision":self.revision}),
             Instant::now() + Duration::from_millis(40),

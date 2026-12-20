@@ -101,6 +101,7 @@ pub fn transition(
     r: &Record,
     caller: &str,
     executor_ceased: bool,
+    session: Option<&crate::harness::Runtime>,
 ) -> Result<()> {
     let Some(mut w) = work(tx, &r.run)? else {
         return Ok(());
@@ -177,7 +178,7 @@ pub fn transition(
             "INSERT INTO operation_tasks SELECT ?,run,task FROM planned_tasks WHERE run=?",
             params![op, r.run],
         )?;
-        crate::admission::issue(tx, r, op, instance)?;
+        crate::admission::issue(tx, r, op, instance, session)?;
         if role == Role::Executor
             && r.definition.pins.tool.is_none()
             && let Some(pin) = &r.definition.pins.inference
@@ -568,7 +569,13 @@ pub fn permit_next(
         "pending" => {
             installation.instance(&store.db, &run)?;
             let d = frozen(&store.db, e)?.at(c.into(), n.into())?;
-            crate::inference::precheck(store, &d, e.as_str(), work.work.as_str())?;
+            crate::inference::precheck(
+                store,
+                &d,
+                e.as_str(),
+                work.work.as_str(),
+                installation.session.as_ref(),
+            )?;
         }
         "running"
             if store.db.query_row(
@@ -664,7 +671,13 @@ fn step(
         }
         store.permit("execute", e.as_str())?;
         install.instance(&store.db, &run)?;
-        crate::inference::precheck(store, &d, e.as_str(), w.work.as_str())?;
+        crate::inference::precheck(
+            store,
+            &d,
+            e.as_str(),
+            w.work.as_str(),
+            install.session.as_ref(),
+        )?;
     }
     if !store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)",
@@ -1185,7 +1198,7 @@ mod tests {
         record.log.push(Event::Failure {
             reason: Failure::Interrupted,
         });
-        transition(&tx, &record, store.history.actor(), false)?;
+        transition(&tx, &record, store.history.actor(), false, None)?;
         assert!(tx.query_row("SELECT o.state='unconfirmed' AND o.reconciliation='unresolved'
             AND a.state='closing' AND x.state='failed' FROM operations o JOIN assignments a ON a.id=o.assignment
             JOIN executions x ON x.id=o.run WHERE o.id=?", [&op],|r|r.get::<_,bool>(0))?);
@@ -1228,9 +1241,9 @@ mod tests {
             request_sha: "c".repeat(64),
         });
         let caller = store.history.actor();
-        transition(&tx, &record, caller, false)?;
+        transition(&tx, &record, caller, false, None)?;
         record.log.push(Event::Failure { reason });
-        transition(&tx, &record, caller, false)?;
+        transition(&tx, &record, caller, false, None)?;
         let held: String = tx.query_row(
             "SELECT group_concat(kind) FROM reservations WHERE operation=? AND released_by IS NULL",
             [&op],
@@ -1405,7 +1418,7 @@ mod tests {
                 request_sha,
             });
             assert!(
-                transition(&tx, &record, store.history.owner(), false)
+                transition(&tx, &record, store.history.owner(), false, None)
                     .unwrap_err()
                     .to_string()
                     .contains("unsupported_activity_template")

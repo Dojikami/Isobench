@@ -57,6 +57,33 @@ def read(stream):
     return decode(line)
 
 
+def inject(code, helper):
+    # Future statements must precede executable code. Keep the module
+    # docstring and any multiline future imports together above the helper.
+    if "__future__" in code:
+        import ast
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            # Leave notebook syntax and diagnostics to the actual kernel.
+            return helper + code
+        statements = tree.body[1:] if ast.get_docstring(tree) is not None else tree.body
+        last = None
+        for stmt in statements:
+            if not isinstance(stmt, ast.ImportFrom) or stmt.module != "__future__":
+                break
+            last = stmt
+        if last:
+            lines = code.encode().splitlines(keepends=True)
+            offset = sum(map(len, lines[:last.end_lineno - 1])) + last.end_col_offset
+            raw = code.encode()
+            tail = raw[offset:].lstrip(b" \t")
+            if tail.startswith(b";"):
+                tail = tail[1:].lstrip(b" \t")
+            return raw[:offset].decode() + "\n" + helper + tail.decode()
+    return helper + code
+
+
 class Session:
     def __init__(self, start, process):
         self.start = start
@@ -168,10 +195,14 @@ class Session:
             "def tool(text):\n"
             "    import http.client\n"
             f"    c = http.client.HTTPConnection('127.0.0.1', {port})\n"
-            "    c.request('POST', '/tool', text.encode())\n"
-            "    return c.getresponse().read().decode()\n"
+            "    try:\n"
+            "        c.request('POST', '/tool', text.encode())\n"
+            "        with c.getresponse() as response:\n"
+            "            return response.read().decode()\n"
+            "    finally:\n"
+            "        c.close()\n"
         )
-        local = dict(function, arguments=encode(dict(code=helper + args["code"])).decode())
+        local = dict(function, arguments=encode(dict(code=inject(args["code"], helper))).decode())
         return dict(call, index=index, function=local)
 
 

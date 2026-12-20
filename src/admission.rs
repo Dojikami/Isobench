@@ -15,6 +15,7 @@ struct Admission<'a> {
     assignment: &'a str,
     evaluation: bool,
     pins: &'a Pins,
+    session: Option<&'a crate::harness::Runtime>,
     tariff: Option<Tariff>,
 }
 
@@ -150,6 +151,7 @@ pub fn precheck(
     activity: &str,
     actor: &str,
     evaluation: bool,
+    session: Option<&crate::harness::Runtime>,
 ) -> Result<()> {
     crate::experiment::measurement::available(db, experiment)?;
     let admission = Admission {
@@ -158,6 +160,7 @@ pub fn precheck(
         actor,
         assignment: "",
         evaluation,
+        session,
         pins: &d.pins,
         tariff: (!evaluation && d.pins.inference.is_some())
             .then(|| tariff(d))
@@ -172,6 +175,7 @@ pub fn issue(
     record: &crate::record::Record,
     op: &str,
     instance: Option<&str>,
+    session: Option<&crate::harness::Runtime>,
 ) -> Result<()> {
     let d = &record.definition;
     let (e,a,actor,id,eval,revision,plan):(String,String,String,String,bool,i64,i64)=db.query_row(
@@ -186,6 +190,7 @@ pub fn issue(
         actor: &actor,
         assignment: &id,
         evaluation: eval,
+        session,
         pins: &d.pins,
         tariff: (!eval && d.pins.inference.is_some())
             .then(|| tariff(d))

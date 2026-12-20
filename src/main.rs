@@ -275,7 +275,7 @@ async fn drive(
         } else {
             None
         };
-        writer.borrow_mut().advance(
+        writer.borrow_mut().advance_bound(
             &mut r,
             Event::Start {
                 instance_sha,
@@ -283,6 +283,8 @@ async fn drive(
                 operation: operation.clone(),
                 request_sha: digest(&req)?,
             },
+            installation.session.as_ref(),
+            None,
         )?;
         let exchange = writer
             .borrow()

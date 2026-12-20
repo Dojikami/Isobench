@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 
 def require(ok):
@@ -80,6 +81,8 @@ def collect(path, limit):
 
 
 class Container:
+    TMPFS = "rw,nosuid,nodev,size=256m,mode=1777"
+
     def __init__(self, image):
         options = json.loads(self.command("info", "--format", "{{json .SecurityOptions}}"))
         require("name=rootless" in options)
@@ -91,18 +94,44 @@ class Container:
         require(config["Id"] == self.image and not config["Config"].get("Volumes"))
 
     @staticmethod
-    def command(*args):
+    def command(*args, timeout=5):
         return subprocess.check_output(["docker", *args], stdin=subprocess.DEVNULL,
-                                       timeout=5).decode().strip()
+                                       timeout=timeout).decode().strip()
 
-    def launch(self, directory, stopped):
+    @staticmethod
+    def source_matches(source, directory):
+        return source == str(directory)
+
+    def inspect(self, timeout=5):
+        data, = json.loads(self.command("inspect", self.identity, timeout=timeout),
+                           object_pairs_hook=unique)
+        require(data["Id"] == self.identity and data["Image"] == self.image)
+        return data
+
+    def isolation(self, config, directory):
+        limits = config["HostConfig"]
+        mount, = config["Mounts"]
+        require(config["Config"]["User"] == "0:0" and config["Config"]["WorkingDir"] == "/workspace"
+                and limits["NetworkMode"] == "none" and limits["ReadonlyRootfs"] is True
+                and limits["Privileged"] is False and limits["CapDrop"] == ["ALL"]
+                and not limits["CapAdd"] and not limits["Devices"] and not limits["DeviceRequests"]
+                and limits["SecurityOpt"] in (["no-new-privileges"], ["no-new-privileges=true"])
+                and limits["PidsLimit"] == 128 and limits["Memory"] == 1073741824
+                and limits["MemorySwap"] == 1073741824 and limits["NanoCpus"] == 2000000000
+                and limits["LogConfig"]["Type"] == "none" and limits["Tmpfs"] == {"/tmp": self.TMPFS}
+                and mount["Type"] == "bind" and mount["Destination"] == "/workspace"
+                and mount["RW"] is True and mount["Propagation"] == "rprivate"
+                and self.source_matches(mount["Source"], directory))
+
+    def launch(self, directory, stopped, mark=lambda _: None):
         require(not stopped.is_set())
-        require("," not in str(directory))
+        require(directory.is_absolute() and "," not in str(directory))
+        mark("create")
         self.identity = self.command(
             "create", "--pull=never", "-i", "--network=none", "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
             "--memory=1g", "--memory-swap=1g", "--cpus=2", "--log-driver=none",
-            "--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777", "--user=0:0",
+            f"--tmpfs=/tmp:{self.TMPFS}", "--user=0:0",
             "--mount", f"type=bind,src={directory},dst=/workspace,bind-propagation=rprivate",
             "--workdir=/workspace", self.image)
         require(re.fullmatch("[0-9a-f]{64}", self.identity))
@@ -112,26 +141,40 @@ class Container:
             receipt.write(self.identity)
             receipt.flush()
             os.fsync(receipt.fileno())
-        config = json.loads(self.command("inspect", self.identity))[0]
-        limits = config["HostConfig"]
-        mount, = config["Mounts"]
-        require(config["Image"] == self.image and config["State"]["Status"] == "created"
-                and limits["NetworkMode"] == "none" and limits["ReadonlyRootfs"]
-                and not limits["Privileged"] and limits["CapDrop"] == ["ALL"]
-                and limits["PidsLimit"] == 128 and limits["Memory"] == 1073741824
-                and mount["Type"] == "bind" and mount["Destination"] == "/workspace")
+        require(not stopped.is_set())
+        mark("inspect")
+        config = self.inspect()
+        require(config["State"]["Status"] == "created" and config["State"]["Running"] is False)
+        self.isolation(config, directory)
+        mark("start")
         require(not stopped.is_set())
         return subprocess.Popen(["docker", "start", "-ai", self.identity],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def confirm(self):
-        state = json.loads(self.command("inspect", self.identity))[0]
-        require(state["Id"] == self.identity and state["Image"] == self.image
-                and state["State"]["Status"] == "exited" and state["State"]["ExitCode"] == 0
-                and not state["State"]["OOMKilled"] and not state["State"]["Error"])
+        state = self.inspect()["State"]
+        require(state["Status"] == "exited" and state["Running"] is False and state["Pid"] == 0
+                and state["ExitCode"] == 0 and not state["OOMKilled"] and not state["Error"])
 
     def stop(self):
-        self.command("kill", self.identity)
+        # Share one command budget. Cancellation can race a clean exit.
+        deadline = time.monotonic() + 5
+
+        def remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("container stop deadline")
+            return left
+
+        state = self.inspect(remaining())["State"]
+        if state["Running"]:
+            try:
+                self.command("kill", self.identity, timeout=remaining())
+            except subprocess.CalledProcessError:
+                # Only the exact container's terminal state resolves the race.
+                pass
+            state = self.inspect(remaining())["State"]
+        require(state["Status"] == "exited" and state["Running"] is False and state["Pid"] == 0)
 
 
 def pump(events, origin, stream, stopped=None):
@@ -161,7 +204,7 @@ def deliver(stream, writes, events, delivered):
         events.put(("invalid", None))
 
 
-def relay(process, events, stopped, sink, start):
+def relay(process, events, stopped, sink, start, mark=lambda _: None):
     # Observe disconnect even if the runtime never replies. The workload
     # cannot send a handoff, service result or more than one pending call.
     writes = Queue(1)
@@ -172,6 +215,7 @@ def relay(process, events, stopped, sink, start):
     seq, pending = 1, None
     require(not stopped.is_set())
     writes.put_nowait(start)
+    first = True
     while True:
         origin, frame = events.get()
         if origin == "host":
@@ -186,6 +230,9 @@ def relay(process, events, stopped, sink, start):
             pending = None
             continue
         require(origin == "runtime" and pending is None and frame)
+        if first:
+            mark("first_frame")
+            first = False
         if frame == {"schema": "agent.done/1"}:
             writes.put_nowait(None)
             require(delivered.wait(timeout=0.1))
@@ -204,15 +251,29 @@ def relay(process, events, stopped, sink, start):
 
 
 def run(deployment, root, factory=Container):
-    source, sink = os.fdopen(os.dup(0), "rb"), sys.stdout.buffer
+    # Private, bounded timing diagnostics survive a lost transport. The
+    # supervisor alone decides readiness and enforces session deadlines.
+    with (root / "startup.jsonl").open("x", buffering=1) as trace:
+        begin = time.monotonic_ns()
+
+        def mark(phase):
+            us = (time.monotonic_ns() - begin) // 1000
+            trace.write(json.dumps(dict(phase=phase, elapsed_us=us)) + "\n")
+
+        exchange(deployment, root, factory, os.fdopen(os.dup(0), "rb"), sys.stdout.buffer, mark)
+
+
+def exchange(deployment, root, factory, source, sink, mark):
     request = receive(source)
     session = binding(request["session"])
     require(request["schema"] == "workspace.open/1" and session["image_sha"] in deployment["images"])
     limit = session.get("workspace_bytes", 32768)
+    mark("prepare")
     container = factory(session["image_sha"])
     directory = root / "workspace"
     directory.mkdir(mode=0o700)
     ready = {k: deployment[k] for k in ("run", "operation", "instance_sha", "environment_sha", "executor")}
+    mark("ready")
     send(sink, dict(ready, schema="workload.ready/3", session_sha=sha(encode(session)),
                     harness=sha(Path(__file__).read_bytes())))
     frame = receive(source)
@@ -227,16 +288,20 @@ def run(deployment, root, factory=Container):
         file.write(initial)
     stopped, events = threading.Event(), Queue(4)
     threading.Thread(target=pump, args=(events, "host", source, stopped), daemon=True).start()
-    process = container.launch(directory, stopped)
+    process = container.launch(directory, stopped, mark)
     try:
-        seq = relay(process, events, stopped, sink, start)
+        seq = relay(process, events, stopped, sink, start, mark)
         container.confirm()
-    except BaseException:
+    except BaseException as failure:
         try:
             container.stop()
-        finally:
+        except Exception as error:
+            failure.add_note(f"container stop unconfirmed ({type(error).__name__})")
+        try:
             process.kill()
             process.wait(timeout=4)
+        except Exception as error:
+            failure.add_note(f"client stop unconfirmed ({type(error).__name__})")
         raise
     contents = collect(path, limit)
     send(sink, dict(schema="workspace.handoff/1", operation=ready["operation"], seq=seq,

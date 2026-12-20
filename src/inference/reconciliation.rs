@@ -304,6 +304,9 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
         .as_ref()
         .context("missing binding")?;
     ensure!(adapter == pin.adapter_sha, "installation_changed");
+    // Resolve the original session before interpreting any late reply.
+    // A rejected payload can have the same finish code as ordinary text.
+    let native = Installation::native_status(profile, pins)?;
     let value = status(channel()?, "chat", op, &offer)?;
     ensure!(
         value != json!({"schema":"chat.unknown/1","offer_sha":offer}),
@@ -353,8 +356,6 @@ pub fn reconcile(store: &Store, e: &str, op: &str, profile: &std::path::Path) ->
     }
     // A complete synchronous reply proves the end of this single call
     // and its usage. Do not attach the late text as a method submission.
-    let native = value["observation"]["finish"] == "tool_calls"
-        && Installation::native_status(profile, pins)?;
     let o = checked_reply(&record, native, op, &offer, &parameters, value)?.observation;
     Ok(Evidence {
         digest,

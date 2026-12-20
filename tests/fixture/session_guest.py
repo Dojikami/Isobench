@@ -18,7 +18,7 @@ class Synthetic:
     def __init__(self, image):
         self.argv = images[image]
 
-    def launch(self, directory, stopped):
+    def launch(self, directory, stopped, mark):
         session.require(not stopped.is_set())
         env = {k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}
         env.update(TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
@@ -39,6 +39,15 @@ class Desktop(session.Container):
     def __init__(self, image):
         session.require(self.command("context", "show") == "desktop-linux")
         self.verify_image(image)
+
+    @staticmethod
+    def source_matches(source, directory):
+        # Desktop may report the Linux VM's translation of the Windows bind.
+        if os.name == "nt" and directory.drive:
+            path = directory.drive[0].lower() + directory.as_posix()[2:]
+            if source in ("/run/desktop/mnt/host/" + path, "/host_mnt/" + path):
+                return True
+        return session.Container.source_matches(source, directory)
 
 
 def select(image):

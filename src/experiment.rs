@@ -706,7 +706,7 @@ fn accept(
         crate::governance::authorize(&tx, &store.history, "read", scope)?;
     }
     for (record, event) in cancellation {
-        Store::stage(&tx, &store.history, &record, event)?;
+        Store::stage(&tx, &store.history, &record, event, None)?;
     }
     let references = if let Some(prepared) = analysis {
         prepared.commit(&tx, &store.history)?

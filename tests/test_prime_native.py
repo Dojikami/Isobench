@@ -31,6 +31,27 @@ class Native(unittest.TestCase):
     def setUp(self):
         self.session = prime["Session"](START.copy(), None)
 
+    def test_future_imports_stay_first_and_helper_is_local(self):
+        for prefix in ("from __future__ import annotations\n",
+                       '"µ"; from __future__ import annotations; ',
+                       '# x\n"""doc"""\nfrom __future__ import (\n annotations,\n)  # note\n'):
+            with self.subTest(prefix=prefix):
+                code = prefix + "value: Unbound = tool()"
+                local = prime["inject"](code, "def tool(): return 7\n")
+                scope = {}
+                exec(compile(local, "<fixture>", "exec", dont_inherit=True), scope)
+                self.assertEqual(scope["value"], 7)
+
+    def test_tool_closes_connection_on_error(self):
+        from unittest.mock import patch
+        delta, _ = self.session.completion(response(), 9876)
+        code = json.loads(delta["tool_calls"][0]["function"]["arguments"])["code"]
+        with patch("http.client.HTTPConnection") as factory:
+            factory.return_value.request.side_effect = OSError()
+            with self.assertRaises(OSError):
+                exec(code, {})
+            factory.return_value.close.assert_called_once_with()
+
     def test_group_round_trip_and_result_order(self):
         calls = [CALL, dict(CALL, id="call-2")]
         original = dict(MESSAGE, tool_calls=calls)

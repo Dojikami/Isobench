@@ -367,7 +367,8 @@ def native_result(msg, reason, spec):
     # Raw provider bytes stay in the protected journal. Do not pass
     # reasoning fields, provider extensions or a partial call to the runtime.
     try:
-        require(msg.get("refusal") is None and msg.get("function_call") is None)
+        require(type(msg) is dict and msg.get("role") == "assistant"
+                and msg.get("refusal") is None and msg.get("function_call") is None)
         content = msg.get("content")
         result = dict(role="assistant", content=content)
         if reason == "tool_calls":
@@ -391,15 +392,25 @@ def observation(data, offer, digest, elapsed, timing=None, models_sha=None, spec
     else:
         reply, stream = streaming(data, offer, timing, models_sha)
         elapsed = (int(stream["end_ns"]) - int(stream["start_ns"])) // 1000
+    require(type(reply) is dict and reply["model"] == offer["model"] and type(reply["choices"]) is list)
     choice, = reply["choices"]
-    msg = choice["message"]
-    require(reply["model"] == offer["model"] and msg["role"] == "assistant")
+    require(type(choice) is dict)
     if spec is None:
-        require(not msg.get("tool_calls") and not msg.get("function_call")
+        msg = choice["message"]
+        require(msg["role"] == "assistant" and not msg.get("tool_calls") and not msg.get("function_call")
                 and choice["finish_reason"] in ("stop", "length"))
         text = msg["content"]
     else:
-        require(timing is None and choice["finish_reason"] in ("tool_calls", "stop", "length"))
+        # Only an attributable terminal choice proves this synchronous
+        # request ended. Its payload can still be unusable by the runtime.
+        index = choice.get("index", 0)
+        msg = choice.get("message")
+        require(timing is None and type(index) is int and index == 0
+                and reply.get("error") is None and choice.get("error") is None
+                and (type(msg) is not dict or msg.get("error") is None)
+                and type(reply.get("id")) is str
+                and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}", reply["id"])
+                and choice["finish_reason"] in ("tool_calls", "stop", "length", "content_filter", "function_call"))
         text = native_result(msg, choice["finish_reason"], spec)
     require(isinstance(text, str) and len(text.encode()) <= 65536)
     common = dict(operation=offer["operation"], offer_sha=digest, parameters_sha=offer["parameters_sha"],

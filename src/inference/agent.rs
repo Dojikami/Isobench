@@ -166,7 +166,14 @@ pub async fn run(
         let h = &store.history;
         let ctx = json!({"phase":"allocate","operation":parent,"assignment":assignment,"request_sha":scope.request_sha,
         "allocation":digest(&plan)?,"accepted":pending.cursor.head});
-        let mut expires = (governance::now()? + 300)
+        let duration = plan
+            .runtime
+            .as_ref()
+            .map_or(Duration::from_secs(300), |s| s.duration());
+        // Authorization uses whole wall-clock seconds. Round outwards,
+        // keeping the hard 300 s bound. Monotonic deadlines stay exact.
+        let authority_secs = (duration.as_millis().div_ceil(1000) as i64 + 1).min(300);
+        let mut expires = (governance::now()? + authority_secs)
             .min(crate::admission::activate(&tx, parent)?.unwrap_or(i64::MAX));
         let mut allow = |action: &str, target: &str| -> Result<Option<String>> {
             let d = governance::decide(&tx, h, h.actor(), action, target, ctx.clone())?;
@@ -209,7 +216,7 @@ pub async fn run(
         let instant = Instant::now();
         let activation =
             instant + remaining(scope.expires.min(authority.expires)).min(Duration::from_secs(10));
-        let deadline = instant + remaining(authority.expires).min(Duration::from_secs(300));
+        let deadline = instant + remaining(authority.expires).min(duration);
         let link = supervisor::Link::new(&pending.owner, revision)?;
         (pending, activation, deadline, authority, link)
     };
@@ -240,22 +247,36 @@ pub async fn run(
     }
     let (mut session, anchor) = (pending.session, pending.cursor);
     let response = receive(writer, &mut session, parent, deadline, Some(&mut link)).await?;
-    let store = &mut **writer.borrow_mut();
     // Fence while the session is still owned, including receive errors.
-    let segment = supervisor::segment(
-        &store.root,
-        &store.history.witnesses(),
-        parent,
-        &anchor,
-        true,
-    )?;
+    let segment = {
+        let store = writer.borrow();
+        supervisor::segment(
+            &store.root,
+            &store.history.witnesses(),
+            parent,
+            &anchor,
+            true,
+        )?
+    };
+    let expired = Instant::now() >= deadline || governance::now()? >= authority.expires;
+    if response.is_err() && plan.runtime.is_some() {
+        // Admission is already fenced. Keep the supervisor's control pipe
+        // open through nested service and broker cleanup. Never renew or
+        // import a reply here. Its lease watchdog remains independent.
+        link.stop(&mut session);
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until && session.poll().is_ok() {
+            crate::runtime::turn().await;
+        }
+    }
+    let store = &mut **writer.borrow_mut();
     if !active(&store.db, parent)? {
         if !store.load(&r.run)?.verify()?.running() {
             return Ok(None);
         }
         return fail(Failure::Revoked);
     }
-    if Instant::now() >= deadline || governance::now()? >= authority.expires {
+    if expired {
         return fail(Failure::Deadline);
     }
     let Ok(report) = response else {

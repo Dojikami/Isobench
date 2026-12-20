@@ -295,7 +295,7 @@ impl Channels {
         };
         check()?;
         let mut session = Session::start(&program, &args)?;
-        if tool {
+        if tool || allocation.runtime.is_some() {
             session.enable_cooperative_stop();
         }
         if persistent {

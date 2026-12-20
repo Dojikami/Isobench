@@ -143,7 +143,7 @@ pub(crate) async fn execute(
             reason: Failure::InvalidReply,
         })
     };
-    s.advance_report(r, event, Some((op, head)))
+    s.advance_bound(r, event, None, Some((op, head)))
 }
 
 pub(super) fn run(frame: &Value, input: &mpsc::Receiver<Value>) -> Result<()> {

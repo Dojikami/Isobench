@@ -134,7 +134,7 @@ pub(super) fn commission(
     )?;
     db.execute("INSERT INTO evaluations(id,experiment,source_run,activity,target,predecessor,kind,reason,policy,input_sha)
         VALUES(?,?,?,?,?,?,?,?,?,?)",params![review.id,e.as_str(),r.run,activity,target,previous.as_str(),kind,reason,serde_json::to_vec(&review)?,inputs.input_sha])?;
-    crate::admission::precheck(db, &r.definition, e.as_str(), &activity, actor, true)?;
+    crate::admission::precheck(db, &r.definition, e.as_str(), &activity, actor, true, None)?;
     decision::bump(db, e)?;
     Ok(
         json!({"experiment":e,"evaluation":review.id,"activity":activity,"previous":previous,

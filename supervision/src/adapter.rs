@@ -63,7 +63,8 @@ impl Session {
         if persistent && self.idle() {
             return Ok(true);
         }
-        self.cooperative_stop = false;
+        // One-use workers also own transports. Close their input first
+        // and retain the bounded grace selected by the trusted launcher.
         ensure!(self.stop_and_wait(), "unconfirmed adapter tree termination");
         Ok(false)
     }

@@ -426,6 +426,21 @@ pub(super) fn run(
     if let Some(detail) = diagnostic {
         finish["diagnostic"] = detail;
     }
-    work.journal.append("finished", finish)?;
+    if let Err(err) = work.journal.append("finished", finish.clone()) {
+        if budget.plan.runtime.is_none() {
+            return Err(err);
+        }
+        // The only permitted post-fence write is an observation in the
+        // protected witness. Its existence grants no activation or release.
+        work.journal.teardown(journal::Teardown {
+            owner: digest(owner)?,
+            revision: work.authority.revision,
+            elapsed_us: elapsed.try_into()?,
+            stop_sent,
+            transport_ceased,
+            progress: finish["progress"].as_array().cloned().unwrap_or_default(),
+        })?;
+        return Err(err);
+    }
     work.journal.reply(result)
 }

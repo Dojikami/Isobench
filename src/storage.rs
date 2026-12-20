@@ -815,12 +815,13 @@ impl Store {
         Ok(())
     }
     pub fn advance(&mut self, record: &mut Record, event: Event) -> Result<()> {
-        self.advance_report(record, event, None)
+        self.advance_bound(record, event, None, None)
     }
-    pub fn advance_report(
+    pub fn advance_bound(
         &mut self,
         record: &mut Record,
         event: Event,
+        session: Option<&crate::harness::Runtime>,
         report: Option<(&str, crate::inference::supervisor::Checkpoint)>,
     ) -> Result<()> {
         let prepared = self.prepare_event(record, event)?;
@@ -828,7 +829,7 @@ impl Store {
         if let Some((op, head)) = report {
             head.commit(&tx, op)?;
         }
-        Self::stage(&tx, &self.history, record, prepared)?;
+        Self::stage(&tx, &self.history, record, prepared, session)?;
         self.history.commit(tx, "run.transition")
     }
     pub fn prepare_event(&self, record: &mut Record, mut event: Event) -> Result<PreparedEvent> {
@@ -876,6 +877,7 @@ impl Store {
         history: &History,
         record: &Record,
         prepared: PreparedEvent,
+        session: Option<&crate::harness::Runtime>,
     ) -> Result<()> {
         let PreparedEvent {
             prev,
@@ -889,7 +891,7 @@ impl Store {
         } else {
             false
         };
-        crate::experiment::execution::transition(tx, record, history.actor(), ceased)?;
+        crate::experiment::execution::transition(tx, record, history.actor(), ceased, session)?;
         if let Some(Event::Start {
             role,
             operation,

@@ -19,12 +19,19 @@ use supervision::adapter::Session;
 use wire::{Generation, Submission, authority::Exchange, digest, hash};
 
 pub mod agent;
+mod native;
 mod reconciliation;
 mod stream;
 pub mod supervisor;
 pub use reconciliation::{Conflict, Evidence, reconcile};
 
-pub fn precheck(store: &Store, d: &crate::record::Definition, e: &str, a: &str) -> Result<()> {
+pub fn precheck(
+    store: &Store,
+    d: &crate::record::Definition,
+    e: &str,
+    a: &str,
+    session: Option<&crate::harness::Runtime>,
+) -> Result<()> {
     if let Some(pin) = &d.pins.inference {
         if let Some(tool) = &d.pins.tool {
             ensure!(
@@ -39,7 +46,9 @@ pub fn precheck(store: &Store, d: &crate::record::Definition, e: &str, a: &str) 
         }
         store.permit("inference", &pin.destination)?;
     }
-    if let Err(err) = crate::admission::precheck(&store.db, d, e, a, store.history.actor(), false) {
+    if let Err(err) =
+        crate::admission::precheck(&store.db, d, e, a, store.history.actor(), false, session)
+    {
         governance::denial(&store.history, "admission", &err.to_string())?;
         return Err(err);
     }
@@ -319,7 +328,7 @@ fn checked_reply(
 }
 fn validate_chat(
     pin: &Inference,
-    session: bool,
+    native: bool,
     limit: u64,
     op: &str,
     offer: &str,
@@ -328,6 +337,16 @@ fn validate_chat(
 ) -> Result<Reply> {
     let answer: Reply = serde_json::from_value(data)?;
     let obs = &answer.observation;
+    let valid_finish = if native {
+        !pin.stream
+            && match obs.finish.as_str() {
+                "stop" | "tool_calls" => true,
+                "length" | "content_filter" | "function_call" => answer.text.is_empty(),
+                _ => false,
+            }
+    } else {
+        matches!(obs.finish.as_str(), "stop" | "length")
+    };
     ensure!(
         answer.text.len() <= 65536
             && obs.schema == "chat.observation/1"
@@ -341,8 +360,7 @@ fn validate_chat(
             && wire::id(&obs.provider_id)
             && crate::catalog::sha(&obs.response_sha)
             && obs.elapsed_us <= u64::from(pin.timeout_ms) * 1000
-            && (matches!(obs.finish.as_str(), "stop" | "length")
-                || (session && !pin.stream && obs.finish == "tool_calls"))
+            && valid_finish
             && u64::from(obs.completion_tokens) <= limit,
         "invalid adapter receipt"
     );
@@ -488,16 +506,11 @@ impl<'a> Call<'a> {
         let mut request = json!({"model":pin.model,"max_tokens":g.max_tokens,"temperature":0,
                     "stream":pin.stream});
         if native {
-            let input: Value = wire::decode(g.prompt.as_bytes())?;
-            ensure!(
-                !pin.stream
-                    && input.as_object().is_some_and(|obj| obj.len() == 2)
-                    && input["messages"].as_array().is_some_and(|m| !m.is_empty())
-                    && input["tools"].as_array().is_some_and(|t| t.len() == 1),
-                "invalid native chat"
-            );
-            request["messages"] = input["messages"].clone();
-            request["tools"] = input["tools"].clone();
+            let Some(mut input) = native::conversation(&g.prompt).filter(|_| !pin.stream) else {
+                return Ok(None);
+            };
+            request["messages"] = input["messages"].take();
+            request["tools"] = input["tools"].take();
         } else {
             request["messages"] = json!([{"role":"user","content":g.prompt}]);
         }
