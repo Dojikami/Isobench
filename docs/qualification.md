@@ -24,6 +24,35 @@ It cannot infer that a service has spare physical capacity from this count.
    run linked to the environment receipt. A stop request or a closed pipe
    does not establish cessation.
 
+## Qualify a live optimization decision
+
+Freeze the controller, modules, strategy programs and private service
+bindings. Exercise [workspace execution](workspace.md) with a synthetic
+service first. Keep that evidence separate from the live runs. Use a fresh
+[search family](optimization.md) for each installed model route.
+
+1. Check discovery from the actual guest, including the configured model
+   and available capacity. Send a bounded direct request. Match the
+   dispatch, service journal, provider usage and operation charge.
+2. Give each strategy only its recorded proposal input. Compare two
+   settings on common exploratory material. Check the requested limit in
+   every dispatched request. Join the service charges to the funded arm
+   and compare their distinct totals with the family balances.
+3. Freeze the comparison before validation. Use disjoint confirmation
+   material when validation qualifies. Record a rejection if the evidence
+   fails the rule. Exercise promotion and reversal on a deterministic
+   fixture even when live results are inconclusive.
+4. Interrupt separate assignments. Record the cancellation or revoked
+   grant, the last authorized call, and independent workload observations.
+   Withhold a service reply after dispatch. Verify the unresolved charge
+   and held capacity across recovery before consulting the pinned status
+   channel. Replay the reconciliation receipt and check for a single
+   effect in the original journal.
+5. Verify each export or retain an audited failure. Match the retirement
+   receipt to the instance and credential removal, then verify the final
+   inventory. Report outstanding custody and accounting separately. Limit
+   conclusions to the observed work, deployment and time interval.
+
 ## Separate capacity from funding
 
 Run [test_guest_capacity.py](../tests/test_guest_capacity.py) for the synthetic
