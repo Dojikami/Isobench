@@ -146,6 +146,9 @@ pub(super) struct Teardown {
     pub stop_sent: Option<bool>,
     pub transport_ceased: bool,
     pub progress: Vec<Value>,
+    // Preserve the exact canonical seal of every historical observation.
+    #[serde(default, skip_serializing_if = "StopFailures::is_empty")]
+    pub stop_failures: StopFailures,
 }
 fn teardown_digest(op: &str, seq: u32, head: &str, note: &Teardown) -> Result<String> {
     digest(&("supervision.teardown/1", op, seq, head, note))
@@ -175,6 +178,17 @@ pub(super) fn entry(raw: &[u8], op: &str, seq: u32, previous: &str) -> Result<Va
             && item["operation"] == op,
         "invalid supervisor chain"
     );
+    let data = &item["data"];
+    if let Some(raw) = data.get("stop_failures") {
+        let failures: StopFailures = serde_json::from_value(raw.clone())?;
+        ensure!(
+            item["event"] == "finished"
+                && data["local_ceased"] == false
+                && data.get("transport_ceased").is_none_or(|v| v == false)
+                && !failures.is_empty(),
+            "inconsistent local stop evidence"
+        );
+    }
     Ok(item)
 }
 
@@ -365,6 +379,7 @@ pub(super) fn read_segment(
                         && note.progress.is_empty()))
                 && entries[2]["event"] == "dispatch_intent"
                 && entries[n - 1]["event"] != "finished"
+                && (!note.transport_ceased || note.stop_failures.is_empty())
                 && control["owner"] == note.owner
                 && control["revision"] == note.revision
                 && checked["progress"] == json!(note.progress),
@@ -526,6 +541,19 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_tree_cannot_support_a_positive_finish() {
+        let mut record = json!({"schema":"supervision/1","sequence":4,"previous":"p","operation":"o","event":"finished",
+           "data":{"local_ceased":false,"stop_failures":{"harness":{"request_failed":false,"observation":"late_confirmation"}}}});
+        let check = |v: &Value| entry(v.to_string().as_bytes(), "o", 4, "p");
+        assert!(check(&record).is_ok());
+        record["data"]["transport_ceased"] = json!(true);
+        assert!(check(&record).is_err());
+        record["data"]["transport_ceased"] = json!(false);
+        record["data"]["local_ceased"] = json!(true);
+        assert!(check(&record).is_err());
+    }
 
     #[test]
     fn admission_fence_stalls_and_aborts() -> Result<()> {

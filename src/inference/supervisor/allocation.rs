@@ -524,17 +524,26 @@ pub(super) fn run(
                 .is_ok(),
         );
     }
-    let transport_ceased = if runtime || result.get("failure").is_some() {
+    let stop_failures = if runtime || result.get("failure").is_some() {
         channels.close(Some(work.harness))
     } else {
-        work.harness.stop_and_wait()
+        work.harness
+            .stop_result()
+            .err()
+            .map(|f| (LocalRole::Harness, f))
+            .into_iter()
+            .collect()
     };
+    let transport_ceased = stop_failures.is_empty();
     let local_ceased = transport_ceased && budget.plan.workload_sha.is_none();
     let elapsed = budget.started.elapsed().as_micros();
     let mut finish = json!({"digest":digest(&result)?,"control":work.lease.progress(),"elapsed_us":elapsed,"local_ceased":local_ceased,"failure":result.get("failure")});
     if budget.plan.runtime.is_some() {
         finish["transport_ceased"] = json!(transport_ceased);
         finish["stop_sent"] = json!(stop_sent);
+    }
+    if !transport_ceased {
+        finish["stop_failures"] = json!(stop_failures);
     }
     work.progress.attach(&mut finish);
     if let Some(detail) = diagnostic {
@@ -549,6 +558,7 @@ pub(super) fn run(
             elapsed_us: elapsed.try_into()?,
             stop_sent,
             transport_ceased,
+            stop_failures,
             progress: finish["progress"].as_array().cloned().unwrap_or_default(),
         })?;
         return Err(err);

@@ -1,7 +1,10 @@
 """Exercise terminal observations on the installed supervisor and owned fixtures."""
+import hashlib
 import json
 import os
 import time
+
+import test_agent
 import test_delegation
 from test_adapters import frames
 from test_agent import AgentFixture
@@ -46,6 +49,18 @@ class Terminal(Resident):
         self.assertTrue(self.server.post.wait(10))
         state = self.show()
         op = state["operations"][0]["id"]
+        handles = []
+        if expiry and not direct and os.name == "nt":
+            # Pin the actual processes at dispatch. A later PID lookup can
+            # observe a replacement. These handles cannot attest descendants.
+            import _winapi
+            rows = list(frames(self.home, op))
+            pids = [rows[0]["data"]["harness_pid"]]
+            pids.extend(r["data"]["adapter_pid"] for r in rows if r["event"] == "call_intent")
+            for pid in set(pids):
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+                self.addCleanup(_winapi.CloseHandle, handle)
+                handles.append(handle)
         if lost:
             self.controller.kill()
             self.controller.wait(5)
@@ -56,6 +71,7 @@ class Terminal(Resident):
             self.assertEqual(pending.returncode, 0, err)
             self.assertEqual(self.cli(*command), json.loads(out))
         witness = self.root / "checkpoints" / "allocations" / (op+".log")
+        local = None
         end = time.monotonic()+4
         while True:
             records = list(frames(self.home, op))
@@ -66,18 +82,20 @@ class Terminal(Resident):
             # On expiry the supervisor can record a terminal observation
             # first, or the writer can fence the prefix before that append.
             if not direct and (lost or expiry) and last["event"] == "finished":
-                self.assertTrue(last["data"]["local_ceased"])
+                local = last["data"]
                 self.assertEqual(last["data"]["diagnostic"]["phase"], "service_reply")
                 break
             if not direct and not lost and len(witness.read_bytes().partition(b"!")[2]) > 64:
                 note = json.loads(witness.read_bytes().partition(b"!")[2][64:])
                 self.assertIsNone(note["stop_sent"])
-                self.assertTrue(note["transport_ceased"])
+                local = note
                 for key in ("owner", "revision"):
                     self.assertEqual(note[key], records[2]["data"]["control"][key])
                 break
             self.assertLess(time.monotonic(), end, last["event"])
             time.sleep(.01)
+        pending_processes = [i for i, handle in enumerate(handles)
+                             if _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_OBJECT_0]
         if expiry:
             self.assertEqual(records[2]["data"]["control"]["expires"], expires)
             intent = records[0] if direct else [r for r in records if r["event"] == "call_intent"][-1]
@@ -99,6 +117,11 @@ class Terminal(Resident):
         self.assertEqual(state["inference_budget"]["consumed"], 0)
         self.assertTrue(any(row["reconciliation"] == "unresolved" for row in state["operations"]))
         self.cli("integrity")
+        if not direct:
+            # Preserve the stop assertion even when accounting succeeds.
+            field = "local_ceased" if last["event"] == "finished" else "transport_ceased"
+            self.assertTrue(local[field], (local.get("stop_failures"), pending_processes))
+            self.assertFalse(pending_processes)
 
     def test_cancel_active(self):
         self.fault("cancel")
@@ -248,3 +271,89 @@ time.sleep(10)
 
     def test_wasm_unreadable_reply(self):
         self.exercise(False)
+
+
+class NegativeConfirmation(Resident, AgentFixture):
+    def test_negative_teardown_keeps_parent_and_settles_only_the_late_call(self):
+        # Cancel after the counting fixture persisted a reply but before delivery.
+        self.binding["inference"]["persistent"] = False
+        op = self.hold_reply(True)
+        before = self.show()
+        parent = before["operations"][0]["id"]
+        self.assertEqual([r["id"] for r in test_agent.Agent.check_parent(self, before)], [op])
+        witness = self.root / "checkpoints" / "allocations" / (parent + ".log")
+        end = time.monotonic() + 4
+        while len(witness.read_bytes().partition(b"!")[2]) <= 64:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.01)
+        self.stop()
+
+        # Synthetic input for the existing pre-acknowledgement suffix reader.
+        # This does not simulate an OS failure or modify the admitted prefix.
+        rows = list(frames(self.home, parent))
+        self.assertEqual(rows[-1]["event"], "call_intent")
+        self.assertEqual(rows[-1]["data"]["adapter_session"], "single_use")
+        pins, suffix = witness.read_bytes().split(b"!", 1)
+        self.assertEqual(len(pins), len(rows) * 64)
+        note = json.loads(suffix[64:])
+        self.assertIsNone(note["stop_sent"])
+        fields = ("owner", "revision", "elapsed_us", "stop_sent", "transport_ceased", "progress")
+
+        def seal():
+            binding = ["supervision.teardown/1", parent, len(rows), pins[-64:].decode(),
+                       {k: note[k] for k in fields}]
+            return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest().encode()
+
+        self.assertEqual(suffix[:64], seal())
+
+        def encoded():
+            payload = json.dumps(note, sort_keys=True, separators=(",", ":")).encode()
+            return pins + b"!" + seal() + payload
+
+        fields += ("stop_failures",)
+        note["stop_failures"] = {"chat": {"request_failed": False, "observation": "unavailable"}}
+        note["transport_ceased"] = True
+        witness.write_bytes(encoded())
+        self.cmd, connected = self.offline, self.cmd
+        try:
+            self.cli("integrity", error="invalid teardown evidence")
+        finally:
+            self.cmd = connected
+        note["transport_ceased"] = False
+        negative = encoded()
+        witness.write_bytes(negative)
+        receipt = self.journal / op / "finished"
+        withheld = self.root / "withheld"
+        receipt.rename(withheld)
+        self.serve()
+        reconcile = ["experiment", "reconcile", self.e, op]
+        self.cli(*reconcile, error="inference_evidence_unavailable")
+        self.cli("experiment", "reconcile", self.e, parent, error="execution_evidence_unavailable")
+        held = self.show()
+        self.assertEqual(held["inference_calls"], before["inference_calls"])
+        call, = held["inference_calls"]
+        self.assertEqual((call["operation"], call["slot"], call["allocation"]), (op, "held", "unresolved"))
+        self.assertEqual(held["inference_budget"]["committed"], 1)
+        self.assertEqual(held["inference_budget"]["consumed"], 0)
+        self.assertEqual([r["id"] for r in test_agent.Agent.check_parent(self, held)], [op])
+
+        withheld.rename(receipt)
+        command = [*reconcile, "--command-id", "8"*32]
+        settled = self.cli(*command)
+        self.assertEqual(settled["references"]["reconciliation"], "resolved")
+        self.stop()
+        self.serve()
+        self.assertEqual(self.cli(*command), settled)
+        self.cli(*reconcile, "--command-id", "9"*32, error="reconciliation_unavailable")
+        after = self.show()
+        self.assertEqual(test_agent.Agent.check_parent(self, after), [])
+        self.assertEqual(after["runs"], before["runs"])
+        self.assertEqual(after["inference_budget"]["committed"], 0)
+        self.assertEqual(after["inference_budget"]["consumed"], 1)
+        self.assertEqual(after["inference_calls"][0]["slot"], "released")
+        charge, = [c for c in after["charges"] if c["unit"] == "requests"]
+        self.assertEqual((charge["operation"], charge["verified"]), (op, 1))
+        self.assertEqual(len(after["inference_evidence"]), 1)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(witness.read_bytes(), negative)
+        self.cli("integrity")

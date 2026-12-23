@@ -254,6 +254,15 @@ use journal::Journal;
 pub(crate) use journal::segment;
 pub use journal::{Checkpoint, verify_all, verify_operation};
 
+#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum LocalRole {
+    Harness,
+    Chat,
+    Tool,
+}
+type StopFailures = std::collections::BTreeMap<LocalRole, supervision::adapter::StopFailure>;
+
 #[derive(Default)]
 struct Channels {
     chat: Option<(String, Session)>,
@@ -279,14 +288,15 @@ impl Channels {
         }
         Ok(())
     }
-    fn close(&mut self, harness: Option<Session>) -> bool {
-        Session::stop_all(
-            harness.into_iter().chain(
-                [self.chat.take(), self.tool.take()]
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, s)| s),
-            ),
+    fn close(&mut self, harness: Option<Session>) -> StopFailures {
+        Session::stop_failures(
+            [
+                (LocalRole::Harness, harness),
+                (LocalRole::Chat, self.chat.take().map(|(_, s)| s)),
+                (LocalRole::Tool, self.tool.take().map(|(_, s)| s)),
+            ]
+            .into_iter()
+            .filter_map(|(role, s)| s.map(|s| (role, s))),
         )
     }
     fn connect(
@@ -636,7 +646,10 @@ pub fn run() -> Result<()> {
                 // can follow on this channel, even with a late adapter reply.
                 let value = refusal(&sha);
                 cleaning.store(true, Ordering::Release);
-                ensure!(channels.close(None), "unconfirmed local termination");
+                ensure!(
+                    channels.close(None).is_empty(),
+                    "unconfirmed local termination"
+                );
                 journal.append("refused", json!({"digest":digest(&value)?}))?;
                 journal.reply(value)?;
                 return Ok(());
@@ -716,7 +729,7 @@ pub fn run() -> Result<()> {
         // A delayed OS wait cannot race an unfenced activation watchdog.
         allocation::fence(&lease, &cleaning);
         let Ok(value) = result else {
-            let ceased = channels.close(None);
+            let ceased = channels.close(None).is_empty();
             journal.append(
                 "stop",
                 json!({"cessation":"unconfirmed","local_ceased":ceased}),

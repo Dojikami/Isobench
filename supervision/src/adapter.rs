@@ -2,6 +2,7 @@
 //! The supervisor bounds both directions, including blocked writes and
 //! connections that never close. Killing a client says nothing about a server.
 use crate::Deadline;
+pub use crate::tree::{Observation, StopFailure};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
@@ -41,7 +42,8 @@ impl Read for Replies {
 pub struct Session {
     child: Child,
     tree: Option<crate::tree::Tree>,
-    stopped: Option<bool>,
+    stopping: Option<crate::tree::StopWindow>,
+    stopped: Option<std::result::Result<(), StopFailure>>,
     input: Option<ChildStdin>,
     replies: Receiver<Vec<u8>>,
     unread: Arc<AtomicUsize>,
@@ -57,25 +59,47 @@ impl Session {
     /// Start independent service and workload stops before collecting any
     /// result. Do not short-circuit on an unconfirmed tree or a lost worker.
     pub fn stop_all(sessions: impl IntoIterator<Item = Self>) -> bool {
+        Self::stop_failures(sessions.into_iter().enumerate()).is_empty()
+    }
+    /// Join every owner, retaining which local stops could not be confirmed.
+    pub fn stop_failures<K: Ord>(
+        sessions: impl IntoIterator<Item = (K, Self)>,
+    ) -> std::collections::BTreeMap<K, StopFailure> {
         thread::scope(|scope| {
             let jobs: Vec<_> = sessions
                 .into_iter()
-                .map(|mut s| scope.spawn(move || s.stop_and_wait()))
+                .map(|(key, mut s)| (key, scope.spawn(move || s.stop_result())))
                 .collect();
-            let mut ceased = true;
-            for job in jobs {
-                ceased &= job.join().unwrap_or(false);
-            }
-            ceased
+            jobs.into_iter()
+                .filter_map(|(key, job)| {
+                    job.join()
+                        .unwrap_or(Err(StopFailure {
+                            request_failed: false,
+                            observation: Observation::WorkerLost,
+                        }))
+                        .err()
+                        .map(|failure| (key, failure))
+                })
+                .collect()
         })
     }
     /// Confirm the owned local tree independently of the state of its pipes.
     pub fn stop_and_wait(&mut self) -> bool {
-        self.stop_checked(|| Ok(())).unwrap_or(false)
+        self.stop_result().is_ok()
+    }
+    pub fn stop_result(&mut self) -> std::result::Result<(), StopFailure> {
+        self.close(|| Ok(()))
+            .expect("unconditional close cannot lose its lease")
     }
     /// During a trajectory, poll the lease throughout cooperative close and
     /// tree confirmation. An interrupted close keeps ownership for teardown.
-    pub fn stop_checked(&mut self, mut check: impl FnMut() -> Result<()>) -> Result<bool> {
+    pub fn stop_checked(&mut self, check: impl FnMut() -> Result<()>) -> Result<bool> {
+        Ok(self.close(check)?.is_ok())
+    }
+    fn close(
+        &mut self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<std::result::Result<(), StopFailure>> {
         if let Some(b) = self.stopped {
             return Ok(b);
         }
@@ -92,10 +116,13 @@ impl Session {
             }
         }
         let stopped = if let Some(tree) = &self.tree {
-            tree.stop_checked(&mut self.child, check)?
+            tree.stop_checked(&mut self.child, &mut self.stopping, check)?
         } else {
-            let _ = self.child.kill();
-            self.child.wait().is_ok()
+            let request_failed = self.child.kill().is_err();
+            self.child.wait().map(|_| ()).map_err(|_| StopFailure {
+                request_failed,
+                observation: Observation::Unavailable,
+            })
         };
         self.stopped = Some(stopped);
         Ok(stopped)
@@ -241,6 +268,7 @@ impl Session {
         Ok(Self {
             child,
             tree,
+            stopping: None,
             stopped: None,
             input,
             replies,
@@ -467,7 +495,10 @@ mod transport_tests {
         // A repeat observation (including Drop) must never upgrade it.
         let mut failed = launch(0)?;
         assert!(failed.stop_and_wait());
-        failed.stopped = Some(false);
+        failed.stopped = Some(Err(StopFailure {
+            request_failed: false,
+            observation: Observation::Unavailable,
+        }));
         assert!(!failed.stop_and_wait());
         let mut sessions = vec![failed];
         let args = ["--exact", FIXTURE, "--skip", "transport_child"].map(String::from);

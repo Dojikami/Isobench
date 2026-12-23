@@ -94,17 +94,15 @@ mod host {
             }
             Ok(())
         }
-        pub fn terminate(&self) {
+        pub fn terminate(&self) -> bool {
             // SAFETY: the non-inheritable handle belongs to this tree.
-            unsafe {
-                TerminateJobObject(self.0.as_raw_handle(), 1);
-            }
+            unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) != 0 }
         }
         pub(crate) fn reusable(&self) -> bool {
             self.active(1)
         }
-        pub(super) fn empty(&self) -> bool {
-            self.active(0)
+        pub(super) fn empty(&self) -> Option<bool> {
+            self.accounting().ok().map(|a| a.ActiveProcesses == 0)
         }
         fn active(&self, count: u32) -> bool {
             self.accounting().is_ok_and(|a| a.ActiveProcesses == count)
@@ -173,11 +171,9 @@ mod host {
             ensure!(pid > 1, "invalid process group");
             Ok((child, Self(pid)))
         }
-        pub fn terminate(&self) {
+        pub fn terminate(&self) -> bool {
             // SAFETY: the negative id selects the process group we created.
-            unsafe {
-                libc::kill(-self.0, libc::SIGKILL);
-            }
+            unsafe { libc::kill(-self.0, libc::SIGKILL) == 0 }
         }
         pub(crate) fn reusable(&self) -> bool {
             // The process group can confirm emptiness after termination,
@@ -190,11 +186,15 @@ mod host {
         pub(crate) fn same_transport(&self, _: u32) -> bool {
             false
         }
-        pub(super) fn empty(&self) -> bool {
+        pub(super) fn empty(&self) -> Option<bool> {
             // SAFETY: signal 0 only checks group existence.
-            unsafe {
-                libc::kill(-self.0, 0) == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            if unsafe { libc::kill(-self.0, 0) } == 0 {
+                return Some(false);
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => Some(true),
+                Some(libc::EPERM) => Some(false),
+                _ => None,
             }
         }
     }
@@ -202,24 +202,201 @@ mod host {
 
 impl Tree {
     pub fn stop(&self, child: &mut Child) -> bool {
-        self.stop_checked(child, || Ok(())).unwrap_or(false)
+        self.stop_checked(child, &mut None, || Ok(()))
+            .is_ok_and(|f| f.is_ok())
     }
     pub(crate) fn stop_checked(
         &self,
         child: &mut Child,
+        pending: &mut Option<StopWindow>,
         mut check: impl FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        self.terminate();
-        let until = Instant::now() + Duration::from_millis(500);
+    ) -> Result<std::result::Result<(), StopFailure>> {
+        // A lease interruption transfers the existing window to cleanup.
+        // Never signal an already reaped process group again on resumption.
+        let window = pending.get_or_insert_with(|| StopWindow {
+            until: Instant::now() + Duration::from_millis(500),
+            request_failed: !self.terminate(),
+        });
         loop {
-            if child.try_wait().is_ok_and(|s| s.is_some()) && self.empty() {
-                return Ok(true);
+            let expired = Instant::now() >= window.until;
+            let exited = child.try_wait().ok().map(|s| s.is_some());
+            let empty = self.empty();
+            let remaining = window.until.saturating_duration_since(Instant::now());
+            // A sample straddling the deadline cannot prove either timely
+            // cessation or continued activity. Take one final read for diagnosis.
+            if !expired && remaining.is_zero() {
+                continue;
             }
-            if Instant::now() >= until {
-                return Ok(false);
+            if let Some(result) = window.observe(exited, empty, expired) {
+                return Ok(result);
             }
             check()?;
-            thread::sleep(Duration::from_millis(4));
+            // A job handle still identifies exactly the same owned tree.
+            // A failed request can be retried, never a successful one.
+            #[cfg(windows)]
+            if window.request_failed && Instant::now() < window.until {
+                window.request_failed = !self.terminate();
+            }
+            let left = window.until.saturating_duration_since(Instant::now());
+            thread::sleep(Duration::from_millis(4).min(left));
         }
+    }
+}
+
+pub(crate) struct StopWindow {
+    until: Instant,
+    request_failed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopFailure {
+    pub request_failed: bool,
+    pub observation: Observation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Observation {
+    ChildActive,
+    TreeOccupied,
+    Unavailable,
+    LateConfirmation,
+    WorkerLost,
+}
+
+impl StopWindow {
+    // An accepted kill request alone is never evidence of cessation.
+    fn observe(
+        &self,
+        exited: Option<bool>,
+        empty: Option<bool>,
+        elapsed: bool,
+    ) -> Option<std::result::Result<(), StopFailure>> {
+        let observation = match (exited, empty) {
+            (Some(true), Some(true)) if !elapsed => return Some(Ok(())),
+            _ if !elapsed => return None,
+            (Some(true), Some(true)) => Observation::LateConfirmation,
+            (Some(false), Some(true)) => Observation::Unavailable,
+            (Some(false), _) => Observation::ChildActive,
+            (_, Some(false)) => Observation::TreeOccupied,
+            _ => Observation::Unavailable,
+        };
+        Some(Err(StopFailure {
+            request_failed: self.request_failed,
+            observation,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_stop_needs_both_timely_observations() {
+        use Observation::*;
+        let mut w = StopWindow {
+            until: Instant::now(),
+            request_failed: false,
+        };
+        assert_eq!(w.observe(Some(true), Some(true), false), Some(Ok(())));
+        assert_eq!(w.observe(Some(true), None, false), None);
+        for (child, empty, why) in [
+            (Some(false), Some(false), ChildActive),
+            (Some(false), Some(true), Unavailable),
+            (Some(true), Some(false), TreeOccupied),
+            (Some(true), None, Unavailable),
+            (None, Some(true), Unavailable),
+            (Some(true), Some(true), LateConfirmation),
+        ] {
+            assert_eq!(
+                w.observe(child, empty, true),
+                Some(Err(StopFailure {
+                    request_failed: false,
+                    observation: why
+                }))
+            );
+        }
+        w.request_failed = true;
+        assert_eq!(
+            w.observe(Some(false), None, true),
+            Some(Err(StopFailure {
+                request_failed: true,
+                observation: ChildActive
+            }))
+        );
+        assert_eq!(w.observe(Some(true), Some(true), false), Some(Ok(())));
+    }
+
+    #[test]
+    fn held_child() {
+        if std::env::args().any(|a| a == "hold_for_stop") {
+            thread::sleep(Duration::from_secs(10));
+        }
+    }
+
+    fn launch() -> Result<(Child, Tree)> {
+        Tree::spawn(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tree::tests::held_child",
+                    "--skip",
+                    "hold_for_stop",
+                ])
+                .stdout(std::process::Stdio::null()),
+        )
+    }
+
+    #[test]
+    fn interrupted_close_distinguishes_live_child_from_late_confirmation() -> Result<()> {
+        let (mut child, tree) = launch()?;
+        // Inject only the missing request. Observe a real owned child and group.
+        let mut pending = Some(StopWindow {
+            until: Instant::now() + Duration::from_millis(500),
+            request_failed: true,
+        });
+        assert!(
+            tree.stop_checked(&mut child, &mut pending, || anyhow::bail!("lease lost"))
+                .is_err()
+        );
+        let until = pending.as_ref().unwrap().until;
+        thread::sleep(until.saturating_duration_since(Instant::now()));
+        let active = tree.stop_checked(&mut child, &mut pending, || Ok(()))?;
+        let alive = child.try_wait()?.is_none();
+        assert!(tree.stop(&mut child));
+        assert!(alive);
+        assert_eq!(
+            active,
+            Err(StopFailure {
+                request_failed: true,
+                observation: Observation::ChildActive
+            })
+        );
+        let late = tree.stop_checked(&mut child, &mut pending, || Ok(()))?;
+        assert_eq!(late.unwrap_err().observation, Observation::LateConfirmation);
+        assert_eq!(pending.unwrap().until, until);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_job_request_is_retried_within_the_original_window() -> Result<()> {
+        let (mut child, tree) = launch()?;
+        let until = Instant::now() + Duration::from_millis(500);
+        let mut pending = Some(StopWindow {
+            until,
+            request_failed: true,
+        });
+        assert_eq!(
+            tree.stop_checked(&mut child, &mut pending, || Ok(()))?,
+            Ok(())
+        );
+        let window = pending.unwrap();
+        assert!(!window.request_failed);
+        assert_eq!(window.until, until);
+        assert!(child.try_wait()?.is_some());
+        assert_eq!(tree.empty(), Some(true));
+        Ok(())
     }
 }

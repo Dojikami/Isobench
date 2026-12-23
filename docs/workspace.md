@@ -336,6 +336,16 @@ chat and tool trees in parallel and includes prior failed stops in the
 result. False means at least one tree lacked confirmation. A missing
 observation is unknown.
 
+A negative allocation close may include `stop_failures` by local role
+(harness, chat or tool). `child_active` and `tree_occupied` describe
+activity sampled at or after the confirmation deadline. Group membership
+can include unreaped processes. `late_confirmation` records when both
+exit and emptiness were observed, without dating the exit. An unavailable
+or inconsistent sample and a lost worker leave cessation unknown.
+`request_failed` records an observed failure of the final stop request.
+None of these diagnostics authorizes release. Historical observations
+without diagnostics retain their original meaning and seals.
+
 During execution, service retirement polls the lease through cooperative
 close and tree confirmation. Losing the lease leaves that slot owned for
 terminal cleanup. A stalled write signals the receiving tree and fences
