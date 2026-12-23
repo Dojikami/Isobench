@@ -238,8 +238,11 @@ The custodian's own private preparation remains inside the trusted boundary.
 The controller checks ordinary plans, standalone runs, related trials,
 represented disclosures, proposal views and authenticated imports. It
 rechecks confirmation at promotion. Exact JSON copies in strategy settings
-count as disclosure. Pending confirmation arms cannot be exported. An
-opaque or summary import cannot establish case separation. A known overlap
+count as disclosure. Ordinary exports remain blocked while confirmation
+is pending. The local custodian can create a [protected retirement
+copy](preservation.md#verify-retirement-of-a-workspace-session) to verify
+a completed workspace guest before disposal. An opaque or summary import
+cannot establish case separation. A known overlap
 or unknown independence blocks promotion with confirmation, and a decision
 to retain can record either finding. Explicit non-independent validation
 remains subject to the declared reuse limits.
