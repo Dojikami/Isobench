@@ -300,7 +300,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isobench"
-version = "0.21.1-c5.2.1"
+version = "0.21.1-c6.1"
 dependencies = [
  "anyhow",
  "clap",

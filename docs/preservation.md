@@ -168,6 +168,18 @@ from the one bound at dispatch. Resume with the original installation.
 
 ### Verify retirement of a workspace session
 
+During an undecided optimization confirmation, ordinary exports are
+blocked. Scoring still requires verified retirement of each workspace
+guest. For a completed, published session, the local custodian runs
+`authorize-retirement RUN --instance-sha SHA --export DIR` with the
+protected sibling directory named `retirement-RUN` (replace RUN with the
+run ID). The controller creates and verifies that copy under the existing
+read, administration and export permissions. Keep it in private custody.
+Reissuing the authorization verifies the same copy. Missing or changed
+evidence after authorization blocks verification. Independently check the
+copy and the guest evidence before disposal. Keep all confirmation data
+away from proposal participants.
+
 For a disposable execution with a pinned agent session, bind the independent
 observer before planning. Use `execution.status/2` with the same identity
 fields as [execution status](agents.md#check-delegated-authority-and-parent-cessation).

@@ -89,7 +89,8 @@ pub struct Retirement {
     run: String,
     #[arg(long)]
     instance_sha: String,
-    /// Reverify this protected sibling copy against the current controller record.
+    /// Verify a protected sibling copy. For pending workspace confirmation,
+    /// the local custodian uses retirement-<run> to create and verify it here.
     #[arg(long, required_unless_present = "reject", conflicts_with = "reject")]
     pub export: Option<PathBuf>,
     /// Document disposal of a failed, cancelled or rejected handoff.
@@ -129,9 +130,28 @@ impl Retirement {
         let (decision, receipt, destination) = match (self.export, self.reject.as_deref()) {
             (Some(dir), None) => {
                 ensure!(state == "completed", "verified publication required");
-                store.permit_copy("export", &target, &dir)?;
+                let pending = store.permit_retirement_copy(&target, &dir, &r.run)?;
                 let (c, b) = sealed(&r)?.context("missing publication")?;
                 verify(store, &r)?;
+                if pending {
+                    ensure!(
+                        r.definition.pins.session_sha.is_some(),
+                        "confirmation_pending"
+                    );
+                    permit_record(store, &r)?;
+                    crate::experiment::execution::exportable(store, &r.run)?;
+                    // Replays must verify the original evidence, never repair it.
+                    let authorized = store.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM retirement_authorizations WHERE run=?)",
+                        [&r.run],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !authorized && !dir.try_exists()? {
+                        parents(&dir)?;
+                        directory(&std::path::absolute(&dir)?, true)?;
+                        export(&dir, &r)?;
+                    }
+                }
                 files::verify(&dir, c, &b, &r, true).context("unverified export")?;
                 (
                     "verified_export",

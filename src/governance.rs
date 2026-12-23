@@ -457,6 +457,28 @@ impl Store {
             .unwrap_or_else(|| run.into()))
     }
     pub fn permit_copy(&self, action: &str, target: &str, dest: &Path) -> Result<()> {
+        self.check_copy(action, target, dest, None)?;
+        Ok(())
+    }
+
+    // A pending comparison needs a private retirement copy before it can
+    // release the guest and score the arm. Keep every ordinary export closed.
+    pub(crate) fn permit_retirement_copy(
+        &self,
+        target: &str,
+        dest: &Path,
+        run: &str,
+    ) -> Result<bool> {
+        self.check_copy("export", target, dest, Some(run))
+    }
+
+    fn check_copy(
+        &self,
+        action: &str,
+        target: &str,
+        dest: &Path,
+        retirement: Option<&str>,
+    ) -> Result<bool> {
         let parent = std::path::absolute(dest)?
             .parent()
             .context("missing copy parent")?
@@ -468,14 +490,26 @@ impl Store {
         decide(&self.db,&self.history,self.history.actor(),action,target,
             json!({"destination_sha":wire::hash(std::path::absolute(dest)?.to_str().context("invalid destination")?.as_bytes()),
                 "retention":"operator_managed","key":"private_local_volume"}))?.require()?;
-        if action == "export" && crate::storage::current(&self.db)? && self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM search_trials t JOIN comparisons c ON c.id=t.comparison
-             WHERE t.phase='confirm' AND c.decision IS NULL AND ? IN (t.challenger,t.reference))",
-            [target], |r| r.get::<_,bool>(0))? {
+        let pending = action == "export"
+            && crate::storage::current(&self.db)?
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM search_trials t JOIN comparisons c ON c.id=t.comparison
+                 WHERE t.phase='confirm' AND c.decision IS NULL AND ? IN (t.challenger,t.reference))",
+                [target],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if pending {
+            if self.history.actor() == "local"
+                && retirement.is_some_and(|run| {
+                    dest.file_name() == Some(std::ffi::OsStr::new(&format!("retirement-{run}")))
+                })
+            {
+                return Ok(true);
+            }
             denial(&self.history, action, "confirmation_pending")?;
             bail!("confirmation_pending")
         }
-        Ok(())
+        Ok(false)
     }
 }
 

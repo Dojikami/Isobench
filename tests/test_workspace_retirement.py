@@ -3,6 +3,10 @@ import hashlib
 import json
 import shutil
 import sys
+import time
+
+import test_optimization_pairs
+from test_optimization import REV, policy
 
 from test_inference import ADAPTER
 from test_workspace import WorkspaceFixture
@@ -51,10 +55,11 @@ class Custody(WorkspaceFixture):
                          operation=parent["id"], assignment=parent["assignment"], ownership=1,
                          request_sha=parent["request_sha"], terminal=terminal)
 
-    def preserve(self):
+    def preserve(self, export=None):
         if self.fact["terminal"] == "completed":
-            export = self.root / ("copy-" + self.fact["instance_sha"])
-            self.cli("export", self.fact["run"], export, "--include-protected")
+            if export is None:
+                export = self.root / ("copy-" + self.fact["instance_sha"])
+                self.cli("export", self.fact["run"], export, "--include-protected")
             decision = self.cli(*self.authorize, "--export", export)
             shutil.copytree(export, self.folder / "export")
         else:
@@ -151,3 +156,93 @@ class Retirement(Custody):
         self.assertEqual(self.before["reservations"], self.show()["reservations"])
         self.cli(*self.authorize, "--export", self.folder, error="cessation_without_authorization")
         self.cli("integrity")
+
+
+class ConfirmationRetirement(Custody):
+    apply = test_optimization_pairs.PairedFeasibility.apply
+
+    def start(self):
+        # Custody normally starts an ordinary experiment. Use search arms instead.
+        self.profile.write_text(json.dumps(self.binding))
+
+    def test_retire_without_disclosing_confirmation(self):
+        self.file = self.root / "request.json"
+        until = int(time.time()) + 3600
+
+        def govern(schema, **fields):
+            self.file.write_text(json.dumps(dict(schema=schema, **fields)))
+            self.cli("governance", "apply", self.file)
+
+        def grant(action, target):
+            govern("grant.issue/1", subject="coder", action=action, target=target, expires=until)
+
+        govern("actor.create/1", actor="coder", kind="agent", roles=["researcher"])
+        govern("representation.issue/1", actor="coder", action="*", target="*", expires=until)
+        grant("inference", "local-chat")
+        grant("tool", "development-db")
+        space = {name: dict(limit=dict(value=value, unit="tokens"))
+                 for name, value in (("small", 512), ("full", 768))}
+        self.opened = self.apply("open", policy=policy(
+            method=self.method, space=space, baseline="full",
+            resources=dict(admissions=15, requests=30, calls=30),
+            objectives=[dict(metric="token_limit", direction="min", tolerance=0)]))
+        offer = self.apply("offer", strategy=dict(name="sweep", revision=REV, settings={}))
+        proposal = self.apply("propose", offer=offer["event"], candidate="small",
+                              reason="Try the smaller limit")
+
+        def score(phase, selection):
+            defs = json.loads((self.example / "definitions.json").read_bytes())
+            work = next(d for d in defs if d["body"]["kind"] == "workload")
+            work["id"] = phase + "@1"
+            work["body"]["tasks"][0]["input"]["instructions"] += "\nCase " + phase
+            self.file.write_text(json.dumps(work))
+            self.cli("catalog", "register", self.file)
+            trial = self.apply("trial", phase=phase, selection=selection, source="synthetic",
+                               input=dict(schema="resolve/1", source=work["id"], profile="editor@1"),
+                               key=dict(expected="latest=51\n"))
+            for arm in (trial, trial["reference"]):
+                if not arm:
+                    continue
+                self.e = arm["experiment"]
+                run, = arm["runs"]
+                grant("resume", self.e)
+                grant("execute", self.e)
+                self.resume = ["experiment", "resume", self.e]
+                self.run_agent = ["--on-behalf-of", "coder", *self.resume, "--steps", "1"]
+                self.execute(run, sha(run.encode()))
+                if phase == "confirm":
+                    self.apply("score", trial=trial["trial"], error="unsettled_trial")
+                    wrong = self.root / ("other-" + run)
+                    dest = self.root / ("retirement-" + run)
+                    self.cli(*self.authorize, "--export", wrong, error="confirmation_pending")
+                    self.cli("export", run, dest, "--include-protected", error="confirmation_pending")
+                    self.assertFalse(dest.exists() or wrong.exists())
+                    permit = self.cli(*self.authorize, "--export", dest)
+                    self.assertEqual(permit["record_sha"], sha((dest / "record.json").read_bytes()))
+                    self.stop()
+                    self.serve()
+                    self.assertEqual(permit, self.cli(*self.authorize, "--export", dest))
+                    saved = dest.rename(wrong)
+                    self.cli(*self.authorize, "--export", dest, error="unverified export")
+                    self.assertFalse(dest.exists())
+                    saved.rename(dest)
+                    self.cli("export", run, wrong, "--include-protected", error="confirmation_pending")
+                    self.assertFalse(wrong.exists())
+                    self.preserve(dest)
+                else:
+                    self.preserve()
+                self.release()
+                del self.binding["instance"]
+                self.profile.write_text(json.dumps(self.binding))
+            return self.apply("score", trial=trial["trial"])
+
+        score("explore", proposal["proposal"])
+        head = self.opened["baseline"]
+        comp = self.apply("freeze", candidate="small", expected=head, reason="Compare")["comparison"]
+        val = score("validate", comp)
+        conf = score("confirm", comp)
+        decision = self.apply("decide", expected=head, rule=self.opened["rule"], comparison=comp,
+                              validation=val["trial"], confirmation=conf["trial"], promote=True,
+                              reason="Both pairs demonstrate the reduced limit")
+        self.assertTrue(decision["promoted"])
+        self.assertEqual(len(self.server.requests), 5)
