@@ -299,6 +299,7 @@ impl Job {
             self.request.cli.action,
             Command::Experiment {
                 action: experiment::Cli::Measurements { .. }
+                    | experiment::Cli::Search { .. }
                     | experiment::Cli::Show { .. }
                     | experiment::Cli::Obligations { .. }
                     | experiment::Cli::List,
@@ -331,6 +332,7 @@ impl Store {
     }
     fn handle(&mut self, job: Job, busy: bool) -> Result<bool> {
         self.check_session()?;
+        let read_only = job.read_only();
         let Request { mut cli, frame } = job.request;
         cli.home = Some(self.root.clone());
         let framed = matches!(
@@ -343,6 +345,7 @@ impl Store {
         let actor = self.history.actor().to_owned();
         let process = || -> Result<Value> {
             if busy
+                && !read_only
                 && !matches!(
                     cli.action,
                     Command::Experiment {
@@ -352,18 +355,12 @@ impl Store {
                             | experiment::Cli::Evaluate { .. }
                             | experiment::Cli::Ingest { .. }
                             | experiment::Cli::CancelEvaluation { .. }
-                            | experiment::Cli::Cancel { .. }
-                            | experiment::Cli::Measurements { .. }
-                            | experiment::Cli::Show { .. }
-                            | experiment::Cli::Obligations { .. }
-                            | experiment::Cli::List,
+                            | experiment::Cli::Cancel { .. },
                         ..
                     } | Command::Governance { .. }
                         | Command::Export { .. }
                         | Command::AuthorizeRetirement(_)
                         | Command::Receipt { .. }
-                        | Command::Show { .. }
-                        | Command::List
                 )
             {
                 bail!("inference_in_progress")

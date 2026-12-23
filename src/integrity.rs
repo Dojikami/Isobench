@@ -132,7 +132,8 @@ impl History {
             // NTFS can report an attribute write after a successful rename.
             // Check every such object against its independent digest.
             let mut checked = std::collections::BTreeSet::new();
-            for (kind, name) in watch
+            let mut last = None;
+            for (name, kind) in watch
                 .borrow_mut()
                 .check(self.seq)
                 .context("outcome_unknown: changed integrity store")?
@@ -157,25 +158,31 @@ impl History {
                     continue;
                 }
                 let seq = key.parse::<i64>()?;
-                let (bytes, sha): (Vec<u8>, String) = db.query_row(
-                    "SELECT entry,sha FROM history WHERE seq=? AND length(entry)<=?",
-                    params![seq, MAX_ENTRY as i64],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                ensure!(hash(&bytes) == sha, "changed recovery entry");
+                // An intent, checkpoint and archive share one immutable
+                // row. Authenticate each physical file independently.
+                if !matches!(last, Some((seen, _, _)) if seq == seen) {
+                    let (bytes, sha): (Vec<u8>, String) = db
+                        .prepare_cached(
+                            "SELECT entry,sha FROM history WHERE seq=? AND length(entry)<=?",
+                        )?
+                        .query_row(params![seq, MAX_ENTRY as i64], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    ensure!(hash(&bytes) == sha, "changed recovery entry");
+                    last = Some((seq, bytes, sha));
+                }
+                let (_, bytes, sha) = last.as_ref().expect("verified history row");
                 if kind == 0 {
-                    verify_archive(&self.archive.join(name), &bytes)?;
+                    verify_archive(&self.archive.join(name), bytes)?;
                 } else {
-                    let pin = if ext == "intent" {
-                        serde_json::from_slice::<Entry>(&bytes)?
-                            .abandoned
-                            .unwrap_or(sha)
+                    let abandoned = if ext == "intent" {
+                        serde_json::from_slice::<Entry>(bytes)?.abandoned
                     } else {
-                        sha
+                        None
                     };
                     verify_protected(
                         &self.guard.join(name),
-                        &canonical(&self.checkpoint_for(seq, &pin))?,
+                        &canonical(&self.checkpoint_for(seq, abandoned.as_ref().unwrap_or(sha)))?,
                     )?;
                 }
             }
@@ -226,6 +233,10 @@ impl History {
         let bytes = canonical(&json!({"schema":"access/1","nonce":id(),
             "source":self.owner(),"destination":self.binding.installation,
             "generation":self.binding.generation,"head":self.head,"decision":decision}))?;
+        ensure!(
+            bytes.len() as u64 <= wire::LIMIT,
+            "oversized access evidence"
+        );
         let sha = hash(&bytes);
         let path = self.guard.join("access").join(format!("{sha}.json"));
         evidence::protected(&path, &bytes).context("access_audit_unavailable")?;

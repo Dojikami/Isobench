@@ -122,11 +122,14 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub(super) fn access(db: &Connection, h: &History) -> Result<()> {
     // This installation's private custodian is also the authorized validation
     // process. Never pass a controller channel or its credentials to a plugin.
-    for a in ["administer", "analyze", "read", "evaluate"] {
-        governance::authorize(db, h, a, "*")?;
+    let actions = ["administer", "analyze", "read", "evaluate"];
+    if h.actor() != "local" {
+        for a in actions {
+            governance::authorize(db, h, a, "*")?;
+        }
+        bail!("operator_required");
     }
-    ensure!(h.actor() == "local", "operator_required");
-    Ok(())
+    governance::search_checks(db, h, ["*"], &actions)
 }
 
 struct Search {
@@ -251,9 +254,9 @@ pub(super) fn prepare(s: &Store, doc: &Value, profile: Option<&Path>) -> Result<
 }
 
 fn event(db: &Connection, id: &str) -> Result<Value> {
-    let bytes: Vec<u8> = db.query_row("SELECT body FROM search_events WHERE id=?", [id], |r| {
-        r.get(0)
-    })?;
+    let bytes: Vec<u8> = db
+        .prepare_cached("SELECT body FROM search_events WHERE id=?")?
+        .query_row([id], |r| r.get(0))?;
     Ok(wire::decode(&bytes)?)
 }
 fn previous(db: &Connection, search: &str) -> Result<Option<String>> {
@@ -573,10 +576,31 @@ pub(super) fn ordinary(db: &Connection, e: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn history(s: &Store, id: &str) -> Result<Value> {
-    access(&s.db, &s.history)?;
     let db = &s.db;
+    // Offline inspection already pins a read transaction. A resident read
+    // must bind the permissions, family membership and projection to one cut.
+    let _snapshot = db
+        .is_autocommit()
+        .then(|| db.unchecked_transaction())
+        .transpose()?;
+    access(db, &s.history)?;
     let st = Search::load(db, id)?;
-    authorize_family(&s.db, &s.history, id)?;
+    // Keep a large projection off the service poll loop. Count at most one
+    // feedback window of events and inspect lengths without decoding bodies.
+    if s.runtime
+        .as_ref()
+        .is_some_and(|r| r.observing || !r.live.is_empty())
+    {
+        let small: bool = db.query_row(
+            "SELECT count(*)<=64 AND coalesce(sum(n),0)<=? FROM (
+             SELECT length(v.body) AS n FROM searches s JOIN search_events v ON v.search=s.id
+             WHERE s.family=? LIMIT 65)",
+            params![wire::LIMIT as i64, st.family],
+            |r| r.get(0),
+        )?;
+        ensure!(small, "controller_busy");
+    }
+    authorize_family(db, &s.history, id)?;
     let mut events = query::rows(
         db,
         "SELECT id,revision,previous,actor,kind,command FROM search_events WHERE search=? ORDER BY revision",
@@ -632,16 +656,31 @@ pub(super) fn authorize_family(db: &Connection, h: &History, search: &str) -> Re
         WHERE s.family=(SELECT family FROM searches WHERE id=?)",
     )?;
     let mut rows = stmt.query([search])?;
+    let mut targets = Vec::new();
     while let Some(row) = rows.next()? {
-        for e in [row.get::<_, Option<String>>(0)?, row.get(1)?]
+        for target in [Some(row.get::<_, String>(0)?), row.get(1)?]
             .into_iter()
             .flatten()
         {
-            for action in ["read", "evaluate", "analyze"] {
-                governance::authorize(db, h, action, &e)?;
+            targets.push(target);
+            if targets.len() == 32 {
+                check_arms(db, h, &targets)?;
+                targets.clear();
             }
-            h.check_live_session(db)?;
         }
     }
-    Ok(())
+    check_arms(db, h, &targets)
+}
+
+fn check_arms<'a>(
+    db: &Connection,
+    h: &History,
+    arms: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    governance::search_checks(
+        db,
+        h,
+        arms.into_iter().map(String::as_str),
+        &["read", "evaluate", "analyze"],
+    )
 }

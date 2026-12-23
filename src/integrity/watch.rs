@@ -30,7 +30,7 @@ impl Watch {
         .collect::<Result<_>>()?;
         Ok(Self { directories })
     }
-    pub fn check(&mut self, seq: i64) -> Result<std::collections::BTreeSet<(usize, String)>> {
+    pub fn check(&mut self, seq: i64) -> Result<std::collections::BTreeSet<(String, usize)>> {
         let mut changed = std::collections::BTreeSet::new();
         for (kind, dir) in self.directories.iter_mut().enumerate() {
             dir.drain(|name| {
@@ -64,7 +64,9 @@ impl Watch {
                 }
                 // An atomic replacement can arrive as a move into this
                 // directory without a separate event for the old object.
-                changed.insert((kind, name.to_owned()));
+                // Adjacent notifications for the same sequence can share
+                // the verified SQLite entry for this drain only.
+                changed.insert((name.to_owned(), kind));
                 Ok(())
             })?;
         }

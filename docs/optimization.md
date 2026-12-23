@@ -43,8 +43,34 @@ changes. Choose a fresh 32-character lowercase hexadecimal ID per request.
 On lost delivery retry that exact request and ID, or use `command get ID`.
 Retain the receipt's `references`. The framed command uses
 `{"schema":"optimization.apply/1","change":DOCUMENT}` as its request.
-Use `experiment search SEARCH` for the private history. Large histories
-can be read offline after stopping the writer.
+Use `experiment search SEARCH` for the private history. With `--connect`,
+the resident controller checks current authority and builds the view in
+one read transaction. While a run or observation is active, a family over
+64 events or 4 MiB of event bodies returns `controller_busy`. Retry when
+idle. The existing transport frame limit still applies. Stop the writer
+and inspect offline for larger results.
+
+### Reading search audit records
+
+In `governance audit`, a local `access/1` record with action `search.checks`
+stores an ordered `context.checks` list under `search.checks/1`. Each
+item gives the action, target, time, decision and reason. Its zero-based
+`authority` selects the full grant and policy path in `context.paths`.
+Actor, principal, installation, generation and head apply to every item.
+The first refusal ends the list and denies the group. A read has no
+transaction link. A committed decision links the digest of the entire
+record, including the paths and order. Older individual records retain
+their original meaning.
+
+Each permission is resolved afresh. The controller publishes and verifies
+the evidence before using the group. Preparation and transaction checks
+remain separate. A feedback group covers up to 16 trials, a family
+inspection group up to 32 arms. This reduces synchronous publications.
+It does not bound the time needed to verify all family records. Receipts,
+represented actions, dispatch, disclosures and possible delivery retain
+their existing evidence.
+
+### Search policy
 
 This example works with the [classification method](../methods/classification/src/lib.rs).
 Use matching example lists for the two alternatives.

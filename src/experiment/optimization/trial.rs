@@ -225,12 +225,6 @@ pub(super) fn reserve(
 
 fn arm(store: &Store, e: &str) -> Result<Value> {
     let db = &store.db;
-    for a in ["read", "evaluate", "analyze"] {
-        store.permit(a, e)?;
-    }
-    // Each authorization publishes an audit file. Drain and verify the live
-    // watch between arms while preserving the enclosing decision transaction.
-    store.history.check_live_session(db)?;
     let (run,eval,report):(String,String,String)=db.query_row("SELECT x.id,v.id,v.report_sha FROM executions x
         JOIN evaluations v ON v.source_run=x.id JOIN experiments e ON e.id=x.experiment
         WHERE e.id=?1 AND e.state<>'cancelled' AND v.outcome='assessed' AND v.report_sha IS NOT NULL
@@ -310,17 +304,25 @@ fn arms(db: &Connection, id: &str) -> Result<Vec<String>> {
         .context("trial_missing")?;
     Ok(std::iter::once(a).chain(b).collect())
 }
-fn scores(store: &Store, trial: &str) -> Result<Vec<Value>> {
-    arms(&store.db, trial)?
+// Resolve the exact arm list once under the enclosing transaction. No
+// protected result is read until its entire group has durable evidence.
+fn scores(store: &Store, trials: &[&str]) -> Result<Vec<Vec<Value>>> {
+    ensure!(trials.len() <= 16, "oversized verification group");
+    let groups = trials
         .iter()
-        .map(|e| arm(store, e))
+        .map(|id| arms(&store.db, id))
+        .collect::<Result<Vec<_>>>()?;
+    check_arms(&store.db, &store.history, groups.iter().flatten())?;
+    groups
+        .iter()
+        .map(|group| group.iter().map(|e| arm(store, e)).collect())
         .collect()
 }
 pub(super) fn score(store: &Store, s: &Search, id: &str, key: &str) -> Result<Value> {
     let db = &store.db;
     ensure!(db.execute("UPDATE search_trials SET outcome=? WHERE id=? AND search=? AND outcome IS NULL AND released IS NULL",
         params![key,id,s.id])?==1,"trial_unavailable");
-    let values = scores(store, id)?;
+    let values = scores(store, &[id])?.pop().context("trial_missing")?;
     let accepted = if values.len() == 2 {
         ensure!(
             values[0]["results"].as_array().map(Vec::len)
@@ -339,17 +341,22 @@ pub(super) fn score(store: &Store, s: &Search, id: &str, key: &str) -> Result<Va
     )
 }
 pub(super) fn verify(store: &Store, id: &str) -> Result<Value> {
-    let outcome: String = store.db.query_row(
-        "SELECT outcome FROM search_trials WHERE id=? AND outcome IS NOT NULL",
-        [id],
-        |r| r.get(0),
-    )?;
-    let result = event(&store.db, &outcome)?["result"].clone();
-    ensure!(
-        result["scores"] == json!(scores(store, id)?),
-        "trial_evidence_changed"
-    );
-    Ok(result)
+    verify_group(store, &[id])?.pop().context("trial_missing")
+}
+
+pub(super) fn verify_group(store: &Store, ids: &[&str]) -> Result<Vec<Value>> {
+    let mut query = store
+        .db
+        .prepare_cached("SELECT outcome FROM search_trials WHERE id=? AND outcome IS NOT NULL")?;
+    ids.iter()
+        .zip(scores(store, ids)?)
+        .map(|(id, values)| {
+            let outcome: String = query.query_row([id], |r| r.get(0))?;
+            let result = event(&store.db, &outcome)?["result"].clone();
+            ensure!(result["scores"] == json!(values), "trial_evidence_changed");
+            Ok(result)
+        })
+        .collect()
 }
 pub(super) fn eligible(
     store: &Store,

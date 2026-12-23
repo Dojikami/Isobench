@@ -236,16 +236,23 @@ pub(super) fn offer(store: &Store, s: &Search, key: &str, strategy: Strategy) ->
         WHERE t.search=? AND (t.phase='explore' OR
           (t.phase='validate' AND json_extract(CAST(f.policy AS TEXT),'$.feedback')<>'none'))
         ORDER BY v.revision DESC LIMIT 64",&s.id)?;
-    for row in inputs.iter().rev() {
-        let outcome = field(row, "outcome")?;
-        let score = trial::verify(store, field(row, "id")?)?;
-        let mut view = json!({"result":outcome,"candidate":row["candidate"],"phase":row["phase"]});
-        if row["phase"] == "explore" || s.policy.feedback == "aggregate" {
-            view["metrics"] = score["scores"][0]["metrics"].clone();
-        } else {
-            view["accepted"] = score["accepted"].clone();
+    for group in inputs.rchunks(16) {
+        let ids = group
+            .iter()
+            .rev()
+            .map(|row| field(row, "id"))
+            .collect::<Result<Vec<_>>>()?;
+        for (row, score) in group.iter().rev().zip(trial::verify_group(store, &ids)?) {
+            let outcome = field(row, "outcome")?;
+            let mut view =
+                json!({"result":outcome,"candidate":row["candidate"],"phase":row["phase"]});
+            if row["phase"] == "explore" || s.policy.feedback == "aggregate" {
+                view["metrics"] = score["scores"][0]["metrics"].clone();
+            } else {
+                view["accepted"] = score["accepted"].clone();
+            }
+            visible.push(view);
         }
-        visible.push(view);
     }
     let input = json!({"schema":"proposal.input/1","id":key,"search":s.id,"strategy":strategy,
         "objectives":s.policy.objectives,"space":s.policy.space.keys().collect::<Vec<_>>(),

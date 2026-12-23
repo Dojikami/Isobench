@@ -120,7 +120,7 @@ struct Scope<'a> {
     target: &'a str,
     at: i64,
 }
-#[derive(Default, Clone, Serialize)]
+#[derive(Default, Clone, PartialEq, Serialize)]
 struct PathEvidence {
     grants: Vec<(String, i64)>,
     policies: BTreeSet<i64>,
@@ -133,7 +133,7 @@ fn restrictions(
     s: &Scope<'_>,
     p: &mut PathEvidence,
 ) -> Result<Option<&'static str>> {
-    let mut stmt=db.prepare("SELECT revision,rule FROM policies WHERE revision IN
+    let mut stmt=db.prepare_cached("SELECT revision,rule FROM policies WHERE revision IN
         (SELECT MAX(revision) FROM policies WHERE actor IN ('*',?) AND action=? AND target IN ('*',?) GROUP BY actor,action,target) ORDER BY revision")?;
     let mut rows = stmt.query(params![actor, s.action, s.target])?;
     let mut reason = None;
@@ -240,7 +240,7 @@ fn resolve(
             }
         }
     }
-    let mut stmt=db.prepare("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
+    let mut stmt=db.prepare_cached("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
          AND (?5=0 OR (target=?3 AND issuer='local' AND parent IS NULL))
          ORDER BY EXISTS(SELECT 1 FROM assignment_grants WHERE decision=?4 AND grant_id=grants.id) DESC,
                   revision DESC,id")?;
@@ -336,6 +336,63 @@ pub fn authorize(db: &Connection, h: &History, action: &str, target: &str) -> Re
         Value::Null
     };
     decide(db, h, h.actor(), action, target, context)?.require()
+}
+
+// Only the custodian's search checks share a publication. Other decisions
+// (including delegated work and material disclosures) have individual receipts.
+// A group never spans a snapshot, command, actor or verification pass.
+pub(crate) fn search_checks<'a>(
+    db: &Connection,
+    h: &History,
+    targets: impl IntoIterator<Item = &'a str>,
+    actions: &[&str],
+) -> Result<()> {
+    let actor = h.actor();
+    ensure!(actor == "local", "operator_required");
+    let mut paths = Vec::new();
+    let mut checks = Vec::new();
+    let mut denied = None;
+    'targets: for target in targets {
+        for &action in actions {
+            let scope = Scope {
+                actor,
+                action,
+                target,
+                at: now()?,
+            };
+            let mut path = PathEvidence::default();
+            denied = resolve(db, h, &scope, &mut path, None)?;
+            // Compress equal evidence only after resolving this exact target.
+            let index = paths.iter().position(|p| p == &path).unwrap_or_else(|| {
+                paths.push(path);
+                paths.len() - 1
+            });
+            checks.push(json!({"target":target,"action":action,"time":scope.at,
+                "authority":index,"allowed":denied.is_none(),"reason":denied}));
+            if denied.is_some() {
+                break 'targets;
+            }
+        }
+    }
+    if checks.is_empty() {
+        return Ok(());
+    }
+    h.access(
+        &json!({"actor":actor,"action":"search.checks","allowed":denied.is_none(),
+        "time":now()?,"reason":denied,"context":{"schema":"search.checks/1",
+        "paths":paths,"checks":checks}}),
+    )?;
+    h.check_live_session(db)?;
+    if let Some(reason) = denied {
+        bail!("{reason}");
+    }
+    if let Some(expiry) = paths.iter().filter_map(|p| p.expires).min()
+        && now()? >= expiry
+    {
+        denial(h, "search.checks", "expired_grant")?;
+        bail!("expired_grant");
+    }
+    Ok(())
 }
 
 pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
