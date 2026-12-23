@@ -655,7 +655,8 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
         };
-        let started = Instant::now();
+        // The original request budget includes acceptance and publication.
+        let accepted_at = Instant::now();
         journal.append(
             "accepted",
             json!({"digest":digest(&accepted)?,"accept_us":offered.elapsed().as_micros()}),
@@ -669,7 +670,6 @@ pub fn run() -> Result<()> {
         let activation = &confirmation["body"];
         let valid = activation["valid_ms"].as_u64().context("missing lease")?;
         let expires = activation["expires"].as_i64().context("missing expiry")?;
-        let lease = control::Lease::activate(&input, &owner, &confirmation, expires, started)?;
         let body = activation["body"].as_str().context("missing request")?;
         let permitted = |k: &str| activation[k].as_str().is_some_and(crate::catalog::sha);
         ensure!(
@@ -701,7 +701,9 @@ pub fn run() -> Result<()> {
             );
         }
         let deadline =
-            (started + Duration::from_millis(valid)).min(b.started + Duration::from_secs(300));
+            (accepted_at + Duration::from_millis(valid)).min(b.started + Duration::from_secs(300));
+        let lease =
+            control::Lease::activate_direct(&input, &owner, &confirmation, expires, deadline)?;
         journal.append(
             "dispatch_intent",
             json!({"control":lease.progress(),"authority":activation["authority"],"execution":activation["execution"],

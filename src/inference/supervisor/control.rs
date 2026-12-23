@@ -158,6 +158,23 @@ pub(super) struct Lease<'a> {
     watchdog: mpsc::Sender<Option<Instant>>,
 }
 impl<'a> Lease<'a> {
+    // Durable admission can outlast a contact interval. A queued activation
+    // alone cannot establish fresh contact. Require a new challenge against
+    // the active revision before handing the direct adapter any authority.
+    pub fn activate_direct(
+        input: &'a mpsc::Receiver<Value>,
+        owner: &Owner,
+        confirmation: &Value,
+        expiry: i64,
+        deadline: Instant,
+    ) -> Result<Self> {
+        ensure!(Instant::now() < deadline, supervision::Deadline);
+        let lease = Self::activate(input, owner, confirmation, expiry, Instant::now())?;
+        lease.fast()?;
+        lease.renew(None, deadline)?;
+        Ok(lease)
+    }
+
     pub fn activate(
         input: &'a mpsc::Receiver<Value>,
         owner: &Owner,

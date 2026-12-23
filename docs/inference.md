@@ -166,8 +166,12 @@ the answer as code. The assessment can fail even when the checker agrees.
    acceptance with a random challenge. Recheck current authority, ownership,
    state and reservation. Confirm activation only after durable publication.
    Bind the exact request bytes, both permission decisions, challenge and
-   remaining lease. The adapter counts time from before acceptance on its
-   monotonic clock, including confirmation latency. A second process cannot
+   remaining request budget. The adapter counts time from before acceptance
+   on its monotonic clock, including confirmation latency. After durable
+   activation the direct supervisor requires a fresh challenge and response
+   for the same owner and active authority revision before recording dispatch
+   intent. The 1,500 ms contact lease includes that round trip. Neither the
+   request deadline nor the grant expiry moves. A second process cannot
    reuse the operation directory. Dispatch intent precedes the only POST.
 5. Check the observation against the operation, offer, parameters, model,
    token ceiling and text digest. A valid result consumes one request in

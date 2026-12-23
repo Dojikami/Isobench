@@ -26,6 +26,56 @@ def measure(name, start):
 
 
 class Contact(Resident, ServiceFixture):
+    def delayed_activation(self):
+        self.profile.write_text(json.dumps(self.binding))
+        self.start()
+        self.server.accept.clear()
+        client = self.background(*self.resume, "--steps", "1")
+        self.assertTrue(self.server.discovered.wait(6))
+        op = self.show()["operations"][0]["id"]
+        journal = self.home / "supervisor" / (op + ".log")
+        # Let the supervisor accept while the resident writer cannot commit.
+        # Hold past one contact interval, within the writer's contention limit.
+        db = sqlite3.connect(self.home / "controller.sqlite")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            self.server.accept.set()
+            end = time.monotonic() + 1
+            while b'"event":"accepted"' not in journal.read_bytes():
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.01)
+            time.sleep(1.65)
+            self.assertFalse(self.server.requests)
+            self.assertIsNone(client.poll())
+        finally:
+            db.close()
+        self.assertEqual(client.wait(6), 0, client.stderr.read())
+        self.cli("integrity")
+        return list(frames(journal)), self.show()
+
+    def test_admission_wait_requires_fresh_contact_before_dispatch(self):
+        rows, view = self.delayed_activation()
+        self.assertEqual([r["event"] for r in rows], ["received", "accepted", "dispatch_intent", "observed"])
+        intent, observed = (row["data"]["control"] for row in rows[2:])
+        self.assertEqual(intent["renewals"], 1)
+        for key in ("owner", "revision", "expires"):
+            self.assertEqual(intent[key], observed[key])
+        self.assertEqual(len(self.server.requests), 1)
+        call, = view["inference_calls"]
+        self.assertEqual((call["allocation"], call["slot"]), ("consumed", "released"))
+        self.assertEqual(view["inference_budget"]["consumed"], 1)
+        self.assertEqual(view["inference_budget"]["committed"], 0)
+
+    def test_admission_wait_still_counts_against_request_deadline(self):
+        self.binding["inference"]["timeout_ms"] = 1200
+        rows, view = self.delayed_activation()
+        self.assertEqual([r["event"] for r in rows], ["received", "accepted"])
+        self.assertFalse(self.server.requests)
+        call, = view["inference_calls"]
+        self.assertEqual((call["allocation"], call["slot"]), ("unresolved", "held"))
+        self.assertEqual(view["inference_budget"]["committed"], 1)
+        self.assertEqual(view["inference_budget"]["consumed"], 0)
+
     def test_renewal_and_idle_channel_loss(self):
         self.binding["inference"]["requests"] = 2
         retire = idle_exit(self.root, self.binding["inference"])
