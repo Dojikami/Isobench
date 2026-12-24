@@ -681,6 +681,34 @@ method defects, essential capture loss and changed work. Measurement
 replay retains the earlier decision. This design adds no service budget,
 writer or unrestricted execution path.
 
+## M21 release scope
+
+The M21.1 acceptance tags preserve the reviewed controller and its
+version string. The release completes the M6–M21 foundation. The
+controller owns admission, exposure, comparison and baseline revisions.
+External strategies receive filtered data and propose settings.
+
+During protected confirmation, scoring waits for release and release
+requires verified retirement. The [local custodian](preservation.md#verify-retirement-of-a-workspace-session)
+can create and verify one protected copy for a completed, published
+workspace session bound to the guest. Ordinary export remains blocked.
+Reauthorization checks the original copy. Preserve partial or damaged
+copies for review and keep all confirmation evidence away from proposers.
+
+| Capability | Operational evidence | Boundary |
+| --- | --- | --- |
+| Direct inference and workspace optimization | Two model routes, two proposal strategies, bounded settings, funded paired trials and protected validation. Fresh confirmation supported promotion and a later reversal on one route. A discovery failure left the other comparison incomplete and its baseline unchanged. | Attended, serial optimization with one disposable guest at a time. The objective used a requested limit. The results establish neither lower actual cost nor model superiority. |
+| Isolation and capacity | Prime Agent 0.10.7 in a rootless container inside a disposable VM, with the Isobench harness, bounded services, independent exit checks and verified retirement. Earlier team qualification covered two simultaneous actors. | Capacity depends on actual resources and authority. Synthetic concurrency does not extend live team qualification beyond two. |
+| Stops and late effects | Cancellation and revocation between calls, plus recovery of a completed inference whose reply was withheld. The original status observation settled one charge and the failed run stayed unpublished. | Local cessation cannot prove a remote generation stopped. Keep uncertain commitments and slots until reconciliation. |
+| Storage recovery | Exact restore and forward replay on native Windows and Linux with dispatch disabled. The original owner, independent checkpoints, restrictions and outstanding obligations survived the tested loss. | Requires the matching executable and surviving ownership store. Excludes site loss, cross-host takeover and external service restoration. |
+
+Use a trusted local custodian, one writer and represented principals on a
+qualified installation. WSL2, unattended use, independently authenticated
+human tenants and hostile multi-tenancy remain outside this scope.
+Review [the deployment procedure](qualification.md) before relying on
+another configuration. Keep all earlier holds and unresolved effects
+under their original release rules.
+
 ## What was checked
 
 | Scope | Evidence | Remaining limit |
@@ -713,7 +741,7 @@ writer or unrestricted execution path.
 | Activity constraints | Additional kinds, branching, multiple predecessors, cycles, retargeting, cross-experiment edges and unsupported local templates | Storage and inspection only for additional kinds |
 | Evaluation | [Reassessment, drift, unavailable evidence and conflict](../tests/test_evaluation.py), [report publication recovery](../src/experiment/execution.rs), scoped report access and closed-source replay | Operator-selected local methods. Agreement cannot establish implementation independence. |
 | [Portable records](recovery.md) | Scoped observation and report exports, release and recipient checks, receipted import completion, opaque revisions and summaries | Private local exchange. Resumption requires the original release and matching local receipt |
-| [Installation recovery](../tests/test_recovery.py) | Isolated full and incremental restoration, staged file interruptions, conflicting survivors, scoped backup authority and held commitments | Exact checkpoint only. Requires intact locks, independent guard and explicit operator reconciliation. No automated retirement |
+| [Installation recovery](../tests/test_recovery.py) | Isolated full and incremental restoration, [forward replay](../tests/test_replay.py), [pending optimization work](../tests/test_optimization_recovery.py), interrupted repairs, conflicting survivors and held commitments | Requires intact external locks, an independent guard and explicit operator reconciliation. No automated retirement |
 | Recovery and integrity | [Process exit tests](../src/experiment/publication_tests.rs) before and after commit, archive, checkpoint and reply, repeated interruption, forged history, conflicting files and unresolved work | No power-loss, remote takeover or hostile storage qualification |
 | Calculation | Offline methods, direct and interactive paths, classification policies, chat response verification and independent Python readback | Supplied responses cannot establish provider behavior, service usage or timing. |
 

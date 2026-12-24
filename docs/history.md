@@ -50,8 +50,32 @@ A missing input stays missing.
 | milestone-19.2 | Version 0.19.3, schema 1700. Optional assignment-scoped Windows service transport with fresh workers. Preserve original transport and teardown observations. |
 | milestone-20-rc.1 | Version 0.20.0, schema 2000. Initial organization and exchange records. |
 | milestone-20.1 | Version 0.20.1, schema 2001. Organization funding, exchange decisions and team teardown observations. |
+| milestone-21-rc.1 | Version 0.21.0 introduced schema 2100. Earlier search histories can lack disclosure provenance. |
+| milestone-21.1-c1-c2-rc.1 | Disclosure tracking and corrected selection. Earlier policies lack the later per-arm allocation marker. |
+| milestone-21.1 and milestone-21 | Accepted source at `5cd4c92`, also tagged `milestone-21.1-c6-rc.1`. Controller 0.21.1-c6.1, schema 2100. |
 
 ## Upgrade to schema 2100
+
+**From 0.20.1 or earlier**, follow the offline transition below. An
+outstanding guest reservation blocks the change from schema 2001.
+If the original installation cannot establish release, preserve it with
+its original controller and independent store. A new installation cannot
+settle those positions.
+
+**From a schema 2100 candidate**, there is no new schema migration.
+Keep the original reader and executable for each history and recovery set.
+A shared schema number cannot establish that two controllers enforce the
+same search rules. Preserve old comparisons as recorded. Searches without
+`arm-ceilings/1` still allow restriction, release, abandonment and reversal.
+Start a new search for new trials. Use a home initialized with disclosure
+tracking for independent confirmation. Never infer a clean exposure
+history from missing records.
+
+Before relying on a new executable, follow the
+[same-owner rehearsal](recovery.md#rehearse-and-repair) with a fresh full
+set. Check the checkpoint, restrictions, receipts, inventory and obligations
+with dispatch disabled. Keep the old sets, dependencies and ownership
+records. The original authority must reconcile any pending external effect.
 
 Version 0.21.0 adds [optimization and baseline records](../src/optimization.sql).
 Earlier analysis baseline references retain their recorded validation status.

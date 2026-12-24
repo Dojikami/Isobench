@@ -5,6 +5,13 @@ bounded workloads, seals the submitted evidence, obtains an assessment in a
 separate invocation and records whether a semantic checker agrees. An operator
 can install a different workload without rebuilding the controller.
 
+**M21.1 completes the M6–M21 foundation.** The accepted source is tagged
+`milestone-21.1` and `milestone-21`. Its controller reports
+`0.21.1-c6.1` and uses schema 2100. Review the
+[qualified operating limits](docs/implementation.md#m21-release-scope)
+and [migration steps](docs/history.md#upgrade-to-schema-2100) before
+changing an installation.
+
 **Use a [resident controller](docs/implementation.md#resident-controller) for repeated work.**
 Start `isobench --home DIR serve` in the owner session. In a separate shell,
 pass `--home DIR --connect` to stateful commands or set `ISOBENCH_HOME` and
@@ -235,6 +242,7 @@ trusted offline executable. See [historical versions](docs/history.md).
 | `ISOBENCH_M171` | 0.17.1 for the accepted evaluation scope, impact and measurement replay |
 | `ISOBENCH_M18` | 0.18.0 for historical inference ranges and dispatch accounting |
 | `ISOBENCH_M192`, `ISOBENCH_M20RC1`, `ISOBENCH_M201` | 0.19.3, 0.20.0, 0.20.1 for preserved authority, charges, exchanges and retirement gates |
+| `ISOBENCH_M21`, `ISOBENCH_C12` | `milestone-21-rc.1` and `milestone-21.1-c1-c2-rc.1` for search history before disclosure tracking and per-arm allocation respectively |
 
 Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 
