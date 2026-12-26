@@ -50,6 +50,8 @@ The public Isobench repository is `Dojikami/Isobench`.
 
 - Implement the approved milestone or assignment without unnecessary scope expansion.
 - Test proportionately, including relevant failure and recovery scenarios.
+- The implementation agent lists the affected Python tests and explains the risks they cover in the PR description. Use the exact IDs from unittest discovery. Include at least one runnable case per platform. Choose `full` before merging if the impact is broad or uncertain.
+- The reviewer checks that the selection covers the current diff, including shared callers and relevant failure paths. Update the selection when the scope changes and review the new CI results. Pushes to `main` and manual runs always use the full suite.
 - Report defects, limitations, uncertainties and architectural concerns explicitly.
 - Support qualification claims with evidence.
 - As the implementer, push only to the assigned `develop/<work-item>` branch. Follow [CONTRIBUTING.md](CONTRIBUTING.md), open a draft PR against `main` and pause for review at the designated checkpoint.
