@@ -24,6 +24,7 @@ mod host {
         System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
     };
 
+    const MAX_TRANSPORT_PROCESSES: u32 = 3;
     pub(crate) struct Tree(OwnedHandle);
     fn checked(ok: i32) -> io::Result<()> {
         if ok == 0 {
@@ -127,7 +128,7 @@ mod host {
             let info = self.accounting()?;
             let count = info.ActiveProcesses;
             ensure!(
-                (1..=3).contains(&count) && info.TotalProcesses == count,
+                (1..=MAX_TRANSPORT_PROCESSES).contains(&count) && info.TotalProcesses == count,
                 "unexpected transport process history"
             );
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -149,13 +150,85 @@ mod host {
             Ok(count)
         }
         pub(crate) fn same_transport(&self, count: u32) -> bool {
-            // A replacement can restore ActiveProcesses, never TotalProcesses.
-            self.accounting().is_ok_and(|a| {
-                a.ActiveProcesses == count
-                    && a.TotalProcesses == count
-                    && a.TotalTerminatedProcesses == 0
-            })
+            self.accounting()
+                .is_ok_and(|info| self.matches_transport(count, &info))
         }
+        fn matches_transport(
+            &self,
+            count: u32,
+            info: &JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        ) -> bool {
+            // A replacement can restore ActiveProcesses, never TotalProcesses.
+            info.ActiveProcesses == count
+                && info.TotalProcesses == count
+                && info.TotalTerminatedProcesses == 0
+                && self.check_live_members(count).is_ok()
+        }
+        fn check_live_members(&self, count: u32) -> Result<()> {
+            // Job counters can still include a child whose handle is signaled.
+            // JOBOBJECT_BASIC_PROCESS_ID_LIST has a variable-length PID array.
+            #[repr(C)]
+            #[derive(Default)]
+            struct Members {
+                assigned: u32,
+                returned: u32,
+                ids: [usize; MAX_TRANSPORT_PROCESSES as usize],
+            }
+            let mut members = Members::default();
+            // SAFETY: the live job owns the handle. The aligned output buffer
+            // includes room for every permitted member and has the stated size.
+            unsafe {
+                checked(QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    (&raw mut members).cast(),
+                    size_of_val(&members) as u32,
+                    std::ptr::null_mut(),
+                ))?;
+            }
+            ensure!(
+                (1..=MAX_TRANSPORT_PROCESSES).contains(&count)
+                    && members.assigned == count
+                    && members.returned == count,
+                "incomplete transport membership"
+            );
+            for &pid in &members.ids[..count as usize] {
+                // SAFETY: own the new handle through both checks. Verify job
+                // membership on that handle in case Windows recycled the PID.
+                unsafe {
+                    let process = own(OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        0,
+                        pid.try_into()?,
+                    ))?;
+                    let mut in_job = 0;
+                    checked(IsProcessInJob(
+                        process.as_raw_handle(),
+                        self.0.as_raw_handle(),
+                        &mut in_job,
+                    ))?;
+                    ensure!(
+                        in_job != 0
+                            && WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT,
+                        "transport member exited or changed"
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stale_accounting_cannot_justify_transport_reuse() -> Result<()> {
+        let (mut child, tree) = super::tests::launch()?;
+        // Replay the last live snapshot after a confirmed exit, independent
+        // of when Windows updates the job counters.
+        let live = tree.accounting()?;
+        assert!(tree.matches_transport(1, &live));
+        child.kill()?;
+        child.wait()?;
+        assert!(!tree.matches_transport(1, &live));
+        Ok(())
     }
 }
 
@@ -335,7 +408,7 @@ mod tests {
         }
     }
 
-    fn launch() -> Result<(Child, Tree)> {
+    pub(super) fn launch() -> Result<(Child, Tree)> {
         Tree::spawn(
             Command::new(std::env::current_exe()?)
                 .args([
