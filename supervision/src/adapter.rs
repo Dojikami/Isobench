@@ -416,7 +416,12 @@ fn unix_transport_cannot_bind() -> Result<()> {
 mod transport_tests {
     use super::*;
     use serde_json::json;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::{env, io};
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
 
     const FIXTURE: &str = "adapter::transport_tests::launcher";
 
@@ -438,7 +443,7 @@ mod transport_tests {
         output.flush()?;
         for line in io::stdin().lock().lines() {
             let action = serde_json::from_str::<String>(&line?)?;
-            if matches!(action.as_str(), "exit" | "replace") {
+            if action == "exit" {
                 let mut child = children.pop().context("no child")?;
                 child.kill()?;
                 child.wait()?;
@@ -450,6 +455,19 @@ mod transport_tests {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn();
+                if action == "replace" {
+                    let reply = match launched {
+                        Ok(child) => {
+                            let pid = child.id();
+                            children.push(child);
+                            json!({"count": children.len(), "pid": pid})
+                        }
+                        Err(err) => json!({"spawn_error": err.to_string()}),
+                    };
+                    writeln!(output, "{reply}")?;
+                    output.flush()?;
+                    continue;
+                }
                 if let Ok(child) = launched {
                     children.push(child);
                 }
@@ -543,13 +561,51 @@ mod transport_tests {
         Ok(())
     }
 
+    fn spawn_replacement(s: &mut Session, deadline: Instant) -> Result<OwnedHandle> {
+        // The launcher has waited for the old child, but the job may still
+        // count it against the cap. Do not invalidate the session here.
+        let tree = s.tree.as_ref().context("missing launcher job")?;
+        while !tree.reusable() {
+            ensure!(
+                Instant::now() < deadline,
+                "job did not release the child slot"
+            );
+            thread::yield_now();
+        }
+        s.send(&json!("replace"), deadline)?;
+        let reply = s.receive(deadline, || Ok(()))?;
+        ensure!(reply["count"] == 1, "replacement failed: {reply}");
+        let pid = reply["pid"].as_u64().context("missing replacement PID")?;
+        // SAFETY: the launcher retains the child handle. Own the new
+        // wait-only handle independently of the transport under test.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid.try_into()?);
+            if handle.is_null() {
+                return Err(io::Error::last_os_error()).context("opening replacement process");
+            }
+            Ok(OwnedHandle::from_raw_handle(handle))
+        }
+    }
+
     #[test]
     fn delayed_exit_or_replacement_invalidates_transport() -> Result<()> {
-        for (change, expected) in [("exit", 0), ("replace", 1)] {
+        for replace in [false, true] {
             let mut s = launch(1)?;
             s.bind_transport()?;
-            assert_eq!(request(&mut s, change)?, expected);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            s.send(&json!("exit"), deadline)?;
+            assert_eq!(s.receive(deadline, || Ok(()))?, 0);
+            let replacement = replace
+                .then(|| spawn_replacement(&mut s, deadline))
+                .transpose()?;
             assert!(!s.transport_idle());
+            if let Some(child) = replacement {
+                // A second exit would also invalidate reuse. Require the
+                // replacement to have survived the check above.
+                // SAFETY: the owned process handle is live throughout the wait.
+                let status = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) };
+                assert_eq!(status, WAIT_TIMEOUT, "replacement did not stay alive");
+            }
             assert!(s.bind_transport().is_err());
             assert!(request(&mut s, "ping").is_err());
         }
