@@ -2,6 +2,10 @@
 
 Keep each implementation checkpoint coherent. Commit the behavior, regression tests and example changes together where practical. Update the relevant guides when commands, evidence formats, migration behavior or limitations change.
 
+## Start an assignment
+
+Agree on scope and acceptance criteria with the Project Owner before implementation. Branch from `main` as `develop/<work-item>`. Include the issue number when available, for example `develop/42-runtime-configuration`. See [AGENTS.md](AGENTS.md) for agent responsibilities and access limits.
+
 ## Verify a checkpoint
 
 Run the [development checks](README.md#development) and build both reference modules and the release controller. Run the direct example, the registered matrix example and the [experiment lifecycle](docs/experiments.md) with a fresh private home. Export the selected results and check them with the CLI and independent reference auditor. Keep checker agreement, independent replay and deployment qualification separate. Verify historical seals with their original offline readers. Use copies for migration and recovery checks. Keep integration evidence private.
@@ -10,11 +14,24 @@ Run the [development checks](README.md#development) and build both reference mod
 
 Keep ordinary regression and integration assertions with the tests. A focused deployment check should record the affected boundary, configuration, result and limitation. Before a substantial live campaign, specify the engineering decision, controls, required evidence, cost and time limits, cleanup and stopping conditions. Only claim operational enforcement for the combination actually checked. No milestone requires an experiment for its own sake.
 
+## Submit a draft pull request
+
+1. Before the first public push and each update, review every outgoing commit and its metadata for unintended disclosure. Run a secret scan. Keep private evidence out of commits, PRs and logs.
+2. Open a draft PR against `main`. Link the issue or describe the approved assignment. Record the full candidate SHA, checks, gaps and known limitations.
+3. Pause for review. Link the review findings and any required independent assessment to the exact candidate. Address findings with new commits on the same branch. Update the SHA and evidence after each change and renew affected reviews after material changes.
+
+## Accept and merge
+
+Resolve review conversations and document how material findings were addressed. The Project Owner records the decision in a separate PR comment naming the full candidate SHA. Passing checks or editing the PR description cannot grant acceptance. Record any conditions explicitly and keep the milestone open until they are resolved.
+
+Only the owner merges an accepted candidate. If the PR head changes, obtain a decision on the new SHA before merging. Record the integrated SHA and compare its tree with the reviewed tree. Review any differences and repeat affected checks before treating the integrated result as accepted.
+
 ## Publish a milestone
 
 1. Review every commit since the previous tag, including paths, author metadata, examples, documentation, generated files and dependency changes. Use a public author identity.
 2. Keep credentials, local paths, private deployments, host details, workloads, experimental evidence and unpublished research out of the entire published history. Use synthetic examples and test fixtures. Inspect staged changes and run a secret scan before publishing.
 3. Check that the documentation describes implemented behavior, current limits and migration requirements. Record significant decisions in the implementation guide.
-4. Once verification passes, create an annotated milestone tag on the reviewed commit. Push the branch and that specific tag together, then check the remote commit and peeled tag. Preserve published tags and history. Publish corrections as new commits and checkpoints.
+4. The owner creates the annotated milestone tag on the exact accepted commit and verifies the remote tag and its peeled commit. Preserve published tags and history. Publish corrections as new commits and checkpoints.
+5. Obtain separate owner authorization for release publication. Repeat any required exact-commit qualification before release. Operational cutover remains a separate decision.
 
 Keep the lockfile under version control. A tag preserves the source and dependency resolution. Reproducing a particular execution can also require the original binary, toolchain, adapter and environment, which the operator should archive separately.

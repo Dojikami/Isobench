@@ -2,10 +2,10 @@
 
 ## 1. Project authority
 
-- The project owner (`Dojikami`) has final decision authority.
-- Nova provides architecture, design and engineering review.
-- Astra is responsible for implementation and qualification.
-- Neon provides independent expert assessment.
+- The Project Owner (`Dojikami`) approves scope, decides acceptance, controls merges and authorizes releases.
+- The Implementation Agent delivers the change, tests it, provides qualification evidence and resolves findings.
+- The Reviewer Agent assesses the design, implementation and evidence against the acceptance criteria.
+- When required, an Independent Reviewer Agent checks the candidate separately from the implementer and initial reviewer.
 - Approved milestone instructions take precedence over individual review recommendations.
 
 ## 2. Project documentation
@@ -43,7 +43,8 @@ The public Isobench repository is `Dojikami/Isobench`.
 - Keep private AI Lab configuration, credentials, infrastructure details and experimental evidence outside the public repository.
 - Review changes for unintended disclosure before publication.
 - Preserve historical tags, evidence and their original interpretation.
-- Commit and tag completed work according to the assignment.
+- Use only the identity authorized for your role. Never use owner credentials. Do not switch integrations to bypass a restriction.
+- Agents must not push to `main`, force push (including with lease), delete branches, create, move or delete tags, change protections, merge PRs or publish releases.
 
 ## 6. Delivery and accountability
 
@@ -51,11 +52,12 @@ The public Isobench repository is `Dojikami/Isobench`.
 - Test proportionately, including relevant failure and recovery scenarios.
 - Report defects, limitations, uncertainties and architectural concerns explicitly.
 - Support qualification claims with evidence.
-- Pause for review at the designated completion checkpoint.
+- As the implementer, push only to the assigned `develop/<work-item>` branch. Follow [CONTRIBUTING.md](CONTRIBUTING.md), open a draft PR against `main` and pause for review at the designated checkpoint.
+- Reviewers report findings against the exact commit SHA. Never approve your own work or record acceptance on the owner's behalf.
 
 ## 7. Delegation
 
-- Use sub-agents at your discretion when independent parallel work would materially improve implementation quality or efficiency.
+- Delegate when it materially improves quality or efficiency. Delegates inherit the same scope and access limits.
 - Prefer delegation for codebase exploration, defect investigation, test development, independent code review and evidence analysis.
-- Select models and reasoning effort proportionately to task complexity and risk. Prefer Luna for routine, well-defined tasks and Astra for work requiring substantial engineering judgment.
+- Select models and reasoning effort proportionately to task complexity and risk.
 - Retain responsibility for architectural decisions, integration, implementation consistency and final qualification.
