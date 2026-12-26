@@ -8,6 +8,15 @@
 - Checks and results:
 - Coverage gaps and known limitations:
 
+## Python coverage
+
+<!-- Replace full with up to 20 comma-separated unittest IDs, e.g. test_agent.Agent.test_tool_cancel.
+Keep full for broad or uncertain impact. Keep each field on one line and explain the selection. -->
+
+Python tests = full
+
+Test rationale =
+
 ## Review
 
 <!-- Link findings and any required independent assessment for this SHA. Summarize open issues without private evidence. -->

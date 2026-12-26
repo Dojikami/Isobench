@@ -2,6 +2,7 @@ name: CI
 
 "on":
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches: [main]
   push:
     branches: [main]
@@ -94,19 +95,67 @@ jobs:
           cargo fetch --locked --manifest-path tests/fixture/Cargo.toml --target wasm32-unknown-unknown
           cargo fetch --locked --manifest-path tests/reducer/Cargo.toml --target wasm32-unknown-unknown
 
-      - name: Run synthetic integration, integrity and recovery tests
+      - name: Run selected or full Python regression tests
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
           set -eo pipefail
           log="$RUNNER_TEMP/isobench-tests.log"
           result=0
-          python -I -B -m unittest discover -s tests -v 2>&1 | tee "$log" || result=$?
+          python -I -B - <<'PY' 2>&1 | tee "$log" || result=$?
+          import json
+          import os
+          import unittest
+          from pathlib import Path
+
+          def cases(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from cases(item)
+                  else:
+                      yield item
+
+          selection = "full"
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              lines = (event["pull_request"]["body"] or "").splitlines()
+
+              def field(label):
+                  values = [line.partition("=")[2].strip() for line in lines
+                            if line.partition("=")[0].strip() == label]
+                  if len(values) != 1 or not values[0]:
+                      raise SystemExit(f"Set one nonempty '{label} = ...' line in the PR description.")
+                  return values[0]
+
+              selection = field("Python tests")
+              field("Test rationale")
+
+          loader = unittest.TestLoader()
+          suite = loader.discover("tests")
+          if loader.errors:
+              raise SystemExit("\n".join(loader.errors))
+          if selection != "full":
+              # PR text can only select discovered cases. Never import or execute it.
+              requested = [name.strip() for name in selection.split(",")]
+              available = {case.id(): case for case in cases(suite)}
+              if not (1 <= len(requested) <= 20 and len(set(requested)) == len(requested)
+                      and all(name in available for name in requested)):
+                  raise SystemExit("Use 1-20 distinct, exact unittest IDs separated by commas, or full.")
+              suite = unittest.TestSuite(available[name] for name in requested)
+
+          mode = "full" if selection == "full" else "selected"
+          print(f"Python coverage: {mode} ({suite.countTestCases()} cases)", flush=True)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful():
+              raise SystemExit(1)
+          if result.testsRun <= len(result.skipped):
+              raise SystemExit("No Python test ran. Include a runnable test for this platform.")
+          PY
           {
             echo "### Synthetic Python tests on $RUNNER_OS"
             echo 'Skipped cases and their reasons appear in the verbose test log.'
             echo 'Live infrastructure and historical executables are outside this run.'
             echo
-            grep -E '^(Ran [0-9]+ tests? in |OK($| )|FAILED )' "$log" | sed 's/^/    /' || true
+            grep -E '^(Python coverage: |Ran [0-9]+ tests? in |OK($| )|FAILED )' "$log" | sed 's/^/    /' || true
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$result"
