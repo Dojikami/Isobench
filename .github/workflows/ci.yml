@@ -1,0 +1,112 @@
+name: CI
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: CI / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-24.04
+          - platform: Windows
+            runner: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Set up Node for the portable harness
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Set up Rust and WebAssembly
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Check Rust formatting
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path tests/fixture/Cargo.toml --check
+          cargo fmt --manifest-path tests/reducer/Cargo.toml --check
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tests/fixture/Cargo.lock', 'tests/reducer/Cargo.lock') }}
+
+      - name: Build the release controller
+        run: cargo build --release --locked -p isobench
+
+      - name: Build five reference modules and the portable harness
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown \
+            -p method-classification -p method-table -p method-chat \
+            -p method-repair -p method-workspace -p isobench-supervision
+          test -s target/wasm32-unknown-unknown/release/isobench_supervision.wasm
+
+      - name: Test the Rust workspace
+        run: cargo test --workspace --locked
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The Python suite builds these two standalone fixtures offline.
+      - name: Fetch locked fixture dependencies
+        run: |
+          cargo fetch --locked --manifest-path tests/fixture/Cargo.toml --target wasm32-unknown-unknown
+          cargo fetch --locked --manifest-path tests/reducer/Cargo.toml --target wasm32-unknown-unknown
+
+      - name: Run synthetic integration, integrity and recovery tests
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/isobench-tests.log"
+          result=0
+          python -I -B -m unittest discover -s tests -v 2>&1 | tee "$log" || result=$?
+          {
+            echo "### Synthetic Python tests on $RUNNER_OS"
+            echo 'Skipped cases and their reasons appear in the verbose test log.'
+            echo 'Live infrastructure and historical executables are outside this run.'
+            echo
+            grep -E '^(Ran [0-9]+ tests? in |OK($| )|FAILED )' "$log" | sed 's/^/    /' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
