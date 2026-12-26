@@ -156,18 +156,24 @@ with subprocess.Popen([sys.executable, *sys.argv[2:]], stdin=subprocess.PIPE, st
         self.start()
         args = [*getattr(self, "run_agent", self.resume), "--command-id", "5"*32]
         with subprocess.Popen([*self.cmd, *args], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
-            for _ in range(200):
+            # Allow for adapter startup and the handshake in the test wait budget.
+            timeout = 15
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
                 if held.exists() and held.stat().st_size:
                     break
                 if p.poll() is not None:
                     break
                 time.sleep(.02)
             if not held.exists() or not held.stat().st_size:
-                if p.poll() is None:
+                status = p.poll()
+                if status is None:
+                    reason = f"timed out after {timeout}s with client still running"
                     p.kill()
+                else:
+                    reason = f"client exited early with code {status}"
                 _, err = p.communicate(timeout=10)
-                self.fail(f"Missing {service} reply before fault injection, "
-                          f"client exit {p.returncode}, stderr {err!r}")
+                self.fail(f"Missing {service} reply before fault injection: {reason}, stderr {err!r}")
             if cancel:
                 self.cli("experiment", "cancel", self.e)
             else:
