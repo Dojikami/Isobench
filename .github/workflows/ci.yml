@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # A documentation push must not cancel an earlier push running the full suite.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -39,6 +40,7 @@ jobs:
       - name: Check out the candidate
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Python
@@ -46,26 +48,55 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Check for documentation-only changes
+        id: changes
+        if: github.event_name != 'workflow_dispatch'
+        shell: python -I -B {0}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          import os
+          import subprocess
+          from fnmatch import fnmatchcase
+          from pathlib import Path
+
+          # Compare the merge result or the entire push. A missing base,
+          # empty diff or failed comparison keeps normal CI enabled.
+          diff = subprocess.run([
+              "git", "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none",
+              os.environ["BASE_SHA"], "HEAD", "--",
+          ], stdout=subprocess.PIPE)
+          paths = diff.stdout.rstrip(b"\0").split(b"\0")
+          docs = (b"README.md", b"CONTRIBUTING.md", b"SECURITY.md", b"AGENTS.md",
+                  b"docs/*.md", b".github/ISSUE_TEMPLATE/*.md", b".github/pull_request_template.md")
+          if diff.returncode == 0 and all(any(fnmatchcase(p, pattern) for pattern in docs) for p in paths):
+              Path(os.environ["GITHUB_OUTPUT"]).write_text("docs_only=true\n", encoding="utf-8")
+              Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(
+                  "Documentation only. Skipped builds, lint and regression tests.\n", encoding="utf-8")
+
       - name: Set up Node for the portable harness
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           package-manager-cache: false
 
       - name: Set up Rust and WebAssembly
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
           rustc --version
           cargo --version
 
       - name: Check Rust formatting
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.changes.outputs.docs_only != 'true'
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path tests/fixture/Cargo.toml --check
           cargo fmt --manifest-path tests/reducer/Cargo.toml --check
 
       - name: Cache Cargo dependencies
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -74,9 +105,11 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tests/fixture/Cargo.lock', 'tests/reducer/Cargo.lock') }}
 
       - name: Build the release controller
+        if: steps.changes.outputs.docs_only != 'true'
         run: cargo build --release --locked -p isobench
 
       - name: Build five reference modules and the portable harness
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           cargo build --release --locked --target wasm32-unknown-unknown \
             -p method-classification -p method-table -p method-chat \
@@ -84,18 +117,22 @@ jobs:
           test -s target/wasm32-unknown-unknown/release/isobench_supervision.wasm
 
       - name: Test the Rust workspace
+        if: steps.changes.outputs.docs_only != 'true'
         run: cargo test --workspace --locked
 
       - name: Run Clippy
+        if: steps.changes.outputs.docs_only != 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # The Python suite builds these two standalone fixtures offline.
       - name: Fetch locked fixture dependencies
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           cargo fetch --locked --manifest-path tests/fixture/Cargo.toml --target wasm32-unknown-unknown
           cargo fetch --locked --manifest-path tests/reducer/Cargo.toml --target wasm32-unknown-unknown
 
       - name: Run selected or full Python regression tests
+        if: steps.changes.outputs.docs_only != 'true'
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
