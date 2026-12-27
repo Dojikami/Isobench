@@ -416,7 +416,7 @@ pub fn prepare(
     );
     let catalog = if input["schema"] == "resolve/1" || actor.is_some() {
         Some(session.open(actor, || {
-            Store::view_store(home.context("supply --home for registry")?, actor)
+            Store::catalog(home.context("supply --home for registry")?)
         })?)
     } else {
         None
@@ -427,19 +427,9 @@ pub fn prepare(
             .context("missing home")?
             .permit("catalog_read", "*")?;
     }
-    let submitted = actor
-        .filter(|a| *a != "local")
-        .map(|_| crate::governance::material_pins(&input))
-        .transpose()?;
     let prepared = prepare_input(input, key, home, catalog.as_deref(), install, select)?;
-    if let Some(mut members) = submitted {
-        members.extend(crate::governance::material_pins(&serde_json::to_value(
-            &prepared.definition,
-        )?)?);
-        members.extend(crate::governance::material_pins(&prepared.preview)?);
-        catalog
-            .context("missing home")?
-            .disclose("plan", "*", &prepared.fingerprint, &members)?;
+    if let Some(store) = catalog {
+        store.recheck_read("catalog_read", "*")?;
     }
     Ok(prepared)
 }

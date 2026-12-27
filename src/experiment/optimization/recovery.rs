@@ -23,7 +23,10 @@ impl Disclosures {
         let c = &decision["context"];
         match c["schema"].as_str() {
             Some("import/1") => self.imports += 1,
-            Some("material.view/1" | "material.view/2" | "material.view/3") => {
+            Some("material.view/1" | "material.view/2" | "material.view/3" | "material.view/4") => {
+                if c["schema"] == "material.view/4" {
+                    material::view_members(decision)?;
+                }
                 ensure!(
                     decision["actor"].is_string()
                         && c["view"].is_string()
@@ -119,6 +122,7 @@ struct Positions {
 impl Positions {
     fn family(&mut self, db: &Connection, state: &Search, installation: &Value) -> Result<()> {
         let family = &state.family;
+        let tracked = crate::storage::disclosure::tracked(db)?;
         let mut latest = BTreeMap::new();
         let mut branches = Links::new();
         let mut proposals = Links::new();
@@ -217,9 +221,16 @@ impl Positions {
                 "search.fork/1" => (),
                 "search.result/1" => {
                     reuse::verify_link(request, result, family)?;
+                    if tracked {
+                        ensure!(result["members"].is_array(), "missing result membership");
+                        self.disclosures.records.insert(pin(&body)?);
+                    }
                 }
                 "search.offer/1" => {
                     let input = &result["input"];
+                    if tracked {
+                        ensure!(result["time"].is_i64(), "missing offer time");
+                    }
                     ensure!(
                         input["id"] == id
                             && input["search"] == search
@@ -311,6 +322,9 @@ impl Positions {
                         t["outcome"] = json!(id);
                         if kind == "search.score/1" {
                             check_score(db, t, result)?;
+                            if tracked && material::ranker(result)? {
+                                self.disclosures.records.insert(pin(result)?);
+                            }
                         } else if let Some(key) = t["comparison"].as_str() {
                             pending(&mut comparisons, key, &search, "decision")?["decision"] =
                                 json!(id);

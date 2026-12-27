@@ -50,12 +50,13 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
   commands, grants, profiles, spending capacity or operational records.
   Failed copies are restricted, even if some files were published.
 
-If an imported Result will guide an optimization search, [record its
-use](optimization.md#record-earlier-results) with the receiving
+Before an imported Result becomes available to influence selection,
+[record its source](optimization.md#record-earlier-results) with the receiving
 installation's `receipt`. An aggregate can link to the original Tasks
-even when the selector sees only the score. A summary that cannot identify
-the Tasks leaves independence unknown. A private import or a report kept
-separate from selection has no effect on an unrelated search.
+even when the selector sees only the score. If the score cannot be
+traced to its Tasks and there is no known exposure, independence is
+unknown. A private import or a report kept separate from selection
+leaves independence intact.
 
 ### Complete an interrupted import
 
@@ -267,10 +268,11 @@ the proposal views, recorded disclosures, unclassified catalog access and
 import receipts without returning protected Task inputs or feedback.
 
 Recovery checks the entire installation and preserves earlier decisions.
-Review the family's selectors and recorded result sources before resuming
+Review the family's selectors and recorded Result sources before resuming
 work. The [confirmation checks](optimization.md#check-prior-disclosure)
-consider only relevant uses and disclosures, including those before the
-search opened. Recovery alone cannot certify independence, settle external
+follow Result disclosures across branches, retries and resumed work,
+including Results available to selection before the search opened.
+Recovery alone cannot certify independence, settle external
 effects or grant fresh execution authority.
 
 For an incremental image keep a separate `integrity --snapshot BASE`,

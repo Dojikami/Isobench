@@ -26,36 +26,47 @@ answer stays the same.
 | --- | --- |
 | May I run the Task again? | Check current execution permissions, the agreed rules and available resources. Prior use alone leaves the Task available for an ordinary Evaluation. |
 | May I read or import a Result? | Check access to that Result, its permitted audience and the applicable feedback or import rules. Reading an earlier score produces no new observation. |
-| Does the new Result independently confirm the choice? | Check whether the Tasks were kept separate from the decisions that led to this choice. Require **Clear** when reserving the Tasks and again when promoting the winner. |
+| Can this Task support independent confirmation? | Check whether any previous Result for the Task was available to influence selection. Require **Clear** when reserving the Tasks and again when promoting the winner. |
 
 Independent confirmation compares a frozen candidate with the current
-baseline on Tasks kept separate from selection and validation in this
-search family. Claims about independent evaluators or statistical
-generalization need separate evidence.
+baseline. **A previous Result available to influence selection compromises
+independence even if the selector ignored it.** A selector may know the
+Task, its exact input and its expected outcome without knowing how a
+configuration performed. Access permissions still apply. Claims about
+independent evaluators or statistical generalization need separate evidence.
 
 ### Example with 100 questions
 
-Searches A and B use the same database. They are unrelated and each has
-its own selectors. A used 100 questions for confirmation, one per Task.
-B explored and validated its candidate on other questions. Consider
-these alternatives for B, assuming its other checks pass.
+Two unrelated searches, A and B, use the same database. A used 100
+questions for confirmation, one per Task. B wants to confirm its own
+candidate on the same questions. Each row describes a separate situation.
+Assume all other checks pass and the history is complete except where
+indicated.
 
 | Information available to B | Reservation | Promotion |
 | --- | --- | --- |
-| The custodian prepared the Tasks privately. A's Results stayed private or went to a separate reporting team. | **Clear**. B may use the same Tasks for confirmation. | **Clear** if nothing relevant changes. |
-| B chose a configuration using A's aggregate score of 87 out of 100. The selector saw no question text. | **Exposed**. The score links to all 100 questions. | Blocked. B needs different questions. |
-| Before B opened, its selector saw an exact copy of a Task input nested in a catalog setting. | **Exposed**. B cannot reserve a group containing that Task. | Blocked. |
-| B received a score for selection but cannot trace it to the underlying Tasks. | **Unknown**. The history is incomplete. | Blocked. |
-| After reservation, B's selector sees an exact copy of a Task input nested in a catalog setting. | **Clear** at the time of reservation. | **Exposed**. Even one match blocks the pair. |
-| After reservation, B receives a Result for selection that cannot be traced to its Tasks. | **Clear** at the time of reservation. | **Unknown**. The baseline stays in place. |
+| B's selector knows all 100 questions, including exact Task inputs in catalog settings. A's Results stayed private. | **Clear** | **Clear** |
+| B submitted a Task, but the controller rejected it before execution. A's Results stayed private. | **Clear** | **Clear** |
+| Only a separate reporting team can see A's Results. | **Clear** | **Clear** |
+| B's selector can see a previous verdict on one Task but ignores it. | **Exposed** for any group containing that Task | Blocked |
+| A's aggregate score of 87 out of 100 was available to B's selector before B opened. The score includes no question text. | **Exposed** for all 100 Tasks | Blocked |
+| B received a score for selection but cannot trace it to the underlying Tasks. | **Unknown** | Blocked |
+| After reservation, A's score becomes available to B's selector. | **Clear** | **Exposed**. Promotion is blocked. |
+| After reservation, B receives a Result for selection that cannot be traced to its Tasks. | **Clear** | **Unknown**. Promotion is blocked. |
 
 The 100 questions illustrate the rule across a collection. A
 [plan](methods.md#data-contract) supports up to 64 Tasks. For example,
 use two disjoint groups of 50 in separate comparisons and trace the
 aggregate to both source trials. Each comparison runs the candidate and
-baseline on the same group. That counts as one use per Task. A fork,
-retry or restart of A remains in A's family and cannot use those
-questions again for independent confirmation.
+baseline on the same group. That counts as one use per Task.
+
+Even A may reuse a Task from an earlier confirmation. Suppose the
+custodian kept the Result private and voluntarily retained the old
+baseline. That unchanged baseline leaves the outcome hidden. With no
+other disclosure, the independence check is **Clear**. A's
+[family limits](#advance-or-retain-the-baseline) must also permit
+another use. A branch, retry or restart preserves both the family limits
+and the history of Result disclosures.
 
 With **Exposed** or **Unknown**, B can separately request an ordinary
 Evaluation in a [new Experiment](experiments.md) on the same Tasks and
@@ -90,10 +101,9 @@ own resume receipt under its current scoped grant. Keep this executor and
 its service bindings separate from the proposal participant.
 
 Independent confirmation requires a home initialized with
-`material.view/3`. Earlier homes, including `material.view/1` and
-`material.view/2`, lack complete disclosure coverage. A schema upgrade
-cannot recover what a selector saw. Preserve those homes and use their
-original controller for historical work.
+`material.view/4`. Earlier homes lack complete Result disclosure history.
+A schema upgrade cannot recover what a selector saw. Preserve those
+homes and use their original controller for historical work.
 Keep one controller build per home. The current reader preserves the original
 decision, baseline and command receipt. For an earlier confirmation whose
 independence cannot be verified, `experiment search` shows
@@ -179,11 +189,11 @@ to each phase. Choose meaningful bounds for those counts.
 List every represented actor who can influence the choice in
 `policy.selectors`, for example `["reader"]`. Use each existing actor ID
 once and leave out the local custodian. The default is `[]`, meaning
-there are no represented selectors. The controller tracks strategy offers
-and proposals automatically. The list is fixed for the family, including
-forks. Listing an actor grants no permissions. The check includes what
-each selector could already have seen before the search opened. Before
-the first proposal, [record earlier Results](#record-earlier-results)
+there are no represented selectors. The controller tracks feedback
+in strategy offers automatically. The list is fixed for the family,
+including forks. Listing an actor grants no permissions. The check
+includes Results available to each selector before the search opened.
+Before the first proposal, [record earlier Results](#record-earlier-results)
 available to guide the choice.
 
 The allowlist contains 2–128 distinct configurations. It expresses permitted
@@ -204,7 +214,7 @@ different installation. Do not pool a promotion across installations.
 2. Send **only** `references.input` to the participant. This is
    `proposal.input/1`. It contains the offer and search IDs, strategy,
    objectives, candidate names, current baseline name and revision,
-   remaining budget at offer creation, and permitted feedback. A strategy
+   remaining iterations and proposal units, and permitted feedback. A strategy
    can use a public parameter map supplied in its settings. Lost replies
    count as possibly delivered. The current baseline and subsequent
    scheduling may reveal earlier decisions.
@@ -226,23 +236,37 @@ first-wins ties after initial coverage. A researcher can implement this
 exchange in any language without changing the writer. Keep executable
 extensions isolated. The example has no service or controller dependency.
 
-Exploration metrics are visible. The writer withholds validation under
-`none`. For validation only, `verdict` shares a decision bit and `aggregate`
-shares challenger metrics. Confirmation never enters the feedback window.
-The writer selects the last 64 **permitted** scores on the branch. Each item
-names the outcome that links to its trial and Tasks. The private receipt
-pins the recipient, view digest, baseline decision, latest family comparison
-and the history revision through which scheduling may reveal prior work.
-Keep these records private. A participant may still infer earlier decisions
-from the current baseline, remaining budget or another invitation. Treat
-selection as adaptive even when the next confirmation uses fresh material.
+The controller uses scored exploration to rank candidates. Those Results
+are available for selection even before the next strategy offer.
+The writer also includes exploration metrics in feedback. For validation,
+`none` withholds feedback, `verdict` shares the acceptance decision and
+`aggregate` shares challenger metrics. Confirmation scores stay out of
+the feedback window. The writer selects the last 64 **permitted** scores
+on the branch and links each item to the trial and its Tasks.
+
+The controller tracks the Results behind the feedback it offers. An
+offer showing a promoted baseline also reveals that the candidate
+passed validation and any required confirmation. That makes the
+underlying Results available to influence later selection. A retained
+baseline alone leaves the outcome uncertain because the custodian can
+decline a promotion even when the candidate passes. Keep the private
+receipt and its supporting references away from the strategy. In
+particular, only the custodian receives the full trial and validation
+balances in `references.remaining`. Changes to those counts could reveal
+that confirmation started and therefore that validation passed.
 
 ## Record earlier Results
 
-The local custodian uses `experiment optimize FILE --command-id ID` to
-record each Result before it can guide a choice. Record any Results
-already in use as soon as the search opens. In the example below,
-replace the placeholders with B's search ID and A's scored trial ID.
+The controller tracks represented Result views, scored exploration and
+strategy feedback. The local custodian uses
+`experiment optimize FILE --command-id ID` to record any other Results
+available to influence selection, even if a selector never reads them.
+Link external scores, verdicts, diagnostics and decisions to their source
+Results before they can guide a choice. Include Results from other
+searches or installations. If Results were already available, record them
+as soon as the search opens.
+In the example below, replace the placeholders with B's search ID and
+A's scored trial ID.
 
 ```json
 {
@@ -261,21 +285,22 @@ source. A number alone cannot identify the Tasks that produced it.
 | `{"trial":"ID"}` | Scored trial behind an earlier aggregate |
 | `{"run":"ID"}` | Completed ordinary local run. Use `trial` for a scored comparison. |
 | `{"import":"SHA"}` | Receipt digest of an authorized import |
-| `{"view":"SHA"}` | Access record digest for a disclosed `material.view/3` view |
+| `{"view":"SHA"}` | Access record digest for a `material.view/4` view that disclosed a Result |
 | `{"untraced":"SHA"}` | SHA-256 of a Result whose underlying Tasks cannot be established |
 
-Use `selection` for information available to guide a choice, even if no
-one can prove it changed the choice. Use `reporting` for a report kept
-separate from selection. If the report later informs a choice, record
-`selection` for that use. A reporting entry cannot undo an earlier
-disclosure to a selector. Importing a package into private custody alone
-has no effect on an unrelated search.
+Use `selection` whenever a Result is available to guide a choice. Use
+`reporting` only while the report stays inaccessible to selection. If
+the report later becomes available to a selector, record `selection`
+at that point. A reporting entry cannot undo an earlier disclosure.
+Importing a package into private custody alone leaves independence intact.
 
-The private receipt records the source revision, the digest of its
-fingerprints, the purpose, recipient, time and whether the underlying Tasks
-can be traced. A selection entry treats the Result as possibly delivered
-to the family. An untraced Result used for selection leaves independence
-unknown unless a known match establishes exposure.
+The private receipt records the source revision, Task input fingerprints
+(`members`), their digest (`members_sha`), the purpose, recipient, time and
+whether the underlying Tasks can be traced. If source evidence is lost,
+these fingerprints still establish known exposure. Without a match the
+missing evidence leaves independence unknown. A selection entry treats the Result as possibly delivered
+to the family. An untraced Result available for selection leaves
+independence unknown unless another record establishes exposure.
 This command grants no access, releases no protected Results and adds no
 fields to the strategy input. Keep [import authorization](recovery.md#exchange-a-result),
 read permissions and the frozen feedback policy in force.
@@ -291,8 +316,8 @@ transaction reserves funding and Tasks and creates the pending experiments.
 | Phase | Selection | Work |
 |---|---|---|
 | `explore` | Accepted proposal ID | One challenger |
-| `validate` | Frozen comparison ID | Challenger and compared baseline on matching material |
-| `confirm` | Same comparison after accepted validation | Another matched pair on fresh material |
+| `validate` | Frozen comparison ID | Challenger and baseline on the same Tasks |
+| `confirm` | Same comparison after accepted validation | Another matched pair on Tasks eligible for independent confirmation |
 
 Resume each returned `experiment` through the usual workflow, including
 `reference.experiment` for pairs. Reconcile effects and verify retirement
@@ -333,7 +358,7 @@ pending across the family. After retention or abandonment, a new freeze
 requires a reason and a new frontier observation of that challenger from
 an offer issued after the decision. The continuation links both records.
 Forking, reusing an earlier offer or exploring only a different candidate
-cannot authorize the retry. Prior costs and exposures still count.
+cannot authorize the retry. Prior costs and Result disclosures still count.
 
 ## Decide and recover
 
@@ -347,57 +372,47 @@ requested under either policy requires the same checks.
 
 ### Check prior disclosure
 
-The controller checks prior use and disclosure inside the transaction
-that reserves a confirmation. The receipt records the number of Tasks
-in `cases` and binds the set of Task input fingerprints to the reservation
-with `members_sha`. At promotion it verifies that set and checks the
-history again, excluding the confirmation's own two arms. Both decisions
-require **Clear**.
+The controller checks Result disclosures in the transaction that reserves
+a confirmation. The receipt records the number of Tasks in `cases` and
+binds their Task input fingerprints to the reservation with `members_sha`.
+At promotion the controller verifies that set and checks the history
+again. Both decisions require **Clear**.
 
 | Finding | Meaning and effect |
 | --- | --- |
-| Clear | Relevant history is complete and shows no previous use of these Tasks or disclosure of their inputs. Successful reservation and promotion record `"confirmation_exposure":"clear"`. Promotion also requires the frozen acceptance criteria. |
-| Exposed | A Task was used earlier in the family, its Result was available for selection or its exact Task input was disclosed to a selector. A known match takes precedence over any gaps. The command fails with `previously_exposed_material`. |
-| Unknown | No known match exists, but relevant evidence is incomplete. For example, a summary used for selection cannot be traced to the underlying Tasks. The command fails with `independence_unknown`. A broken integrity checkpoint can stop the command earlier with `outcome_unknown`. |
+| Clear | Relevant history is complete and no previous Result for these Tasks was available to influence selection. Successful reservation and promotion record `"confirmation_exposure":"clear"`. Promotion also requires the frozen acceptance criteria. |
+| Exposed | A previous Result for at least one Task was available to influence selection. Known exposure takes precedence over gaps elsewhere. The command fails with `previously_exposed_material`. |
+| Unknown | Relevant Result disclosure history is incomplete and no exposure is known. For example, an imported score available for selection cannot be traced to the underlying Tasks. The command fails with `independence_unknown`. A broken integrity checkpoint can stop the command earlier with `outcome_unknown`. |
 
 After a blocked promotion, `promote:false` can retain the baseline and record
 `exposed` or `unknown` in `confirmation_exposure` without accepting the claim.
 Later disclosures leave completed decisions and their original receipts intact.
 
-The controller fingerprints the **Task input** with SHA-256 over its
-canonical JSON. Renaming the Task, changing its source label or replacing
-the answer key leaves this fingerprint unchanged. The controller checks
-whole values at every depth, including objects, arrays, scalars and
-object keys. A copy inside a list in a model's
-settings counts even when the fields appear in a different order. A
-substring, a paraphrase or a different encoding does not establish a match.
+The controller links Results to Tasks using SHA-256 fingerprints of
+canonical JSON **Task inputs**. Renaming a Task, changing its source
+label or replacing the answer key leaves the fingerprint unchanged.
+An exact match identifies the Task. It cannot establish Result exposure
+by itself. The controller performs no fuzzy matching.
 
-* Exploration, validation and confirmation in any branch of this family
-  rule out the same Tasks for future independent confirmation. The
-  controller checks prior trial inputs and outputs.
-  Only a proven non-start releases a reservation.
-* The check covers proposals, including rejected nominations,
-  the actual offers and their feedback, and [earlier Results](#record-earlier-results)
-  available for selection. It traces scores to the underlying Tasks. An
-  ordinary run or another family's trial in the same database has no
-  effect by itself.
-* The check includes a selector's catalog registrations and reads, plan
-  previews, submitted inputs, command receipts, evidence views and exports.
-  A selector knows what they submitted even if a revision conflict rolls
-  back the registration. The custodian can prepare Tasks privately.
-  A denied read releases no view. A listing discloses only the returned
-  metadata.
-* The controller checks relevant structured inputs, sealed outputs and
-  selected evidence, including authenticated imports. It checks output
-  bytes and tool results as whole UTF-8 text, JSON or JSON Lines. Keep
-  the import receipt, local package and recovery evidence.
+* Knowing the Task through a catalog entry, registration, preview,
+  setting or proposal leaves independence intact. A submission rejected
+  before execution produces no Result.
+* Earlier execution, validation or confirmation in the same family or
+  elsewhere leaves the Task eligible while its Results stay unavailable
+  to selection. The same applies to private preparation by the custodian
+  and reporting kept separate from selection.
+* The check follows [earlier Results](#record-earlier-results) and
+  selector disclosures across branches, retries and resumed work. It
+  includes Results available before the search opened and any new
+  disclosures through promotion. A score, verdict, diagnostic or
+  observable decision can reveal a Result without naming a Task.
 
-The protected access record binds the recipient, time, revision and
-Task input fingerprints (`members`) to `possibly_delivered` without
-recording the Task input itself. A lost reply or later revocation cannot
-undo a disclosure.
-Maintain custody records for external exchanges. The controller cannot
-discover unrecorded exchanges, paraphrases or altered encodings.
+For a Result disclosure, the protected records identify the Result
+revision, associated Task input fingerprints, recipient, time and
+permitted view. A possible delivery counts even after a lost reply or
+later revocation. The access log omits Task inputs, answer keys and
+Result content. Keep external exchanges traceable. The controller
+cannot discover an unrecorded transfer.
 
 Ordinary exports of the confirmation arms remain blocked while confirmation
 is pending. The local custodian can create a [protected retirement
@@ -416,16 +431,20 @@ charge is removed. Use `search.stop/1` or `search.fork/1` with `search` and
 `reason` to close a branch or create a continuation.
 
 The family counts offers in `iterations`, funded arms in `trials` and
-protected pairs in `validations`. Each pair reserves one use per Task.
-Copies and overlapping sets within the family share the applicable
-`reuse` limit. Abandoning a validation preserves its use and blocks a
-repeat. The limit cannot authorize independent confirmation on a Task
-already used in the family.
+protected pairs in `validations`. Both validation and confirmation
+reserve one use per Task in the pair. Copies and overlapping sets across
+branches share the family's `reuse` limit. With `"reuse":1`, a second
+protected pair on the same Task exceeds the limit even when its earlier
+Result stayed private. With a higher limit, another use still requires
+available funding and any required independence checks.
 
-A pending validation or confirmation keeps those Tasks out of competing
-trials in the family. Strategy offers continue to withhold protected
-Task inputs even after the comparison closes. Ordinary Evaluations remain
-subject to their own permissions and limits.
+Once validation has been scored, confirmation in the same comparison
+may use the same Tasks if the Results stayed private and a second use
+is available. Pending reservations block competing trials in the family.
+Abandoning a protected trial preserves the use and the hold. Only a proven
+non-start releases a reservation. A hold returns `reserved_material`,
+and an exhausted Task allowance returns `material_limit`. Ordinary
+Evaluations remain subject to their own permissions and limits.
 
 Set `proposal_budget` and `proposal_tariffs` to charge integer
 units per named strategy. Defaults are the iteration count and one unit

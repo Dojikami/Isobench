@@ -103,7 +103,9 @@ share the installation with ordinary work. Represented actors can use
 their existing catalog and start grants. A start grant alone gives no
 access to the resulting experiment. Broad read grants still exclude
 protected trial arms. Listing a selector in the search policy records
-whose disclosures matter for confirmation and grants no authority.
+whose access to previous Results matters for confirmation and grants no
+authority. A selector's knowledge of a Task alone leaves independence
+intact.
 
 To separate the two execution roles, grant the researcher `resume` and
 `execute`, and the evaluator `resume` and `evaluate`. Grant `read` where

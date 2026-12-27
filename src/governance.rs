@@ -321,8 +321,7 @@ fn decide_with_path(
     })
 }
 pub fn authorize(db: &Connection, h: &History, action: &str, target: &str) -> Result<Decision> {
-    // Distinguish metadata/preflight checks from older represented reads
-    // that may have delivered unrecorded workload contents.
+    // A preflight or inventory check by itself conveys no Result.
     let context = match (h.actor(), action) {
         ("local", _) => Value::Null,
         (_, "catalog_read" | "catalog_write") => json!({"schema":"catalog.check/1"}),
@@ -397,124 +396,22 @@ pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
     tasks.iter().map(|t| pin(&t.input)).collect()
 }
 
-// A disclosed document can contain a whole Task input at any depth,
-// including an object key when the Task input is a string.
-pub(crate) fn material_pins(view: &Value) -> Result<BTreeSet<String>> {
-    let mut pending = vec![view];
-    let mut pins = BTreeSet::new();
-    while let Some(v) = pending.pop() {
-        // The canonical domain bounds numbers and nesting. A surrounding
-        // record outside it cannot be a Task input, but its children still can.
-        if let Ok(digest) = pin(v) {
-            pins.insert(digest);
-        }
-        match v {
-            Value::Array(a) => pending.extend(a),
-            Value::Object(o) => {
-                for k in o.keys() {
-                    pins.insert(pin(&json!(k))?);
-                }
-                pending.extend(o.values());
-            }
-            _ => {}
-        }
+// A queued or unstarted Run has no Result. A sealed submission or a
+// failure is already an outcome, even if further assessment is pending.
+pub(crate) fn result_pins(record: &crate::record::Record) -> Result<BTreeSet<String>> {
+    let stage = record.verify()?;
+    if record.submission().is_some() || stage == crate::record::Stage::Failed {
+        case_pins(&record.definition.plan.tasks)
+    } else {
+        Ok(BTreeSet::new())
     }
-    Ok(pins)
-}
-
-// Artifact bytes are transported as integer arrays. The corresponding
-// output can also be a whole text value or a structured JSON document.
-pub(crate) fn output_pins(bytes: &[u8]) -> Result<BTreeSet<String>> {
-    let mut pins = BTreeSet::new();
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        pins.insert(pin(&json!(text))?);
-        if let Ok(value) = wire::decode::<Value>(bytes) {
-            pins.extend(material_pins(&value)?);
-        } else if bytes.contains(&b'\n') {
-            // Treat a JSON Lines batch as records only when every line parses.
-            let mut batch = BTreeSet::new();
-            for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                let Ok(value) = wire::decode::<Value>(line) else {
-                    return Ok(pins);
-                };
-                batch.extend(material_pins(&value)?);
-            }
-            pins.extend(batch);
-        }
-    }
-    Ok(pins)
-}
-
-pub(crate) fn record_pins(record: &crate::record::Record) -> Result<BTreeSet<String>> {
-    let mut pins = material_pins(&serde_json::to_value(record)?)?;
-    for event in &record.log {
-        if let crate::record::Event::Seal { submission, .. } = event {
-            for artifact in submission.items.iter().flat_map(|i| &i.artifacts) {
-                pins.extend(output_pins(&artifact.bytes)?);
-            }
-            for observation in &submission.events {
-                if let Some(result) = observation.data["tool_result"].as_str() {
-                    pins.extend(output_pins(result.as_bytes())?);
-                }
-            }
-        }
-    }
-    if let Some(manifest) = crate::preservation::manifest(record)? {
-        pins.extend(material_pins(&manifest)?);
-    }
-    Ok(pins)
 }
 
 pub(crate) fn material_context(view: &str, revision: &str, members: &BTreeSet<String>) -> Value {
-    json!({"schema":"material.view/3","view":view,"revision":revision,
+    json!({"schema":"material.view/4","view":view,"revision":revision,
         "members":members,"disclosure":"possibly_delivered"})
 }
 
-// Record what a represented caller supplied separately from the resolved
-// plan. A start grant does not authorize a read of the resulting experiment.
-pub(crate) fn authorize_start(
-    db: &Connection,
-    h: &History,
-    view: &str,
-    revision: &str,
-    input: &impl Serialize,
-) -> Result<()> {
-    if h.actor() == "local" {
-        authorize(db, h, "start", "*")?;
-    } else {
-        let members = material_pins(&serde_json::to_value(input)?)?;
-        material_view(db, h, view, "*", revision, &members)?;
-    }
-    Ok(())
-}
-
-// The checkpoint binds the access proof before a represented view can leave
-// the controller. The custodian's private preparation is not a public view.
-pub(crate) fn material_view(
-    db: &Connection,
-    h: &History,
-    view: &str,
-    target: &str,
-    revision: &str,
-    members: &BTreeSet<String>,
-) -> Result<()> {
-    let action = match view {
-        "start.input" | "start.plan" => "start",
-        "catalog.register" => "catalog_write",
-        "catalog.inspect" | "catalog.list" | "plan" => "catalog_read",
-        _ => "read",
-    };
-    decide(
-        db,
-        h,
-        h.actor(),
-        action,
-        target,
-        material_context(view, revision, members),
-    )?
-    .require()?;
-    Ok(())
-}
 pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
     h.access(
         &json!({"actor":h.actor(),"action":action,"allowed":false,"time":now()?,"reason":reason}),
@@ -522,6 +419,16 @@ pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 impl Store {
+    // A represented grant can expire while a projection is being built.
+    // Recheck it at delivery even when no Result needs a disclosure record.
+    pub(crate) fn recheck_read(&self, action: &str, target: &str) -> Result<()> {
+        if self.history.actor() != "local" {
+            self.permit(action, target)?;
+        }
+        Ok(())
+    }
+
+    // Bind a represented Result to the checkpoint before returning it.
     pub(crate) fn disclose(
         &mut self,
         view: &str,
@@ -532,7 +439,15 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        material_view(&tx, &self.history, view, target, revision, members)?;
+        decide(
+            &tx,
+            &self.history,
+            self.history.actor(),
+            "read",
+            target,
+            material_context(view, revision, members),
+        )?
+        .require()?;
         self.history.commit(tx, "material.disclose")
     }
 
@@ -543,9 +458,11 @@ impl Store {
         value: Value,
     ) -> Result<Value> {
         if self.history.actor() != "local" {
-            let mut members = material_pins(&value)?;
-            self.add_view_cases(view, target, &value, &mut members)?;
-            self.disclose(view, target, &pin(&value)?, &members)?;
+            if let Some((revision, members)) = self.result_view(view, target, &value)? {
+                self.disclose(view, target, &revision, &members)?;
+            } else {
+                self.permit("read", target)?;
+            }
         }
         Ok(value)
     }

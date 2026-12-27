@@ -245,16 +245,24 @@ impl Cli {
         actor: Option<&str>,
         session: &mut crate::storage::Session,
     ) -> Result<Value> {
-        // A represented evidence projection needs a durable receipt before
-        // delivery. Keep the custodian's monitoring reads on their WAL snapshot.
+        // Only reads that can return Results need the represented writer.
+        let inventory = matches!(
+            self,
+            Self::List | Self::Lineage { .. } | Self::Load { .. } | Self::Measurements { .. }
+        );
         let mut view = |name: &str, target: &str, read: &dyn Fn(&Store) -> Result<Value>| {
             let s = session.open(actor, || match actor {
-                None | Some("local") => Store::inspect(home),
-                Some(_) => Store::for_write(home, false),
+                Some(a) if a != "local" && !inventory => Store::for_write(home, false),
+                _ => Store::inspect(home),
             })?;
             s.permit("read", target)?;
             let value = read(s)?;
-            s.evidence_view(name, target, value)
+            if inventory {
+                s.recheck_read("read", target)?;
+                Ok(value)
+            } else {
+                s.evidence_view(name, target, value)
+            }
         };
         let request = match self {
             Self::List => {
@@ -638,17 +646,7 @@ fn accept(
         | Action::Settle { experiment, .. }
         | Action::Reconcile { experiment, .. } => ("account", experiment.as_str()),
     };
-    if matches!(cmd.request, Action::Start { .. }) {
-        crate::governance::authorize_start(
-            &store.db,
-            &store.history,
-            "start.input",
-            sha,
-            &cmd.request,
-        )?;
-    } else {
-        store.permit(action, scope)?;
-    }
+    store.permit(action, scope)?;
     let mut cancellation = Vec::new();
     let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
@@ -790,17 +788,7 @@ fn accept(
         receipt(&tx, &store.history, &cmd.command_id, Some(sha))?.is_none(),
         "concurrent_delivery"
     );
-    if let Some(p) = &prepared {
-        crate::governance::authorize_start(
-            &tx,
-            &store.history,
-            "start.plan",
-            &p.fingerprint,
-            &p.definition,
-        )?;
-    } else {
-        crate::governance::authorize(&tx, &store.history, action, scope)?;
-    }
+    crate::governance::authorize(&tx, &store.history, action, scope)?;
     if let Action::Replicate { source, .. } = &cmd.request {
         replication::authorize(&tx, &store.history, source)?;
         if prepared
@@ -863,6 +851,27 @@ fn accept(
             target
         ],
     )?;
+    // Most receipts carry only references. These two decisions can also
+    // return a terminal diagnostic. Bind it once for the original actor,
+    // since replay requires that actor and returns the identical receipt.
+    if store.history.actor() != "local"
+        && matches!(
+            cmd.request,
+            Action::Reconcile { .. } | Action::CancelEvaluation { .. }
+        )
+        && let Some((revision, members)) =
+            store.result_view("experiment.receipt", target, &result["references"])?
+    {
+        crate::governance::decide(
+            &tx,
+            &store.history,
+            store.history.actor(),
+            action,
+            target,
+            crate::governance::material_context("experiment.receipt", &revision, &members),
+        )?
+        .require()?;
+    }
     let action = serde_json::to_value(&cmd.request)?;
     store.history.commit(
         tx,
@@ -1219,27 +1228,67 @@ pub(crate) mod tests {
         (temp, store, e, r)
     }
     #[test]
-    fn result_views_trace_cases_without_indexing_the_private_plan() -> Result<()> {
+    fn result_views_link_an_outcome_to_only_its_task_inputs() -> Result<()> {
+        use crate::governance::{pin, result_pins};
         let case = json!({"prompt":{"x":"private text"}});
-        let (_dir, store, e, r) = with_tasks(vec![wire::Task {
+        let (_dir, mut store, e, mut r) = with_tasks(vec![wire::Task {
             id: "first".into(),
             input: case.clone(),
             needs: vec![],
             outputs: vec!["answer".into()],
         }]);
-        let summary = json!({"run":r.run,"score":1});
-        let mut members = crate::governance::material_pins(&summary)?;
-        let visible = members.clone();
-        store.add_view_cases("experiment.list", "*", &summary, &mut members)?;
-        assert_eq!(members, visible);
-        let mut expected = visible;
-        expected.insert(crate::governance::pin(&case)?);
-        store.add_view_cases("show", e.as_str(), &summary, &mut members)?;
-        assert_eq!(members, expected);
+        let scope = e.as_str();
+        let mut cancelled = r.clone();
+        cancelled.log.push(Event::Cancelled);
+        assert!(result_pins(&cancelled)?.is_empty());
+        for view in ["show", "report", "run"] {
+            let summary = query::summary(&store, &r.run)?;
+            assert!(store.result_view(view, scope, &summary)?.is_none());
+        }
+        let pending = query::inspect(&store, &e, false)?;
         assert!(
             store
-                .add_view_cases("show", &r.run, &summary, &mut members)
-                .is_err()
+                .result_view("experiment.show", scope, &pending)?
+                .is_none()
+        );
+        crate::tests::start(&mut store, &mut r);
+        assert!(result_pins(&r)?.is_empty());
+        let running = query::inspect(&store, &e, false)?;
+        assert!(
+            store
+                .result_view("experiment.show", scope, &running)?
+                .is_none()
+        );
+        store.advance(
+            &mut r,
+            Event::Failure {
+                reason: crate::Failure::Deadline,
+            },
+        )?;
+
+        let summary = query::summary(&store, &r.run)?;
+        let (revision, members) = store.result_view("show", scope, &summary)?.unwrap();
+        assert_eq!(revision, digest(&r)?);
+        assert_eq!(members, std::collections::BTreeSet::from([pin(&case)?]));
+        assert!(store.result_view("show", &r.run, &summary).is_err());
+        for (view, only_open) in [("experiment.show", false), ("experiment.obligations", true)] {
+            let failed = query::inspect(&store, &e, only_open)?;
+            assert_eq!(store.result_view(view, scope, &failed)?.unwrap().1, members);
+        }
+        // Replaying references to a completed Run still returns no Result.
+        let receipt = json!({"experiment":e,"runs":[r.run]});
+        assert!(
+            store
+                .result_view("experiment.receipt", scope, &receipt)?
+                .is_none()
+        );
+        let diagnostic = json!({"experiment":e,"terminal":"timed_out"});
+        assert_eq!(
+            store
+                .result_view("experiment.receipt", scope, &diagnostic)?
+                .unwrap()
+                .1,
+            members
         );
         Ok(())
     }

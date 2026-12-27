@@ -49,11 +49,8 @@ impl Source {
         match self {
             Self::Trial(id) => {
                 let result = trial::verify(store, id)?;
-                let mut pins = crate::storage::disclosure::members(&store.db, id)?;
+                let pins = crate::storage::disclosure::members(&store.db, id)?;
                 ensure!(!pins.is_empty(), "missing_trial_members");
-                for arm in result["scores"].as_array().context("missing scores")? {
-                    pins.extend(governance::material_pins(&arm["metrics"])?);
-                }
                 Ok((pin(&result)?, pins, true))
             }
             Self::Run(id) => {
@@ -68,27 +65,17 @@ impl Source {
                     "result_unavailable"
                 );
                 crate::preservation::permit_record(store, &r)?;
-                Ok((wire::digest(&r)?, governance::record_pins(&r)?, true))
+                let pins = governance::result_pins(&r)?;
+                ensure!(!pins.is_empty(), "result_unavailable");
+                Ok((wire::digest(&r)?, pins, true))
             }
             Self::Import(receipt) => crate::portable::result_material(store, receipt),
             Self::View(receipt) => {
                 let entry = store.history.read_access(receipt)?;
                 let d = &entry["decision"];
-                let c = &d["context"];
-                ensure!(
-                    d["allowed"] == true
-                        && c["schema"] == "material.view/3"
-                        && material::access(d, &BTreeSet::new()) == material::Exposure::Clear,
-                    "invalid_result_view"
-                );
+                let pins = material::view_members(d)?;
                 store.permit("read", field(d, "target")?)?;
-                let pins = c["members"]
-                    .as_array()
-                    .context("missing members")?
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned).context("invalid member"))
-                    .collect::<Result<_>>()?;
-                Ok((field(c, "revision")?.to_owned(), pins, true))
+                Ok((field(&d["context"], "revision")?.to_owned(), pins, true))
             }
             Self::Untraced(sha) => Ok((sha.clone(), BTreeSet::new(), false)),
         }
@@ -104,7 +91,7 @@ pub(super) fn record(
     let (revision, pins, complete) = source.resolve(store)?;
     let (recipient, disclosure) = purpose.delivery(family);
     Ok(
-        json!({"purpose":purpose,"source_revision":revision,"members_sha":wire::digest(&pins)?,
+        json!({"purpose":purpose,"source_revision":revision,"members_sha":wire::digest(&pins)?,"members":pins,
         "complete":complete,"time":governance::now()?,
         "recipient":recipient,"disclosure":disclosure}),
     )
@@ -132,25 +119,38 @@ pub(super) fn verify_link(
             && crate::catalog::sha(field(result, "members_sha")?),
         "invalid result link"
     );
+    // Earlier link receipts only bound the digest. Keep them readable.
+    if let Some(value) = result.get("members") {
+        let members: BTreeSet<String> = serde_json::from_value(value.clone())?;
+        ensure!(
+            result["members_sha"] == wire::digest(&members)?
+                && (result["complete"] != true || !members.is_empty())
+                && members.iter().all(|m| crate::catalog::sha(m)),
+            "invalid result membership"
+        );
+    }
     Ok((purpose, source))
 }
 
 pub(super) fn selected(
     store: &Store,
     family: &str,
-    bytes: &[u8],
+    event: &Value,
 ) -> Result<(BTreeSet<String>, bool)> {
-    let event: Value = wire::decode(bytes)?;
     let request = &event["request"];
     let result = &event["result"];
     let (purpose, source) = verify_link(request, result, family)?;
     if purpose == Purpose::Reporting {
         return Ok((BTreeSet::new(), true));
     }
-    let (revision, pins, complete) = source.resolve(store)?;
-    ensure!(
-        result["source_revision"] == revision && result["members_sha"] == wire::digest(&pins)?,
-        "result_changed"
-    );
-    Ok((pins, complete && result["complete"] == true))
+    // The private receipt preserves known exposure even if the original
+    // package is later unavailable. Without its proof a non-match is unknown.
+    let pins: BTreeSet<String> = serde_json::from_value(result["members"].clone())?;
+    let complete = result["complete"] == true
+        && source
+            .resolve(store)
+            .is_ok_and(|(revision, current, known)| {
+                known && result["source_revision"] == revision && pins == current
+            });
+    Ok((pins, complete))
 }

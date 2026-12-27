@@ -827,13 +827,7 @@ impl Store {
             params![record.run, sha],
         )?;
         if let Some(sha) = command_sha {
-            crate::governance::authorize_start(
-                &tx,
-                &self.history,
-                "start.plan",
-                &record.fingerprint,
-                &record.definition,
-            )?;
+            crate::governance::authorize(&tx, &self.history, "start", "*")?;
             let result = serde_json::json!({"schema":"receipt/1","command_id":record.command,"fingerprint":sha,"references":{"run":record.run}});
             tx.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?)",

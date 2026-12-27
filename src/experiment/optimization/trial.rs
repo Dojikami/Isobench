@@ -88,34 +88,30 @@ fn check_population(frozen: &Value, d: &Definition, phase: &str) -> Result<()> {
     Ok(())
 }
 
-// Membership follows the Task input, independently of Task names, source
-// aliases, copies, subsets and the search that reserved the first use.
-fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BTreeSet<String>> {
-    let db = &store.db;
+// Only the Tasks in the trial consume the allowance. References elsewhere
+// in the definition neither consume a use nor disclose a Result.
+fn material(
+    store: &Store,
+    s: &Search,
+    d: &Definition,
+    phase: &str,
+    selection: &str,
+) -> Result<BTreeSet<String>> {
     let set = governance::case_pins(&d.plan.tasks)?;
     ensure!(
         !set.is_empty() && set.len() == d.plan.tasks.len(),
         "duplicate_case"
     );
-    // An unrelated workload carried in a dependency closure must not be
-    // silently exposed as part of an otherwise disjoint trial.
-    ensure!(material::definition(d)? == set, "additional_trial_material");
-    let family = &s.family;
-    match phase {
-        "explore" => crate::storage::disclosure::guard_reserved(
-            db,
-            family,
-            &governance::material_pins(&serde_json::to_value(d)?)?,
-            false,
-        )?,
-        "validate" => {
-            crate::storage::disclosure::check_validation(db, family, &set, s.policy.reuse)?
-        }
-        "confirm" => {
-            material::exposure(store, family, &s.policy.selectors, &set, None)?.require_clear()?
-        }
-        _ => bail!("invalid_phase"),
+    if phase == "confirm" {
+        material::exposure(store, s, &set)?.require_clear()?;
     }
+    crate::storage::disclosure::check_reservation(
+        &store.db,
+        &s.family,
+        &set,
+        (phase != "explore").then_some(selection),
+        s.policy.reuse,
+    )?;
     Ok(set)
 }
 
@@ -151,7 +147,7 @@ pub(super) fn reserve(
             "selection_changed"
         );
     }
-    let cases = material(store, st, first, &phase)?;
+    let cases = material(store, st, first, &phase, &chosen)?;
     let installation = wire::digest(&(&first.pins, &first.controller))?;
     ensure!(tx.execute("UPDATE search_families SET installation=?1 WHERE id=?2 AND (installation IS NULL OR installation=?1)",
         params![installation,st.family])?==1,"installation_changed");
@@ -332,9 +328,15 @@ pub(super) fn score(store: &Store, s: &Search, id: &str, key: &str) -> Result<Va
     } else {
         None
     };
-    Ok(
-        json!({"trial":id,"scores":values,"accepted":accepted,"target_met":s.policy.target(&values[0]["metrics"])}),
-    )
+    let mut result = json!({"trial":id,"scores":values,"accepted":accepted,"target_met":s.policy.target(&values[0]["metrics"])});
+    // The ranker can use every scored exploration, even when the strategy
+    // never requests another offer. Paired scores stay private by default.
+    if accepted.is_none() {
+        result["recipient"] = json!("ranker");
+        result["time"] = json!(governance::now()?);
+        result["disclosure"] = json!("possibly_delivered");
+    }
+    Ok(result)
 }
 pub(super) fn verify(store: &Store, id: &str) -> Result<Value> {
     verify_group(store, &[id])?.pop().context("trial_missing")

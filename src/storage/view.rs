@@ -23,49 +23,114 @@ fn analysis_scopes(
     Ok(())
 }
 
+// These projections also describe queued work. Link a Result only when
+// the response gives an outcome, a finding, or a measured diagnostic.
+fn reveals_outcome(v: &Value) -> bool {
+    let rows = |field: &str| v[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    v["findings"].is_string()
+        || rows("runs").iter().any(|r| {
+            matches!(
+                r["state"].as_str(),
+                Some("completed" | "failed" | "timed_out")
+            ) || r["outcome"].is_string()
+        })
+        || rows("operations").iter().any(|op| op["state"] != "running")
+        // Admission is charged on issue, before any outcome exists.
+        || rows("charges").iter().any(|row| {
+            row["unit"] != "admissions"
+                && (!row["final"].is_null() || row["verified"].as_u64().is_some_and(|n| n > 0))
+        })
+        || [
+            "assessments",
+            "publications",
+            "capture_gaps",
+            "inference_evidence",
+            "tool_evidence",
+            "execution_evidence",
+        ]
+        .iter()
+        .any(|key| !rows(key).is_empty())
+        || ["inference_calls", "agent_calls"].iter().any(|key| {
+            rows(key).iter().any(|call| {
+                call["elapsed_us"].is_number()
+                    || call["completion_tokens"].is_number()
+                    || call["result_sha"].is_string()
+            })
+        })
+}
+
 impl Store {
-    pub(crate) fn add_view_cases(
+    pub(crate) fn result_view(
         &self,
         view: &str,
         target: &str,
         value: &Value,
-        members: &mut BTreeSet<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<(String, BTreeSet<String>)>> {
         let mut scopes = BTreeSet::from([target.to_owned()]);
-        match view {
-            // Inventories, lineage and schedules carry no result. The caller
-            // still fingerprints every visible value in these projections.
-            "catalog.inspect" | "catalog.list" | "list" | "experiment.list"
-            | "experiment.lineage" | "experiment.load" => return Ok(()),
+        let revision = match view {
+            "experiment.receipt" => {
+                if !value["terminal"].is_string()
+                    && !matches!(value["state"].as_str(), Some("failed" | "timed_out"))
+                {
+                    return Ok(None);
+                }
+                crate::governance::pin(value)?
+            }
             "show" | "report" | "run" | "resume" | "cancel" => {
+                // A retry can be pending while a previous Run in this same
+                // Experiment already has a Result. Only this Run was read.
                 let run = value["run"].as_str().context("missing run")?;
                 ensure!(self.run_scope(run)? == target, "wrong run scope");
-                if run == target {
-                    let record = self.load(run)?;
-                    members.extend(crate::governance::case_pins(&record.definition.plan.tasks)?);
-                    return Ok(());
+                if value["record_sha"].is_null() {
+                    ensure!(
+                        matches!(
+                            value["lifecycle"]["run_state"].as_str(),
+                            Some("pending" | "cancelled")
+                        ),
+                        "missing result revision"
+                    );
+                    return Ok(None);
                 }
+                let record = self.load(run)?;
+                let revision = digest(&record)?;
+                ensure!(value["record_sha"] == revision, "result changed");
+                let pins = crate::governance::result_pins(&record)?;
+                return Ok((!pins.is_empty()).then_some((revision, pins)));
             }
             "experiment.analysis" => {
-                analysis_scopes(&self.db, std::slice::from_ref(value), &mut scopes)?
+                analysis_scopes(&self.db, std::slice::from_ref(value), &mut scopes)?;
+                value["sha"]
+                    .as_str()
+                    .context("missing analysis revision")?
+                    .to_owned()
             }
-            "experiment.impact" => analysis_scopes(
-                &self.db,
-                value["analyses"].as_array().context("missing analyses")?,
-                &mut scopes,
-            )?,
-            "experiment.show"
-            | "experiment.obligations"
-            | "experiment.measurement"
-            | "experiment.measurements"
-            | "experiment.range"
-            | "experiment.evaluation-report" => {}
+            "experiment.impact" => {
+                let revisions = value["analyses"].as_array().context("missing analyses")?;
+                if revisions.is_empty() {
+                    return Ok(None);
+                }
+                analysis_scopes(&self.db, revisions, &mut scopes)?;
+                crate::governance::pin(value)?
+            }
+            "experiment.show" | "experiment.obligations" => {
+                if !reveals_outcome(value) {
+                    return Ok(None);
+                }
+                crate::governance::pin(value)?
+            }
+            "experiment.measurement" => value["artifact"]
+                .as_str()
+                .context("missing measurement revision")?
+                .to_owned(),
+            "experiment.range" => crate::governance::pin(value)?,
+            "experiment.evaluation-report" => digest(value)?,
             _ => anyhow::bail!("unknown evidence view"),
-        }
+        };
+        let mut members = BTreeSet::new();
         for scope in scopes {
             members.extend(crate::experiment::case_pins(&self.db, &scope)?);
         }
-        Ok(())
+        Ok((!members.is_empty()).then_some((revision, members)))
     }
 }
 

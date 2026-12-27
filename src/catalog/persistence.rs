@@ -46,18 +46,6 @@ impl CatalogCommand {
                 let tx = store
                     .db
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                // An authorized author already knows the submission, even if
-                // a later conflict rolls back the definition batch.
-                if store.history.actor() != "local" {
-                    governance::material_view(
-                        &tx,
-                        &store.history,
-                        "catalog.register",
-                        "*",
-                        &governance::pin(&raw)?,
-                        &governance::material_pins(&raw)?,
-                    )?;
-                }
                 let mut registered = BTreeMap::new();
                 for definition in defs {
                     let key = definition.id.clone();
@@ -108,29 +96,19 @@ impl CatalogCommand {
                     registered.insert(key, sha);
                 }
                 let result = json!({"registered":registered});
-                if store.history.actor() != "local" {
-                    governance::material_view(
-                        &tx,
-                        &store.history,
-                        "catalog.register",
-                        "*",
-                        &digest(&registered)?,
-                        &governance::material_pins(&result)?,
-                    )?;
-                } else {
-                    crate::governance::authorize(&tx, &store.history, "catalog_write", "*")?;
-                }
+                governance::authorize(&tx, &store.history, "catalog_write", "*")?;
                 store.history.commit(tx, "catalog.register")?;
                 Ok(result)
             }
             Self::Inspect { revision } => {
-                let store = session.open(actor, || Store::view_store(home, actor))?;
+                let store = session.open(actor, || Store::catalog(home))?;
                 let graph = store.resolve(std::slice::from_ref(&revision))?;
                 let result = json!({"revision":revision,"sha":digest(&graph[&revision])?,"definitions":graph});
-                store.evidence_view("catalog.inspect", "*", result)
+                store.recheck_read("catalog_read", "*")?;
+                Ok(result)
             }
             Self::List => {
-                let store = session.open(actor, || Store::view_store(home, actor))?;
+                let store = session.open(actor, || Store::catalog(home))?;
                 store.permit("catalog_read", "*")?;
                 let mut stmt = store
                     .db
@@ -144,9 +122,8 @@ impl CatalogCommand {
                     let kind = serde_json::to_value(e.definition.body)?["kind"].clone();
                     entries.push(json!({"id":key,"kind":kind,"sha":sha}));
                 }
-                drop(rows);
-                drop(stmt);
-                store.evidence_view("catalog.list", "*", json!({"definitions":entries}))
+                store.recheck_read("catalog_read", "*")?;
+                Ok(json!({"definitions":entries}))
             }
         }
     }
@@ -188,24 +165,8 @@ fn load(db: &Connection, roots: &[String]) -> Result<Graph> {
     validate(&graph, roots)?;
     Ok(graph)
 }
-pub(crate) fn graph_members(graph: &Graph) -> Result<BTreeSet<String>> {
-    let mut members = BTreeSet::new();
-    for entry in graph.values() {
-        if let Body::Workload(work) = &entry.definition.body {
-            members.extend(crate::governance::case_pins(&work.tasks)?);
-        }
-    }
-    Ok(members)
-}
 
 impl Store {
-    pub(crate) fn view_store(home: &Path, actor: Option<&str>) -> Result<Self> {
-        if actor.is_some() {
-            Self::for_write(home, false)
-        } else {
-            Self::catalog(home)
-        }
-    }
     pub fn resolve(&self, roots: &[String]) -> Result<Graph> {
         self.permit("catalog_read", "*")?;
         load(&self.db, roots)

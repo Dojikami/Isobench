@@ -70,10 +70,11 @@ same search rules. Preserve old comparisons as recorded. Searches without
 Start a new search for new trials.
 
 New independent confirmation requires a home initialized with
-`material.view/3`. Earlier disclosure records cannot establish complete
-coverage for a search family. For an unverifiable historical confirmation,
-`experiment search` adds `"historical_independence":"unknown"` beside
-the original record. The decision, baseline and command receipt retain
+`material.view/4`. Earlier records, including `material.view/3`, cannot
+establish complete Result disclosure history. For an unverifiable
+historical confirmation, `experiment search` adds
+`"historical_independence":"unknown"` beside the original record.
+The decision, baseline and command receipt retain
 their original meaning. Upgrading the schema cannot supply missing evidence.
 
 Before relying on a new executable, follow the
@@ -88,8 +89,9 @@ The upgrade creates no searches, implicit disclosure records, authority grants
 or promoted revisions from these references. Earlier controllers counted
 ordinary experiments and standalone runs across the installation as prior
 exposure. The [current check](optimization.md#check-prior-disclosure)
-uses the search family, its selectors and the results available to guide
-selection. Unrelated runs in the same database leave the Tasks eligible.
+follows previous Results available to influence the choice, wherever
+they originated. A prior Run or knowledge of the Task alone leaves
+independence intact.
 
 Version 0.20.1 adds [exchange timing and decision references](../src/exchange.sql).
 Schema 2000 rows retain their wall times and identifiers. New fields are

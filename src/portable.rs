@@ -114,25 +114,6 @@ struct Summary {
 #[derive(Default)]
 struct Package(BTreeMap<String, Vec<u8>>);
 impl Package {
-    fn visit_material(&self, mut visit: impl FnMut(BTreeSet<String>)) -> Result<()> {
-        let run = &self.0["records/run.jsonl"];
-        let doc: Value = wire::decode(run)?;
-        if doc["schema"] == "record/3" {
-            visit(governance::record_pins(&wire::decode(run)?)?);
-        } else {
-            visit(governance::material_pins(&doc)?);
-        }
-        // Selected measurement cuts can carry additional inputs, outputs,
-        // evaluation reports and batches of JSON observations.
-        for (name, data) in &self.0 {
-            if name == "records/run.jsonl" {
-                continue;
-            }
-            visit(governance::output_pins(data)?);
-        }
-        Ok(())
-    }
-
     fn object(&mut self, bytes: Vec<u8>) -> String {
         let sha = hash(&bytes);
         self.0.entry(format!("objects/{sha}")).or_insert(bytes);
@@ -510,8 +491,16 @@ pub(crate) fn result_material(
     let entry = s.history.read_access(receipt)?;
     let c = import_context(&entry)?;
     let (info, package) = imported(s, c)?;
-    let mut pins = governance::material_pins(&info)?;
-    package.visit_material(|p| pins.extend(p))?;
+    // Only the authenticated Run identifies Tasks. A summary or opaque
+    // package cannot establish its population by matching arbitrary values.
+    let pins = if info["format"] == "record/3" {
+        let r: Record = wire::decode(&package.0["records/run.jsonl"])?;
+        let members = governance::result_pins(&r)?;
+        ensure!(!members.is_empty(), "result_unavailable");
+        members
+    } else {
+        BTreeSet::new()
+    };
     let manifest = c["manifest_sha"].as_str().context("manifest")?;
     let namespace = c["namespace"].as_str().context("namespace")?;
     let complete = info["readable"] == true
@@ -620,10 +609,12 @@ impl Action {
                 // any files. The release below still names the resulting cut.
                 // Even a stage-only export has a known population at its
                 // origin. Never add those fingerprints to the package.
-                let mut members = governance::case_pins(&r.definition.plan.tasks)?;
-                pkg.visit_material(|pins| members.extend(pins))?;
-                let mut context =
-                    governance::material_context("portable.export", &revision, &members);
+                let members = governance::result_pins(&r)?;
+                let mut context = if members.is_empty() {
+                    json!({"schema":"evidence.check/1"})
+                } else {
+                    governance::material_context("portable.export", &revision, &members)
+                };
                 context["recipient"] = json!(recipient);
                 let tx = db
                     .db

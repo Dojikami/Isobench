@@ -428,7 +428,10 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let actor = cli.on_behalf_of.as_deref();
     let store = || Store::catalog(cli.home.as_deref().context("supply --home")?)?.acting(actor);
-    let view_store = || Store::view_store(cli.home.as_deref().context("supply --home")?, actor);
+    let view_store = || match actor {
+        None | Some("local") => store(),
+        Some(_) => Store::for_write(cli.home.as_deref().context("supply --home")?, false),
+    };
     if actor.is_some()
         && matches!(
             cli.action,
@@ -583,9 +586,10 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                 Value::Null
             };
             let input: Value = wire::decode(&evidence::bytes(&inputs.file)?)?;
-            let request = json!({"schema":"run.start/1","command_id":command,
-                "actor":actor,"input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps});
-            let sha = hash(&wire::commands::canonical(&request)?);
+            let sha = hash(&wire::commands::canonical(
+                &json!({"schema":"run.start/1","command_id":command,
+                "actor":actor,"input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps}),
+            )?);
             let replay = |db: &mut Store| -> Result<Option<Value>> {
                 let cmd = command.parse().map_err(anyhow::Error::msg)?;
                 if let Some(v) = experiment::receipt(&db.db, &db.history, &cmd, Some(&sha))? {
@@ -640,7 +644,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             if let Some(v) = replay(db)? {
                 return Ok(v);
             }
-            governance::authorize_start(&db.db, &db.history, "start.input", &sha, &request)?;
+            db.permit("start", "*")?;
             if definition.selection.is_some() {
                 db.permit("catalog_read", "*")?;
             }
@@ -694,7 +698,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             db.evidence_view("cancel", &run, r.summary(r.verify()?)?)
         }
         Command::List => {
-            let db = session.open(actor, view_store)?;
+            let db = session.open(actor, store)?;
             db.permit("read", "*")?;
             let rows = db.list()?;
             for row in &rows {
@@ -703,7 +707,8 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                     &db.run_scope(row["run"].as_str().context("bad run")?)?,
                 )?;
             }
-            db.evidence_view("list", "*", json!({"runs":rows}))
+            db.recheck_read("read", "*")?;
+            Ok(json!({"runs":rows}))
         }
         Command::Show { run } => {
             let db = session.open(actor, view_store)?;
@@ -747,12 +752,12 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             ensure!(!r.verify()?.running(), "operation unresolved");
             preservation::permit_record(db, &r)?;
             if db.history.actor() != "local" {
-                db.disclose(
-                    "export",
-                    &target,
-                    &digest(&r)?,
-                    &governance::record_pins(&r)?,
-                )?;
+                let members = governance::result_pins(&r)?;
+                if !members.is_empty() {
+                    db.disclose("export", &target, &digest(&r)?, &members)?;
+                } else {
+                    db.permit("read", &target)?;
+                }
             }
             let mut b = fs::DirBuilder::new();
             b.recursive(false);
