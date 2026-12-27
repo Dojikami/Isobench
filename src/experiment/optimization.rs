@@ -6,6 +6,7 @@ mod policy;
 pub(crate) mod recovery;
 mod trial;
 use super::*;
+use crate::governance::pin;
 use crate::{governance, integrity::History};
 use policy::{Policy, Strategy};
 use rusqlite::Transaction;
@@ -112,9 +113,6 @@ fn reason(text: &str) -> Result<()> {
         "reason_required"
     );
     Ok(())
-}
-fn pin(v: &Value) -> Result<String> {
-    Ok(wire::hash(&canonical(v)?))
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().context("missing search reference")
@@ -562,7 +560,7 @@ pub(super) fn apply(
 }
 
 pub(crate) fn unreserved(db: &Connection, d: &Definition) -> Result<()> {
-    material::guard_reserved(db, &material::definition(d)?)
+    material::guard_reserved(db, &governance::material_pins(&serde_json::to_value(d)?)?)
 }
 pub(super) fn ordinary(db: &Connection, e: &str) -> Result<()> {
     ensure!(
@@ -606,8 +604,17 @@ pub(super) fn history(s: &Store, id: &str) -> Result<Value> {
         "SELECT id,revision,previous,actor,kind,command FROM search_events WHERE search=? ORDER BY revision",
         id,
     )?;
+    let tracked = crate::storage::disclosure::tracked(db)?;
     for item in &mut events {
         item["record"] = event(db, field(item, "id")?)?;
+        // Keep the original decision and replayed receipt exactly as issued.
+        // Older installations did not capture all values seen by selectors.
+        if !tracked
+            && item["record"]["request"]["confirmation"].is_string()
+            && item["record"]["result"]["confirmation_exposure"] != "exposed"
+        {
+            item["historical_independence"] = json!(material::Exposure::Unknown);
+        }
     }
     let revisions = query::rows(
         db,

@@ -257,7 +257,7 @@ pub(super) fn offer(store: &Store, s: &Search, key: &str, strategy: Strategy) ->
     let input = json!({"schema":"proposal.input/1","id":key,"search":s.id,"strategy":strategy,
         "objectives":s.policy.objectives,"space":s.policy.space.keys().collect::<Vec<_>>(),
         "baseline":s.baseline,"revision":s.head,"remaining":budget,"feedback":visible});
-    let members = material::public_inputs(&input)?;
+    let members = governance::material_pins(&input)?;
     material::guard_reserved(db, &members)?;
     // The operator's private receipt links the visible head and scheduling
     // to the family history at this cut, including failed decisions on forks.

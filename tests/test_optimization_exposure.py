@@ -7,6 +7,7 @@ import unittest
 
 import test_governance as gov
 import test_optimization as opt
+from test_catalog import definition
 from test_recovery import backup, review
 
 
@@ -15,6 +16,12 @@ def workload(suffix):
     for task in plan["tasks"]:
         task["input"]["text"] += " " + suffix
     return plan
+
+
+def model(suffix):
+    case = workload(suffix)["tasks"][0]["input"]
+    return definition("model@1", "model", artifact_sha="a"*64,
+                      settings={"examples": [{"item": dict(reversed(case.items()))}]})
 
 
 class Exposure(unittest.TestCase):
@@ -31,31 +38,42 @@ class Exposure(unittest.TestCase):
         self.g.cli("catalog", "register", self.g.save(definitions), actor=actor)
         return work["id"]
 
-    def check_disclosure(self, view, suffix):
+    def check_disclosure(self, view, suffix, count=2):
         access = self.g.cli("governance", "audit", "--actor", "reader")["access"]
         inputs = [json.dumps(task["input"], sort_keys=True, separators=(",", ":")).encode()
                   for task in workload(suffix)["tasks"]]
-        expected = {hashlib.sha256(value).hexdigest() for value in inputs}
+        expected = {hashlib.sha256(value).hexdigest() for value in inputs[:count]}
+        self.assertNotIn("forgot my password", json.dumps(access))
+        self.assertNotIn("invoice copy", json.dumps(access))
         for entry in access:
             decision = entry["record"]["decision"]
             context = decision.get("context") or {}
-            if context.get("view") != view or set(context["members"]) != expected:
+            if context.get("view") != view or not expected.issubset(context["members"]):
                 continue
             self.assertEqual(decision["actor"], "reader")
+            self.assertGreater(decision["time"], 0)
             self.assertTrue(decision["allowed"])
             self.assertIsNotNone(entry["transaction"])
-            self.assertEqual(context["schema"], "material.view/1")
+            self.assertEqual(context["schema"], "material.view/2")
             self.assertEqual(context["disclosure"], "possibly_delivered")
             self.assertRegex(context["revision"], "^[0-9a-f]{64}$")
-            self.assertNotIn("forgot my password", json.dumps(context))
+            for member in context["members"]:
+                self.assertRegex(member, "^[0-9a-f]{64}$")
             return self.g.guard / "access" / (entry["digest"] + ".json")
         self.fail(f"Missing {view} disclosure of {suffix} for reader")
 
-    def import_run(self, suffix, summary=False):
+    def import_run(self, suffix, summary=False, nested=False):
         source = gov.Governance("test_evaluation_report_requires_current_evaluator_grant")
         self.addCleanup(source.doCleanups)
         source.setUp()
-        run = source.cli("run", source.save(workload(suffix)), "--key", source.inputs[2])
+        if nested:
+            definitions = json.loads((gov.EX / "catalog/definitions.json").read_bytes())
+            definitions[-1]["dependencies"] = ["model@1"]
+            source.cli("catalog", "register", source.save([model(suffix), *definitions]))
+            run = source.cli("run", gov.EX / "catalog/preview.json", "--key", source.inputs[2],
+                             "--combination", "1", "--repetition", "1")
+        else:
+            run = source.cli("run", source.save(workload(suffix)), "--key", source.inputs[2])
         self.assertEqual(run["stage"], "agreed")
         recipient = self.g.cli("integrity")["installation"]
         package = source.root / "sealed"
@@ -75,8 +93,58 @@ class Exposure(unittest.TestCase):
         return comp, val["trial"]
 
     def promote(self, comp, val, suffix):
-        conf = self.s.score(self.s.trial("confirm", comp, suffix))
-        self.assertTrue(self.s.decide(comp, val, conf["trial"])["promoted"])
+        reservation = self.s.trial("confirm", comp, suffix)
+        self.assertEqual(reservation["confirmation_exposure"], "clear")
+        conf = self.s.score(reservation)
+        decision = self.s.decide(comp, val, conf["trial"])
+        self.assertTrue(decision["promoted"])
+        self.assertEqual(decision["confirmation_exposure"], "clear")
+
+    def test_nested_model_inspection_before_reservation(self):
+        self.g.cli("catalog", "register", self.g.save(model("nested")))
+        self.g.actor("reader")
+        self.g.grant("reader", "catalog_read")
+        view = self.g.cli("catalog", "inspect", "model@1", actor="reader")
+        self.assertIn("forgot my password nested", json.dumps(view))
+        comp, val = self.compare()
+        before = self.g.cli("experiment", "search", self.s.search)
+        self.s.trial("confirm", comp, "nested", command="a"*32, error="previously_exposed_material")
+        self.g.cli("command", "get", "a"*32, error="receipt_missing")
+        self.assertEqual(self.framed_confirmation(comp, "nested")["code"], "previously_exposed_material")
+        self.assertEqual(self.g.cli("experiment", "search", self.s.search), before)
+        self.check_disclosure("catalog.inspect", "nested", count=1)
+        self.promote(comp, val, "nested extra")
+
+    def framed_confirmation(self, comp, suffix):
+        change = dict(schema="search.trial/1", search=self.s.search, phase="confirm",
+                      selection=comp, source="corpus", input=workload(suffix), key=opt.KEY)
+        return self.g.submit(dict(command_id="b"*32,
+                                  request=dict(schema="optimization.apply/1", change=change)))
+
+    def test_private_model_preparation_and_denied_view_are_clear(self):
+        self.g.cli("catalog", "register", self.g.save(model("private")))
+        self.g.cli("catalog", "inspect", "model@1")
+        self.g.actor("reader")
+        self.g.cli("catalog", "inspect", "model@1", actor="reader", error="grant_denied")
+        self.g.grant("reader", "catalog_read")
+        self.g.cli("catalog", "list", actor="reader")
+        comp, val = self.compare()
+        self.promote(comp, val, "private")
+
+    def test_nested_model_import_after_reservation(self):
+        comp, val = self.compare()
+        reservation = self.s.trial("confirm", comp, "late-model")
+        self.assertEqual(reservation["confirmation_exposure"], "clear")
+        conf = self.s.score(reservation)
+        self.import_run("late-model", nested=True)
+        # A separate gap must not hide a known match.
+        self.import_run("other", summary=True)
+        before = self.g.cli("experiment", "search", self.s.search)
+        self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
+        self.assertEqual(self.g.cli("experiment", "search", self.s.search), before)
+        retained = self.s.decide(comp, val, conf["trial"], promote=False)
+        self.assertEqual(retained["confirmation_exposure"], "exposed")
+        self.assertEqual(retained["baseline"], self.s.root["baseline"])
 
     def test_catalog_inspection_before_open_excludes_confirmation(self):
         name = self.register("pre-disclosed")
@@ -97,9 +165,15 @@ class Exposure(unittest.TestCase):
         self.g.actor("reader")
         self.g.grant("reader", "catalog_write")
         self.register("submitted", actor="reader")
+        self.g.cli("catalog", "register", self.g.save(model("submitted-model")), actor="reader")
+        self.g.cli("catalog", "register", self.g.save(model("conflict")), actor="reader",
+                   error="immutable revision conflict")
         comp, _ = self.compare()
         self.s.trial("confirm", comp, "submitted", error="previously_exposed_material")
+        self.s.trial("confirm", comp, "submitted-model", error="previously_exposed_material")
+        self.s.trial("confirm", comp, "conflict", error="previously_exposed_material")
         self.check_disclosure("catalog.register", "submitted")
+        self.check_disclosure("catalog.register", "submitted-model", count=1)
 
     def test_indirect_read_with_lost_reply_survives_restore_and_renaming(self):
         self.register("inspected")
@@ -151,10 +225,56 @@ class Exposure(unittest.TestCase):
         self.g.cli("plan", *self.g.inputs, actor="reader", error="protected_search")
 
     def test_previously_executed_import_excludes_confirmation(self):
-        self.import_run("imported")
+        imported = self.import_run("imported")
         comp, val = self.compare()
+        path = self.g.home / "imports" / imported["namespace"]
+        missing = path.rename(self.g.root / "missing")
+        self.s.trial("confirm", comp, "fresh", error="independence_unknown")
+        # The independent recovery inventory still attests to the import
+        # even when both the package and its local receipt are missing.
+        proof = self.g.guard / "access" / (imported["receipt"] + ".json")
+        moved = proof.rename(self.g.root / "unavailable")
+        self.s.trial("confirm", comp, "fresh", error="independence_unknown")
+        moved.rename(proof)
+        missing.rename(path)
         self.s.trial("confirm", comp, "imported", error="previously_exposed_material")
         self.promote(comp, val, "fresh")
+
+    def test_executed_json_output_and_represented_evidence(self):
+        # The input contains only a string. The sealed label is a JSON
+        # document containing the exact object under another field.
+        plan = workload("ordinary")
+        case = workload("output")["tasks"][0]["input"]
+        for example in plan["config"]["examples"]:
+            example["label"] = json.dumps({"generated": [case]})
+        run = self.g.cli("run", self.g.save(plan), "--key", self.g.inputs[2])
+        self.g.actor("reader")
+        self.g.grant("reader", "read", run["run"])
+        report = self.g.cli("report", run["run"], actor="reader")
+        audit = self.g.cli("governance", "audit", "--actor", "reader")["access"]
+        delivered = [entry for entry in audit
+                     if (entry["record"]["decision"].get("context") or {}).get("view") == "report"]
+        self.assertEqual(len(delivered), 1)
+        self.assertIsNotNone(delivered[0]["transaction"])
+        context = delivered[0]["record"]["decision"]["context"]
+        data = json.dumps(report["view"]["data"], sort_keys=True, separators=(",", ":")).encode()
+        self.assertIn(hashlib.sha256(data).hexdigest(), context["members"])
+        self.assertNotIn("forgot my password", json.dumps(audit))
+        comp, _ = self.compare()
+        self.s.trial("confirm", comp, "output", error="previously_exposed_material")
+
+    def test_completed_decision_is_not_reinterpreted(self):
+        comp, val = self.compare()
+        conf = self.s.score(self.s.trial("confirm", comp, "then-private"))
+        args = (comp, val, conf["trial"])
+        decision = self.s.decide(*args, command="d"*32)
+        self.assertTrue(decision["promoted"])
+        self.assertEqual(decision["confirmation_exposure"], "clear")
+        before = self.g.cli("experiment", "search", self.s.search)
+        self.import_run("then-private", nested=True)
+        self.assertEqual(self.s.decide(*args, command="d"*32), decision)
+        self.assertEqual(self.g.cli("command", "get", "d"*32)["references"], decision)
+        self.assertEqual(self.g.cli("experiment", "search", self.s.search), before)
 
     def test_import_after_scoring_blocks_promotion_but_preserves_rejection(self):
         comp, val = self.compare()
@@ -170,17 +290,21 @@ class Exposure(unittest.TestCase):
 
     def test_unknown_import_can_never_certify_a_promotion(self):
         comp, val = self.compare()
-        conf = self.s.score(self.s.trial("confirm", comp, "private"))
+        reservation = self.s.trial("confirm", comp, "private")
+        self.assertEqual(reservation["confirmation_exposure"], "clear")
+        conf = self.s.score(reservation)
         self.import_run("unknown", summary=True)
         self.s.decide(comp, val, conf["trial"], error="independence_unknown")
         result = self.s.decide(comp, val, conf["trial"], promote=False)
         self.assertFalse(result["accepted"])
+        self.assertEqual(result["baseline"], self.s.root["baseline"])
         self.assertEqual(result["confirmation_exposure"], "unknown")
 
     def test_opaque_membership_allows_only_declared_non_independent_validation(self):
         self.import_run("unknown", summary=True)
         comp, val = self.compare()
         self.s.trial("confirm", comp, "private", error="independence_unknown")
+        self.assertEqual(self.framed_confirmation(comp, "private")["code"], "independence_unknown")
         self.s.decide(comp, val, promote=False)
         self.s.open(independent=False)
         comp = self.s.freeze()
@@ -213,3 +337,46 @@ class Exposure(unittest.TestCase):
             self.assertFalse(dest.exists())
         self.assertTrue(s.decide(comp, val["trial"], conf["trial"])["promoted"])
         offer("protected", error="reserved_material")
+
+
+class HistoricalExposure(unittest.TestCase):
+    def test_unverifiable_confirmation_preserves_original_decision(self):
+        import os
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from test_replay import database
+
+        name = "ISOBENCH_PRE_EI01"
+        if name not in os.environ:
+            self.skipTest("supply pinned material.view/1 controller via " + name)
+        fixture = Exposure("test_nested_model_inspection_before_reservation")
+        self.addCleanup(fixture.doCleanups)
+        with patch.object(gov, "BIN", Path(os.environ[name])):
+            fixture.setUp()
+        s, g = fixture.s, fixture.g
+        g.cli("catalog", "register", g.save(model("nested")))
+        g.actor("reader")
+        g.grant("reader", "catalog_read")
+        g.cli("catalog", "inspect", "model@1", actor="reader")
+        comp, val = fixture.compare()
+        conf = s.score(s.trial("confirm", comp, "nested"))
+        decision = s.decide(comp, val, conf["trial"], command="d"*32)
+        self.assertTrue(decision["promoted"])
+        self.assertEqual(decision["confirmation_exposure"], "clear")
+
+        show = ("experiment", "search", s.search)
+        command = ("command", "get", "d"*32)
+        history, receipt = g.cli(*show), g.cli(*command)
+        checkpoint = g.cli("integrity")
+        db = g.home / "controller.sqlite"
+        rows = database(db)
+        g.app[0] = gov.BIN
+        current = g.cli(*show)
+        event = next(e for e in current["events"] if e["id"] == decision["decision"])
+        self.assertEqual(event.pop("historical_independence"), "unknown")
+        self.assertEqual(current, history)
+        self.assertEqual(g.cli(*command), receipt)
+        self.assertEqual(g.cli("integrity"), checkpoint)
+        self.assertEqual(database(db), rows)
+        s.apply("open", policy=opt.policy(), error="independence_unknown")

@@ -28,7 +28,6 @@ pub(super) fn selection(
     let candidate=db.query_row("SELECT candidate FROM comparisons WHERE id=? AND search=? AND baseline=? AND decision IS NULL",
         params![selection,s.id,s.head],|r|r.get(0)).optional()?.context("comparison_unavailable")?;
     if phase == "confirm" {
-        material::tracked(db)?;
         ensure!(
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM search_trials t JOIN search_events e ON t.outcome=e.id
@@ -121,7 +120,7 @@ fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BT
             "material_limit"
         );
     }
-    let exposure = material::exposure(store, &set)?;
+    let exposure = material::exposure(store, &set, phase == "confirm", None)?;
     if phase == "confirm" || exposure == material::Exposure::Exposed {
         exposure.require_clear()?;
     }
@@ -203,7 +202,7 @@ pub(super) fn reserve(
             reference
         ],
     )?;
-    for member in cases {
+    for member in &cases {
         tx.execute(
             "INSERT INTO trial_members VALUES(?,?,?,?)",
             params![key, member, source, st.policy.reuse],
@@ -220,6 +219,11 @@ pub(super) fn reserve(
     result["installation"] = json!(installation);
     result["population"] = json!(population(first)?);
     result["cases"] = json!(first.plan.tasks.len());
+    if phase == "confirm" {
+        // Bind the successful check to the exact set rechecked at promotion.
+        result["confirmation_exposure"] = json!(material::Exposure::Clear);
+        result["members_sha"] = json!(wire::digest(&cases)?);
+    }
     Ok(result)
 }
 

@@ -428,6 +428,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
     let install = || Installation::load(cli.profile.as_deref().context("supply --profile")?);
     let actor = cli.on_behalf_of.as_deref();
     let store = || Store::catalog(cli.home.as_deref().context("supply --home")?)?.acting(actor);
+    let view_store = || Store::view_store(cli.home.as_deref().context("supply --home")?, actor);
     if actor.is_some()
         && matches!(
             cli.action,
@@ -677,7 +678,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             r.summary(r.verify()?)
         }
         Command::List => {
-            let db = session.open(actor, store)?;
+            let db = session.open(actor, view_store)?;
             db.permit("read", "*")?;
             let rows = db.list()?;
             for row in &rows {
@@ -686,16 +687,18 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                     &db.run_scope(row["run"].as_str().context("bad run")?)?,
                 )?;
             }
-            Ok(json!({"runs":rows}))
+            db.evidence_view("list", "*", json!({"runs":rows}))
         }
         Command::Show { run } => {
-            let db = session.open(actor, store)?;
-            db.permit("read", &db.run_scope(&run)?)?;
-            experiment::query::summary(db, &run)
+            let db = session.open(actor, view_store)?;
+            let target = db.run_scope(&run)?;
+            db.permit("read", &target)?;
+            db.evidence_view("show", &target, experiment::query::summary(db, &run)?)
         }
         Command::Report { run } => {
-            let db = session.open(actor, store)?;
-            db.permit("read", &db.run_scope(&run)?)?;
+            let db = session.open(actor, view_store)?;
+            let target = db.run_scope(&run)?;
+            db.permit("read", &target)?;
             let r = db.load(&run)?;
             let i = install()?;
             ensure!(i.pins == r.definition.pins, "report reader changed");
@@ -704,7 +707,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                 Ok(Output::View(view)) => json!({"available":true,"data":view}),
                 _ => json!({"available":false}),
             };
-            Ok(result)
+            db.evidence_view("report", &target, result)
         }
         Command::AuthorizeRetirement(request) => {
             let db = session.open(actor, || {
@@ -718,7 +721,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             include_protected,
         } => {
             ensure!(include_protected, "export requires --include-protected");
-            let db = session.open(actor, store)?;
+            let db = session.open(actor, view_store)?;
             let target = db.run_scope(&run)?;
             db.permit("read", &target)?;
             db.permit_copy("export", &target, &dir)?;
@@ -727,6 +730,14 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             let r = db.load(&run)?;
             ensure!(!r.verify()?.running(), "operation unresolved");
             preservation::permit_record(db, &r)?;
+            if db.history.actor() != "local" {
+                db.disclose(
+                    "export",
+                    &target,
+                    &digest(&r)?,
+                    &governance::record_pins(&r)?,
+                )?;
+            }
             let mut b = fs::DirBuilder::new();
             b.recursive(false);
             #[cfg(unix)]

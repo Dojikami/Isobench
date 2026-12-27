@@ -114,6 +114,25 @@ struct Summary {
 #[derive(Default)]
 struct Package(BTreeMap<String, Vec<u8>>);
 impl Package {
+    fn visit_material(&self, mut visit: impl FnMut(BTreeSet<String>)) -> Result<()> {
+        let run = &self.0["records/run.jsonl"];
+        let doc: Value = wire::decode(run)?;
+        if doc["schema"] == "record/3" {
+            visit(governance::record_pins(&wire::decode(run)?)?);
+        } else {
+            visit(governance::material_pins(&doc)?);
+        }
+        // Selected measurement cuts can carry additional inputs, outputs,
+        // evaluation reports and batches of JSON observations.
+        for (name, data) in &self.0 {
+            if name == "records/run.jsonl" {
+                continue;
+            }
+            visit(governance::output_pins(data)?);
+        }
+        Ok(())
+    }
+
     fn object(&mut self, bytes: Vec<u8>) -> String {
         let sha = hash(&bytes);
         self.0.entry(format!("objects/{sha}")).or_insert(bytes);
@@ -448,7 +467,7 @@ pub(crate) fn verify_imports(
     s: &Store,
     entries: impl Iterator<Item = Result<Value>>,
 ) -> Result<()> {
-    visit_imports(s, entries, |_, _| Ok(()))
+    visit_imports(s, entries, |_, _| Ok(())).map(drop)
 }
 
 // Reuse the recovery inventory and receipt checks. A summary or an opaque
@@ -456,30 +475,31 @@ pub(crate) fn verify_imports(
 pub(crate) fn inspect_cases(
     s: &Store,
     entries: impl Iterator<Item = Result<Value>>,
-    mut inspect: impl FnMut(Option<&Record>) -> Result<()>,
-) -> Result<()> {
-    visit_imports(s, entries, |info, package| {
-        if info["readable"] == true && info["format"] == "record/3" {
-            inspect(Some(&wire::decode(&package.0["records/run.jsonl"])?))
-        } else {
-            inspect(None)
-        }
-    })
+    mut inspect: impl FnMut(BTreeSet<String>),
+) -> Result<bool> {
+    let mut complete = true;
+    let namespaces = visit_imports(s, entries, |info, package| {
+        complete &= info["readable"] == true && info["format"] == "record/3";
+        // Even a partial package can establish a positive match.
+        inspect(governance::material_pins(info)?);
+        package.visit_material(&mut inspect)?;
+        Ok(())
+    })?;
+    Ok(complete && namespaces == crate::recovery::retained_imports(s.history.guard())?)
 }
 
 fn visit_imports(
     s: &Store,
     entries: impl Iterator<Item = Result<Value>>,
     mut visit: impl FnMut(&Value, &Package) -> Result<()>,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let root = s.root.join("imports");
     let mut namespaces = BTreeSet::new();
     let checkpoint = s.history.status();
     let recipient = checkpoint["installation"]
         .as_str()
         .context("installation")?;
-    for entry in entries {
-        let entry = entry?;
+    let mut inspect = |entry: Value| -> Result<()> {
         let d = &entry["decision"];
         let c = &d["context"];
         if c["schema"] == "import/1" && d["allowed"] == true {
@@ -498,11 +518,19 @@ fn visit_imports(
             )?;
             visit(&info, &package)?;
         }
+        Ok(())
+    };
+    // A damaged namespace must not hide a later positive match. Recovery
+    // still rejects the inventory if any proof or package failed.
+    let mut result = Ok(());
+    for entry in entries {
+        result = result.and(entry.and_then(&mut inspect));
     }
+    result?;
     if !namespaces.is_empty() || root.try_exists()? {
         exact(&root, &namespaces)?;
     }
-    Ok(())
+    Ok(namespaces)
 }
 impl Action {
     pub fn run(self, home: Option<&Path>, actor: Option<&str>) -> Result<Value> {
@@ -516,7 +544,7 @@ impl Action {
             ensure!(actor.is_none(), "local_operator_only");
             return Ok(check(&dir, &expect, &sender, &recipient, false)?.0);
         }
-        let db = Store::for_write(home.context("supply --home")?, false)?.acting(actor)?;
+        let mut db = Store::for_write(home.context("supply --home")?, false)?.acting(actor)?;
         let checkpoint = db.history.status();
         let local = checkpoint["installation"]
             .as_str()
@@ -600,10 +628,30 @@ impl Action {
                         && files.values().map(|f| f.length).sum::<usize>() <= 64 * 1024 * 1024,
                     "package limit"
                 );
+                // Bind the recipient and all selected evidence before writing
+                // any files. The release below still names the resulting cut.
+                let mut members = BTreeSet::new();
+                pkg.visit_material(|pins| members.extend(pins))?;
+                let mut context =
+                    governance::material_context("portable.export", &revision, &members);
+                context["recipient"] = json!(recipient);
+                let tx = db
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                governance::decide(
+                    &tx,
+                    &db.history,
+                    db.history.actor(),
+                    "export",
+                    &scope,
+                    context,
+                )?
+                .require()?;
+                db.history.commit(tx, "material.disclose")?;
                 let manifest = Manifest {
                     schema: "export/1".into(),
                     encoding: "canonical-json/1".into(),
-                    checkpoint: checkpoint.clone(),
+                    checkpoint: db.history.status(),
                     recipient: recipient.clone(),
                     scope: scope.clone(),
                     selection: run,

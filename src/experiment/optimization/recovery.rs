@@ -23,7 +23,7 @@ impl Disclosures {
         let c = &decision["context"];
         match c["schema"].as_str() {
             Some("import/1") => self.imports += 1,
-            Some("material.view/1") => {
+            Some("material.view/1" | "material.view/2") => {
                 ensure!(
                     decision["actor"].is_string()
                         && c["view"].is_string()
@@ -466,6 +466,13 @@ fn material_position(
         .iter()
         .map(|m| field(m, "member").map(str::to_owned))
         .collect::<Result<BTreeSet<_>>>()?;
+    if request["phase"] == "confirm" && crate::storage::disclosure::tracked(db)? {
+        ensure!(
+            result["confirmation_exposure"] == "clear"
+                && result["members_sha"] == wire::digest(&members)?,
+            "invalid confirmation reservation"
+        );
+    }
     let status: String = db.query_row(
         "SELECT CASE WHEN released IS NOT NULL THEN 'released'
         WHEN outcome IS NULL THEN 'reserved' ELSE 'retained' END FROM search_trials WHERE id=?",

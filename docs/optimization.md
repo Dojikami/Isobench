@@ -30,13 +30,14 @@ behalf and complete assessment as the custodian. The agent can replay its
 own resume receipt under its current scoped grant. Keep this executor and
 its service bindings separate from the proposal participant.
 
-Independent confirmation requires a home initialized with disclosure
-tracking (`material.view/1`). Earlier homes cannot establish a complete
-preview history. Preserve those homes and use their original controller
-for historical work. The corrected controller reads old search histories
-and receipts and permits cleanup, but will not reinterpret old comparisons.
-Keep one controller build per home. An unclassified represented catalog
-access leaves independence unknown.
+Independent confirmation requires a home initialized with
+`material.view/2`. Earlier homes, including `material.view/1`, lack complete
+disclosure coverage. A schema upgrade cannot recover what a selector saw.
+Preserve those homes and use their original controller for historical work.
+Keep one controller build per home. The current reader preserves the original
+decision, baseline and command receipt. For an earlier confirmation whose
+independence cannot be verified, `experiment search` shows
+`"historical_independence":"unknown"` beside the original event record.
 
 Use `experiment optimize FILE --command-id ID` for the following JSON
 changes. Choose a fresh 32-character lowercase hexadecimal ID per request.
@@ -232,20 +233,52 @@ canonical task input, ignoring renamed tasks and changed keys. Maintain
 upstream custody for semantically related cases, altered encodings, material
 known outside this installation and earlier disclosures across homes.
 
-Represented catalog inspections, submissions and plan previews require
-the writer to bind a protected access record before returning the view.
-The custodian's own private preparation remains inside the trusted boundary.
-The controller checks ordinary plans, standalone runs, related trials,
-represented disclosures, proposal views and authenticated imports. It
-rechecks confirmation at promotion. Exact JSON copies in strategy settings
-count as disclosure. Ordinary exports remain blocked while confirmation
+### Check prior disclosure
+
+The controller checks the history inside the transaction that reserves a
+confirmation. It binds the case set to that reservation with `members_sha`.
+At promotion it verifies the set and checks the history again, excluding
+the confirmation's own two arms. Both decisions require **Clear**.
+
+| Finding | Meaning and effect |
+| --- | --- |
+| Clear | The history is complete and contains no relevant prior match. A successful reservation records `"confirmation_exposure":"clear"`. Promotion also requires the frozen acceptance criteria. |
+| Exposed | At least one exact match exists, even if another source is incomplete. The command fails with `previously_exposed_material`. Separate prior-use and reuse limits still apply. |
+| Unknown | Coverage is incomplete, for example after a summary import, a missing import or an unclassified represented view. The command fails with `independence_unknown`. A broken integrity checkpoint can stop the command earlier with `outcome_unknown`. |
+
+After a blocked promotion, `promote:false` can retain the baseline and record
+`exposed` or `unknown` in `confirmation_exposure` without accepting the claim.
+Explicitly non-independent validation remains subject to the declared reuse limits.
+
+The case fingerprint is the SHA-256 of the canonical JSON task input.
+The controller compares it with whole values at every depth, including
+objects, arrays, scalars and object keys. A copy inside a list in a model's
+settings counts even when the fields appear in a different order. A
+substring, a paraphrase or a different encoding does not establish a match.
+
+* Private catalog preparation and inspection by the local custodian stay
+  inside the trusted boundary. A represented author knows what they submit,
+  even if a later revision conflict rolls back the batch. A denied read
+  releases no view. A catalog listing discloses its metadata only.
+* Represented catalog reads, plan previews and evidence views use the writer
+  to record the authorized projection before delivery. The protected access
+  record binds the actor, time, revision and fingerprints (`members`) with
+  `possibly_delivered`. It contains no copy of the case. A lost reply or
+  later grant revocation does not undo exposure.
+* The check includes ordinary plans, standalone and experimental runs,
+  other unreleased trials, participant proposals (including rejections),
+  the feedback actually offered, represented receipts and authenticated
+  imports. It checks structured inputs, sealed outputs, reassessments and
+  selected evidence. Output bytes and tool results are also checked as
+  whole UTF-8 text, JSON or JSON Lines.
+  Import receipts, local namespaces and retained recovery records must agree.
+
+Ordinary exports of the confirmation arms remain blocked while confirmation
 is pending. The local custodian can create a [protected retirement
 copy](preservation.md#verify-retirement-of-a-workspace-session) to verify
-a completed workspace guest before disposal. An opaque or summary import
-cannot establish case separation. A known overlap
-or unknown independence blocks promotion with confirmation, and a decision
-to retain can record either finding. Explicit non-independent validation
-remains subject to the declared reuse limits.
+a completed workspace guest before disposal.
+
+### Advance or retain the baseline
 
 The writer conditionally advances the expected head once. On
 `baseline_changed`, inspect the new head, finish any outstanding work and

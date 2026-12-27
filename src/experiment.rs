@@ -235,23 +235,26 @@ impl Cli {
         actor: Option<&str>,
         session: &mut crate::storage::Session,
     ) -> Result<Value> {
-        let query_store = |session: &mut crate::storage::Session,
-                           target: &ExperimentId,
-                           only_open: bool|
-         -> Result<Value> {
-            let store = session.open(actor, || Store::inspect(home))?;
-            store.permit("read", target.as_str())?;
-            query::inspect(store, target, only_open)
+        // A represented evidence projection needs a durable receipt before
+        // delivery. Keep the custodian's monitoring reads on their WAL snapshot.
+        let mut view = |name: &str, target: &str, read: &dyn Fn(&Store) -> Result<Value>| {
+            let s = session.open(actor, || match actor {
+                None | Some("local") => Store::inspect(home),
+                Some(_) => Store::for_write(home, false),
+            })?;
+            s.permit("read", target)?;
+            let value = read(s)?;
+            s.evidence_view(name, target, value)
         };
         let request = match self {
             Self::List => {
-                let store = session.open(actor, || Store::inspect(home))?;
-                store.permit("read", "*")?;
-                let v = query::list(&store.db)?;
-                for row in v["experiments"].as_array().context("invalid list")? {
-                    store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
-                }
-                return Ok(v);
+                return view("experiment.list", "*", &|store| {
+                    let v = query::list(&store.db)?;
+                    for row in v["experiments"].as_array().context("invalid list")? {
+                        store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
+                    }
+                    Ok(v)
+                });
             }
             Self::Replicate {
                 source,
@@ -265,8 +268,9 @@ impl Cli {
                 evaluation_funding,
             },
             Self::Lineage { experiment } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                return replication::lineage(s, &experiment);
+                return view("experiment.lineage", experiment.as_str(), &|s| {
+                    replication::lineage(s, &experiment)
+                });
             }
             Self::Measure { experiment, file } => Action::Measure {
                 experiment,
@@ -297,16 +301,18 @@ impl Cli {
                 detail,
                 replay,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                return analysis::read(s, &experiment, &id, detail, replay, profile);
+                return view("experiment.analysis", experiment.as_str(), &|s| {
+                    analysis::read(s, &experiment, &id, detail, replay, profile)
+                });
             }
             Self::Impact {
                 experiment,
                 kind,
                 reference,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                return analysis::impact(s, &experiment, &kind, &reference);
+                return view("experiment.impact", experiment.as_str(), &|s| {
+                    analysis::impact(s, &experiment, &kind, &reference)
+                });
             }
             Self::Ingest {
                 experiment,
@@ -321,14 +327,14 @@ impl Cli {
                 }
             }
             Self::Measurements { experiment } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::summary(s, &experiment);
+                return view("experiment.measurements", experiment.as_str(), &|s| {
+                    measurement::summary(s, &experiment)
+                });
             }
             Self::Load { experiment } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::schedule(s, &experiment);
+                return view("experiment.load", experiment.as_str(), &|s| {
+                    measurement::schedule(s, &experiment)
+                });
             }
             Self::Range {
                 experiment,
@@ -338,32 +344,36 @@ impl Cli {
                 max_tokens,
                 concurrency,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::range(
-                    s,
-                    &experiment,
-                    &id,
-                    &configuration,
-                    context_tokens,
-                    max_tokens,
-                    concurrency,
-                );
+                return view("experiment.range", experiment.as_str(), &|s| {
+                    measurement::range(
+                        s,
+                        &experiment,
+                        &id,
+                        &configuration,
+                        context_tokens,
+                        max_tokens,
+                        concurrency,
+                    )
+                });
             }
             Self::Measurement {
                 experiment,
                 id,
                 replay,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::read(s, &experiment, &id, replay, profile);
+                return view("experiment.measurement", experiment.as_str(), &|s| {
+                    measurement::read(s, &experiment, &id, replay, profile)
+                });
             }
             Self::Show { experiment } => {
-                return query_store(session, &experiment, false);
+                return view("experiment.show", experiment.as_str(), &|s| {
+                    query::inspect(s, &experiment, false)
+                });
             }
             Self::Obligations { experiment } => {
-                return query_store(session, &experiment, true);
+                return view("experiment.obligations", experiment.as_str(), &|s| {
+                    query::inspect(s, &experiment, true)
+                });
             }
             Self::Start {
                 inputs,
@@ -389,10 +399,10 @@ impl Cli {
                 experiment,
                 evaluation,
             } => {
-                let store = session.open(actor, || Store::inspect(home))?;
-                store.permit("read", experiment.as_str())?;
-                store.permit("evaluate", experiment.as_str())?;
-                return assessment::read(store, &experiment, evaluation.as_str());
+                return view("experiment.evaluation-report", experiment.as_str(), &|s| {
+                    s.permit("evaluate", experiment.as_str())?;
+                    assessment::read(s, &experiment, evaluation.as_str())
+                });
             }
             Self::Reassess {
                 experiment,
@@ -1029,6 +1039,8 @@ pub fn public_error(e: anyhow::Error) -> Value {
         code.as_str(),
         "command_conflict"
             | "plan_changed"
+            | "previously_exposed_material"
+            | "independence_unknown"
             | "experiment_not_active"
             | "required_activity_open"
             | "retry_unavailable"

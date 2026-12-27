@@ -330,10 +330,11 @@ fn decide_with_path(
 pub fn authorize(db: &Connection, h: &History, action: &str, target: &str) -> Result<Decision> {
     // Distinguish metadata/preflight checks from older represented reads
     // that may have delivered unrecorded workload contents.
-    let context = if h.actor() != "local" && matches!(action, "catalog_read" | "catalog_write") {
-        json!({"schema":"catalog.check/1"})
-    } else {
-        Value::Null
+    let context = match (h.actor(), action) {
+        ("local", _) => Value::Null,
+        (_, "catalog_read" | "catalog_write") => json!({"schema":"catalog.check/1"}),
+        (_, "read") => json!({"schema":"evidence.check/1"}),
+        _ => Value::Null,
     };
     decide(db, h, h.actor(), action, target, context)?.require()
 }
@@ -395,11 +396,85 @@ pub(crate) fn search_checks<'a>(
     Ok(())
 }
 
+pub(crate) fn pin(value: &Value) -> Result<String> {
+    Ok(wire::hash(&wire::commands::canonical(value)?))
+}
+
 pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
-    tasks
-        .iter()
-        .map(|t| Ok(wire::hash(&wire::commands::canonical(&t.input)?)))
-        .collect()
+    tasks.iter().map(|t| pin(&t.input)).collect()
+}
+
+// Membership is the whole task input. A disclosed document can contain that
+// input at any depth, including as an object key for a string-valued case.
+pub(crate) fn material_pins(view: &Value) -> Result<BTreeSet<String>> {
+    let mut pending = vec![view];
+    let mut pins = BTreeSet::new();
+    while let Some(v) = pending.pop() {
+        // The canonical domain bounds numbers and nesting. A surrounding
+        // record outside it cannot be a case, but its children still can.
+        if let Ok(digest) = pin(v) {
+            pins.insert(digest);
+        }
+        match v {
+            Value::Array(a) => pending.extend(a),
+            Value::Object(o) => {
+                for k in o.keys() {
+                    pins.insert(pin(&json!(k))?);
+                }
+                pending.extend(o.values());
+            }
+            _ => {}
+        }
+    }
+    Ok(pins)
+}
+
+// Artifact bytes are transported as integer arrays. The corresponding
+// output can also be a whole text value or a structured JSON document.
+pub(crate) fn output_pins(bytes: &[u8]) -> Result<BTreeSet<String>> {
+    let mut pins = BTreeSet::new();
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        pins.insert(pin(&json!(text))?);
+        if let Ok(value) = wire::decode::<Value>(bytes) {
+            pins.extend(material_pins(&value)?);
+        } else if bytes.contains(&b'\n') {
+            // Treat a JSON Lines batch as records only when every line parses.
+            let mut batch = BTreeSet::new();
+            for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                let Ok(value) = wire::decode::<Value>(line) else {
+                    return Ok(pins);
+                };
+                batch.extend(material_pins(&value)?);
+            }
+            pins.extend(batch);
+        }
+    }
+    Ok(pins)
+}
+
+pub(crate) fn record_pins(record: &crate::record::Record) -> Result<BTreeSet<String>> {
+    let mut pins = material_pins(&serde_json::to_value(record)?)?;
+    for event in &record.log {
+        if let crate::record::Event::Seal { submission, .. } = event {
+            for artifact in submission.items.iter().flat_map(|i| &i.artifacts) {
+                pins.extend(output_pins(&artifact.bytes)?);
+            }
+            for observation in &submission.events {
+                if let Some(result) = observation.data["tool_result"].as_str() {
+                    pins.extend(output_pins(result.as_bytes())?);
+                }
+            }
+        }
+    }
+    if let Some(manifest) = crate::preservation::manifest(record)? {
+        pins.extend(material_pins(&manifest)?);
+    }
+    Ok(pins)
+}
+
+pub(crate) fn material_context(view: &str, revision: &str, members: &BTreeSet<String>) -> Value {
+    json!({"schema":"material.view/2","view":view,"revision":revision,
+        "members":members,"disclosure":"possibly_delivered"})
 }
 
 // The checkpoint binds the access proof before a represented view can leave
@@ -408,24 +483,22 @@ pub(crate) fn material_view(
     db: &Connection,
     h: &History,
     view: &str,
+    target: &str,
     revision: &str,
     members: &BTreeSet<String>,
 ) -> Result<()> {
-    let action = if view == "catalog.register" {
-        "catalog_write"
-    } else {
-        "catalog_read"
+    let action = match view {
+        "catalog.register" => "catalog_write",
+        "catalog.inspect" | "catalog.list" | "plan" => "catalog_read",
+        _ => "read",
     };
     decide(
         db,
         h,
         h.actor(),
         action,
-        "*",
-        json!({
-            "schema":"material.view/1","view":view,"revision":revision,
-            "members":members,"disclosure":"possibly_delivered"
-        }),
+        target,
+        material_context(view, revision, members),
     )?
     .require()?;
     Ok(())
@@ -437,6 +510,32 @@ pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub(crate) fn disclose(
+        &mut self,
+        view: &str,
+        target: &str,
+        revision: &str,
+        members: &BTreeSet<String>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        material_view(&tx, &self.history, view, target, revision, members)?;
+        self.history.commit(tx, "material.disclose")
+    }
+
+    pub(crate) fn evidence_view(
+        &mut self,
+        view: &str,
+        target: &str,
+        value: Value,
+    ) -> Result<Value> {
+        if self.history.actor() != "local" {
+            self.disclose(view, target, &pin(&value)?, &material_pins(&value)?)?;
+        }
+        Ok(value)
+    }
+
     pub fn acting(mut self, actor: Option<&str>) -> Result<Self> {
         if let Some(name) = actor {
             self.history.represent(name)?;

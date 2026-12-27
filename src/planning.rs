@@ -427,16 +427,19 @@ pub fn prepare(
             .context("missing home")?
             .permit("catalog_read", "*")?;
     }
+    let submitted = actor
+        .filter(|a| *a != "local")
+        .map(|_| crate::governance::material_pins(&input))
+        .transpose()?;
     let prepared = prepare_input(input, key, home, catalog.as_deref(), install, select)?;
-    if actor.is_some() {
-        let d = &prepared.definition;
-        let mut members = crate::governance::case_pins(&d.plan.tasks)?;
-        if let Some(s) = &d.selection {
-            members.extend(catalog::graph_members(s.definitions())?);
-        }
+    if let Some(mut members) = submitted {
+        members.extend(crate::governance::material_pins(&serde_json::to_value(
+            &prepared.definition,
+        )?)?);
+        members.extend(crate::governance::material_pins(&prepared.preview)?);
         catalog
             .context("missing home")?
-            .disclose("plan", &prepared.fingerprint, &members)?;
+            .disclose("plan", "*", &prepared.fingerprint, &members)?;
     }
     Ok(prepared)
 }

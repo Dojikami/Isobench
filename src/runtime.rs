@@ -538,7 +538,10 @@ pub fn serve(root: &Path) -> Result<()> {
             incoming
         };
         if let Some(job) = job {
-            if !writable && !job.read_only() {
+            // Represented reads publish their disclosure before delivery.
+            let represented =
+                matches!(job.request.cli.on_behalf_of.as_deref(), Some(a) if a != "local");
+            if !writable && (!job.read_only() || represented) {
                 if deferred.is_none() {
                     deferred = Some(job);
                 } else {
