@@ -89,7 +89,7 @@ Preserve the team history alongside any single-run exports.
 | --- | --- |
 | Planned run | One experiment, plan revision, combination and repetition. Excluded rows have no runs. |
 | Run | One actual execution. A retry has a new ID, the same planned run and a predecessor. Execution completion is independent of task verdicts. |
-| Task attempt | The frozen [policy](preservation.md) identifies submission boundaries and optional supervised tool intents. A skip or blocked item cannot establish another attempt. Selection follows verified publication. |
+| Task Attempt | One effort within a Run to achieve a Task's expected outcome. The Workload defines its boundaries. The frozen [policy](preservation.md) identifies submissions and optional supervised tool intents. A skip or blocked item cannot establish another attempt. Selection follows verified publication. |
 | Activity | A required deliverable, funding reference and lifecycle. A workload must publish its submission. Its dependent evaluation must record a checked assessment or a documented evidence gap. |
 | Assignment | The local supervisor's scope for one activity and ownership sequence. Each concurrent assignment has one local supervisor. Ownership transfers are unavailable. |
 | Operation | One role invocation with an initiator, request digest, assignment, execution and reconciliation state, and zero or more task references. A batch call still has one ID. |

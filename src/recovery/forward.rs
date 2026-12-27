@@ -77,8 +77,22 @@ pub(crate) fn retain_import(h: &History, namespace: &str) -> Result<()> {
     )
 }
 
-// An import can outlive both its local files and an earlier database cut.
-pub(crate) fn retained_imports(guard: &Path) -> Result<BTreeSet<String>> {
+// A selection link depends on this import alone. Whole-home recovery below
+// still checks every namespace, including those outside the search.
+pub(crate) fn retained_manifest(h: &History, namespace: &str) -> Result<String> {
+    ensure!(crate::valid_id(namespace), "invalid import namespace");
+    let dir = h.guard().join("forward");
+    preservation::directory(&dir, false)?;
+    let objects: Objects =
+        serde_json::from_slice(&read(&dir.join(format!("import-{namespace}")))?)?;
+    let item = objects
+        .files
+        .get(&format!("imports/{namespace}/export.json"))
+        .context("missing import manifest")?;
+    Ok(item.sha.clone())
+}
+
+fn retained_imports(guard: &Path) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for item in fs::read_dir(guard.join("forward"))? {
         let name = item?.file_name();

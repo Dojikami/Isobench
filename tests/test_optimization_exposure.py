@@ -30,6 +30,7 @@ class Exposure(unittest.TestCase):
         self.addCleanup(self.s.doCleanups)
         self.s.setUp()
         self.g = self.s.g
+        self.source_scores = {}
 
     def register(self, suffix, actor=None):
         definitions = json.loads((gov.EX / "catalog/definitions.json").read_bytes())
@@ -54,7 +55,7 @@ class Exposure(unittest.TestCase):
             self.assertGreater(decision["time"], 0)
             self.assertTrue(decision["allowed"])
             self.assertIsNotNone(entry["transaction"])
-            self.assertEqual(context["schema"], "material.view/2")
+            self.assertEqual(context["schema"], "material.view/3")
             self.assertEqual(context["disclosure"], "possibly_delivered")
             self.assertRegex(context["revision"], "^[0-9a-f]{64}$")
             for member in context["members"]:
@@ -83,10 +84,16 @@ class Exposure(unittest.TestCase):
                               "--sender", issued["sender"], "--expect", issued["manifest_sha"],
                               "--release", issued["release"])
         self.assertFalse(imported["authority"])
+        # Only the aggregate is given to the strategy. Its source is the
+        # original agreed run, identified by the local import receipt.
+        self.source_scores[imported["receipt"]] = sum(v == "pass" for _, v in run["assessment"])
         return imported
 
-    def compare(self):
-        self.s.open()
+    def use_import(self, imported, purpose="selection", **kw):
+        return self.s.apply("result", purpose=purpose, source={"import": imported["receipt"]}, **kw)
+
+    def compare(self, **policy):
+        self.s.open(**policy)
         comp = self.s.freeze()
         val = self.s.score(self.s.trial("validate", comp, "validation"))
         self.assertTrue(val["accepted"])
@@ -99,6 +106,178 @@ class Exposure(unittest.TestCase):
         decision = self.s.decide(comp, val, conf["trial"])
         self.assertTrue(decision["promoted"])
         self.assertEqual(decision["confirmation_exposure"], "clear")
+        return conf
+
+    def ordinary(self, suffix):
+        value = self.g.cli("run", self.g.save(workload(suffix)), "--key", self.g.inputs[2])
+        self.assertEqual(value["stage"], "agreed")
+        self.assertNotIn("confirmation_exposure", value)
+        return value
+
+    def test_unrelated_families_confirm_identical_tasks_and_ignore_unrelated_history(self):
+        # Same database, method, Task inputs, strategy and source strings.
+        # The two families have separate validation ceilings.
+        comp, val = self.compare(reuse=1)
+        self.promote(comp, val, "shared")
+        first = self.s.search
+        self.ordinary("shared")
+        self.import_run("unrelated", summary=True)
+        self.import_run("shared")
+        comp, val = self.compare(reuse=1)
+        self.assertNotEqual(first, self.s.search)
+        self.promote(comp, val, "shared")
+
+    def choose_from_score(self, score):
+        s = self.s
+        offer = s.apply("offer", strategy=dict(name="probe", revision=opt.REV, settings={"passes": score}))
+        self.assertNotIn("forgot my password", json.dumps(offer["input"]))
+        candidate = "nearest" if offer["input"]["strategy"]["settings"]["passes"] == 2 else "common"
+        reply = s.apply("propose", offer=offer["event"], candidate=candidate, reason="Reuse prior score")
+        s.score(s.trial("explore", reply["proposal"], "new exploration"))
+        return s.apply("freeze", candidate=candidate, expected=s.root["baseline"],
+                       reason="Check the selected configuration")["comparison"]
+
+    def test_aggregate_score_guiding_selection_and_isolated_reporting(self):
+        s = self.s
+        comp, val = self.compare()
+        original = self.promote(comp, val, "shared")
+        source = {"trial": original["trial"]}
+        score = original["scores"][0]["metrics"]["passes"]
+        self.assertEqual(score, 2)
+        comp, val = self.compare()
+        report = s.apply("result", purpose="reporting", source=source)
+        self.assertEqual(report["disclosure"], "reporting_only")
+        self.promote(comp, val, "shared")
+
+        s.open()
+        args = dict(purpose="selection", source=source, command="6"*32)
+        linked = s.apply("result", **args)
+        self.assertEqual(s.apply("result", **args), linked)
+        self.assertEqual(linked["recipient"], s.search)
+        self.assertEqual(linked["disclosure"], "possibly_delivered")
+        self.assertTrue(linked["complete"])
+        self.assertNotIn("forgot my password", json.dumps(linked))
+        self.assertNotIn("scores", linked)
+        # A later reporting-only use cannot erase the selection link.
+        s.apply("result", purpose="reporting", source=source)
+        comp = self.choose_from_score(score)
+        val = s.score(s.trial("validate", comp, "other"))["trial"]
+        before = self.g.cli("experiment", "search", s.search)
+        s.trial("confirm", comp, "shared", error="previously_exposed_material")
+        self.assertEqual(self.g.cli("experiment", "search", s.search), before)
+        self.ordinary("shared")
+        s.decide(comp, val, error="acceptance_failed")
+        self.promote(comp, val, "never used")
+
+    def test_fork_retry_and_restoration_keep_family_history(self):
+        s = self.s
+        comp, val = self.compare()
+        conf = s.score(s.trial("confirm", comp, "confirmed"))
+        s.decide(comp, val, conf["trial"], promote=False)
+        branch = s.apply("fork", reason="Revisit after restoration")["search"]
+        s.search = branch
+        comp = s.freeze()
+        val = s.score(s.trial("validate", comp, "second validation"))["trial"]
+        args = backup(self.g.cli, self.g.root / "snapshot")
+        self.g.home.rename(self.g.root / "prior")
+        self.assertFalse(self.g.cli(*review(self.g.cli, args))["dispatch"])
+        before = self.g.cli("experiment", "search", branch)
+        for suffix in ("explore", "validation", "confirmed", "second validation"):
+            for attempt in range(2):
+                with self.subTest(suffix=suffix, attempt=attempt):
+                    s.trial("confirm", comp, suffix, error="previously_exposed_material")
+        self.assertEqual(self.g.cli("experiment", "search", branch), before)
+        self.promote(comp, val, "permitted")
+
+    def test_selector_disclosure_after_reservation_and_reporter_isolation(self):
+        self.g.cli("catalog", "register", self.g.save(model("late")))
+        for actor in ("reader", "reporter"):
+            self.g.actor(actor)
+            self.g.grant(actor, "catalog_read")
+        self.g.cli("catalog", "inspect", "model@1", actor="reporter")
+        comp, val = self.compare(selectors=["reader"])
+        reserved = self.s.trial("confirm", comp, "late")
+        self.assertEqual(reserved["confirmation_exposure"], "clear")
+        conf = self.s.score(reserved)
+        self.g.cli("catalog", "inspect", "model@1", actor="reader")
+        self.check_disclosure("catalog.inspect", "late", count=1)
+        self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
+        retained = self.s.decide(comp, val, conf["trial"], promote=False)
+        self.assertEqual(retained["confirmation_exposure"], "exposed")
+        self.ordinary("late")
+
+    def test_import_score_link_inherited_by_fork_and_preserved_on_restore(self):
+        imported = self.import_run("score")
+        self.s.open()
+        link = self.use_import(imported, command="7"*32)
+        self.assertEqual(link["source_revision"], imported["manifest_sha"])
+        self.assertNotIn("forgot my password", json.dumps(link))
+        self.s.search = self.s.apply("fork", reason="Use only the score")["search"]
+        comp = self.choose_from_score(self.source_scores[imported["receipt"]])
+        val = self.s.score(self.s.trial("validate", comp, "valid"))["trial"]
+        args = backup(self.g.cli, self.g.root / "score-snapshot")
+        self.g.home.rename(self.g.root / "prior")
+        self.assertFalse(self.g.cli(*review(self.g.cli, args))["dispatch"])
+        self.assertEqual(self.g.cli("command", "get", "7"*32)["references"], link)
+        self.s.trial("confirm", comp, "score", error="previously_exposed_material")
+        self.ordinary("score")
+        self.promote(comp, val, "other")
+
+    def test_unknown_source_blocks_confirmation_but_allows_ordinary_evaluation(self):
+        self.s.apply("open", policy=opt.policy(selectors=["absent"]), error="invalid_selector")
+        self.g.actor("reader")
+        comp, val = self.compare(selectors=["reader"])
+        args = dict(source={"untraced": "9"*64}, purpose="selection")
+        self.s.apply("result", **args, actor="reader", error="role_denied")
+        link = self.s.apply("result", **args)
+        self.assertFalse(link["complete"])
+        self.s.trial("confirm", comp, "gap", error="independence_unknown")
+        self.s.decide(comp, val, error="acceptance_failed")
+        self.g.cli("run", self.g.save(workload("gap")), "--key", self.g.inputs[2],
+                   actor="reader", error="grant_denied")
+        self.ordinary("gap")
+
+    def test_reporting_source_subsequently_guides_selection(self):
+        run = self.ordinary("bridge")
+        self.g.actor("reader")
+        self.g.grant("reader", "read", run["run"])
+        self.g.cli("report", run["run"], actor="reader")
+        audit = self.g.cli("governance", "audit", "--actor", "reader")["access"]
+        receipt = next(row["digest"] for row in audit
+                       if (row["record"]["decision"].get("context") or {}).get("view") == "report")
+        comp, val = self.compare()
+        self.s.apply("result", purpose="reporting", source={"run": run["run"]})
+        conf = self.s.score(self.s.trial("confirm", comp, "bridge"))
+        self.s.apply("result", purpose="selection", source={"view": receipt})
+        self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
+        self.s.decide(comp, val, conf["trial"], promote=False)
+        comp, _ = self.compare()
+        self.s.apply("result", purpose="selection", source={"run": run["run"]})
+        self.s.trial("confirm", comp, "bridge", error="previously_exposed_material")
+
+    def test_ordinary_selector_submission_and_authorized_result_access_are_separate(self):
+        self.g.actor("reader")
+        self.g.grant("reader", "start")
+        comp, _ = self.compare(selectors=["reader"])
+        started = self.g.cli("experiment", "start", self.g.save(workload("submitted")),
+                             "--key", self.g.inputs[2], actor="reader")["references"]
+        self.g.cli("experiment", "show", started["experiment"], actor="reader", error="grant_denied")
+        self.s.trial("confirm", comp, "submitted", error="previously_exposed_material")
+        self.check_disclosure("start.input", "submitted")
+
+    def test_unrelated_family_cannot_claim_permission_from_selector_declaration(self):
+        self.g.actor("reader")
+        comp, val = self.compare(selectors=["reader"])
+        reserved = self.s.trial("confirm", comp, "concurrent")
+        self.g.cli("experiment", "show", reserved["experiment"], actor="reader", error="protected_search")
+        first, root = self.s.search, self.s.root
+        other_comp, other_val = self.compare()
+        self.promote(other_comp, other_val, "concurrent")
+        self.s.search, self.s.root = first, root
+        scored = self.s.score(reserved)
+        result = self.s.decide(comp, val, scored["trial"])
+        self.assertTrue(result["promoted"])
+        self.assertEqual(result["confirmation_exposure"], "clear")
 
     def test_nested_model_inspection_before_reservation(self):
         self.g.cli("catalog", "register", self.g.save(model("nested")))
@@ -106,7 +285,7 @@ class Exposure(unittest.TestCase):
         self.g.grant("reader", "catalog_read")
         view = self.g.cli("catalog", "inspect", "model@1", actor="reader")
         self.assertIn("forgot my password nested", json.dumps(view))
-        comp, val = self.compare()
+        comp, val = self.compare(selectors=["reader"])
         before = self.g.cli("experiment", "search", self.s.search)
         self.s.trial("confirm", comp, "nested", command="a"*32, error="previously_exposed_material")
         self.g.cli("command", "get", "a"*32, error="receipt_missing")
@@ -128,7 +307,7 @@ class Exposure(unittest.TestCase):
         self.g.cli("catalog", "inspect", "model@1", actor="reader", error="grant_denied")
         self.g.grant("reader", "catalog_read")
         self.g.cli("catalog", "list", actor="reader")
-        comp, val = self.compare()
+        comp, val = self.compare(selectors=["reader"])
         self.promote(comp, val, "private")
 
     def test_nested_model_import_after_reservation(self):
@@ -136,9 +315,9 @@ class Exposure(unittest.TestCase):
         reservation = self.s.trial("confirm", comp, "late-model")
         self.assertEqual(reservation["confirmation_exposure"], "clear")
         conf = self.s.score(reservation)
-        self.import_run("late-model", nested=True)
+        self.use_import(self.import_run("late-model", nested=True))
         # A separate gap must not hide a known match.
-        self.import_run("other", summary=True)
+        self.use_import(self.import_run("other", summary=True))
         before = self.g.cli("experiment", "search", self.s.search)
         self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
         self.assertEqual(self.g.cli("experiment", "search", self.s.search), before)
@@ -153,7 +332,7 @@ class Exposure(unittest.TestCase):
         view = self.g.cli("catalog", "inspect", name, actor="reader")
         self.assertIn("pre-disclosed", json.dumps(view))
         self.g.revoke(grant)
-        comp, val = self.compare()
+        comp, val = self.compare(selectors=["reader"])
         self.s.trial("confirm", comp, "pre-disclosed", error="previously_exposed_material")
         proof = self.check_disclosure("catalog.inspect", "pre-disclosed")
         moved = proof.rename(self.g.root / "missing")
@@ -168,7 +347,7 @@ class Exposure(unittest.TestCase):
         self.g.cli("catalog", "register", self.g.save(model("submitted-model")), actor="reader")
         self.g.cli("catalog", "register", self.g.save(model("conflict")), actor="reader",
                    error="immutable revision conflict")
-        comp, _ = self.compare()
+        comp, _ = self.compare(selectors=["reader"])
         self.s.trial("confirm", comp, "submitted", error="previously_exposed_material")
         self.s.trial("confirm", comp, "submitted-model", error="previously_exposed_material")
         self.s.trial("confirm", comp, "conflict", error="previously_exposed_material")
@@ -186,15 +365,14 @@ class Exposure(unittest.TestCase):
         cut = backup(self.g.cli, self.g.root / "snapshot")
         self.g.home.rename(self.g.root / "original")
         self.assertFalse(self.g.cli(*review(self.g.cli, cut))["dispatch"])
-        self.s.open(independent=False)
-        comp = self.s.freeze()
+        comp, _ = self.compare(selectors=["reader"])
         mixed = workload("new")
         mixed["tasks"][0] = dict(workload("inspected")["tasks"][0], id="renamed")
-        self.s.apply("trial", phase="validate", selection=comp, source="alias",
+        self.s.apply("trial", phase="confirm", selection=comp, source="alias",
                      input=mixed, key={"renamed": "billing", "second": "billing"},
                      error="previously_exposed_material")
         self.check_disclosure("catalog.inspect", "inspected")
-        self.s.score(self.s.trial("validate", comp, "fresh"))
+        self.s.score(self.s.trial("confirm", comp, "fresh"))
 
     def test_resolved_and_direct_previews_exclude_equivalent_cases(self):
         self.register("resolved")
@@ -203,7 +381,7 @@ class Exposure(unittest.TestCase):
         for doc in [gov.EX / "catalog/preview.json", self.g.save(workload("direct"))]:
             preview = self.g.cli("plan", doc, "--key", self.g.inputs[2], actor="reader")
             self.assertEqual(preview["tasks"], 2)
-        comp, val = self.compare()
+        comp, val = self.compare(selectors=["reader"])
         for suffix in ["resolved", "direct"]:
             with self.subTest(suffix=suffix):
                 self.s.trial("confirm", comp, suffix, error="previously_exposed_material")
@@ -214,29 +392,36 @@ class Exposure(unittest.TestCase):
         name = self.register("private")
         self.g.actor("reader")
         self.g.cli("catalog", "inspect", name, actor="reader", error="grant_denied")
-        comp, val = self.compare()
+        comp, val = self.compare(selectors=["reader"])
         self.promote(comp, val, "private")
 
     def test_direct_preview_requires_current_authority(self):
         self.g.actor("reader")
         self.g.cli("plan", *self.g.inputs, actor="reader", error="grant_denied")
         self.g.grant("reader", "catalog_read")
-        self.s.open()
-        self.g.cli("plan", *self.g.inputs, actor="reader", error="protected_search")
+        self.s.open(selectors=["reader"])
+        self.g.cli("plan", *self.g.inputs, actor="reader")
+        self.g.policy("catalog_read", "deny", actor="reader")
+        self.g.cli("plan", *self.g.inputs, actor="reader", error="policy_denied")
 
     def test_previously_executed_import_excludes_confirmation(self):
         imported = self.import_run("imported")
         comp, val = self.compare()
+        self.use_import(imported)
         path = self.g.home / "imports" / imported["namespace"]
         missing = path.rename(self.g.root / "missing")
         self.s.trial("confirm", comp, "fresh", error="independence_unknown")
-        # The independent recovery inventory still attests to the import
-        # even when both the package and its local receipt are missing.
+        # The search still names the receipt even when both copies are missing.
         proof = self.g.guard / "access" / (imported["receipt"] + ".json")
         moved = proof.rename(self.g.root / "unavailable")
         self.s.trial("confirm", comp, "fresh", error="independence_unknown")
         moved.rename(proof)
         missing.rename(path)
+        inventory = self.g.guard / "forward" / ("import-" + imported["namespace"])
+        saved = inventory.rename(self.g.root / "held")
+        self.s.trial("confirm", comp, "fresh", error="independence_unknown")
+        self.s.trial("confirm", comp, "imported", error="previously_exposed_material")
+        saved.rename(inventory)
         self.s.trial("confirm", comp, "imported", error="previously_exposed_material")
         self.promote(comp, val, "fresh")
 
@@ -260,17 +445,25 @@ class Exposure(unittest.TestCase):
         data = json.dumps(report["view"]["data"], sort_keys=True, separators=(",", ":")).encode()
         self.assertIn(hashlib.sha256(data).hexdigest(), context["members"])
         self.assertNotIn("forgot my password", json.dumps(audit))
-        comp, _ = self.compare()
+        comp, _ = self.compare(selectors=["reader"])
+        self.s.trial("confirm", comp, "ordinary", error="previously_exposed_material")
+        self.g.grant("reader", "export", run["run"])
+        self.g.cli("export", run["run"], self.g.root / "output", "--include-protected", actor="reader")
         self.s.trial("confirm", comp, "output", error="previously_exposed_material")
 
     def test_completed_decision_is_not_reinterpreted(self):
-        comp, val = self.compare()
+        self.g.actor("reader")
+        self.g.grant("reader", "catalog_read")
+        self.g.cli("catalog", "register", self.g.save(model("then-private")))
+        comp, val = self.compare(selectors=["reader"])
         conf = self.s.score(self.s.trial("confirm", comp, "then-private"))
         args = (comp, val, conf["trial"])
         decision = self.s.decide(*args, command="d"*32)
         self.assertTrue(decision["promoted"])
         self.assertEqual(decision["confirmation_exposure"], "clear")
         before = self.g.cli("experiment", "search", self.s.search)
+        self.g.cli("catalog", "inspect", "model@1", actor="reader")
+        self.check_disclosure("catalog.inspect", "then-private", count=1)
         self.import_run("then-private", nested=True)
         self.assertEqual(self.s.decide(*args, command="d"*32), decision)
         self.assertEqual(self.g.cli("command", "get", "d"*32)["references"], decision)
@@ -280,7 +473,7 @@ class Exposure(unittest.TestCase):
         comp, val = self.compare()
         conf = self.s.score(self.s.trial("confirm", comp, "late"))
         self.assertTrue(conf["accepted"])
-        self.import_run("late")
+        self.use_import(self.import_run("late"))
         self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
         retained = self.s.decide(comp, val, conf["trial"], promote=False)
         self.assertFalse(retained["accepted"])
@@ -293,7 +486,7 @@ class Exposure(unittest.TestCase):
         reservation = self.s.trial("confirm", comp, "private")
         self.assertEqual(reservation["confirmation_exposure"], "clear")
         conf = self.s.score(reservation)
-        self.import_run("unknown", summary=True)
+        self.use_import(self.import_run("unknown", summary=True))
         self.s.decide(comp, val, conf["trial"], error="independence_unknown")
         result = self.s.decide(comp, val, conf["trial"], promote=False)
         self.assertFalse(result["accepted"])
@@ -301,8 +494,9 @@ class Exposure(unittest.TestCase):
         self.assertEqual(result["confirmation_exposure"], "unknown")
 
     def test_opaque_membership_allows_only_declared_non_independent_validation(self):
-        self.import_run("unknown", summary=True)
+        imported = self.import_run("unknown", summary=True)
         comp, val = self.compare()
+        self.use_import(imported)
         self.s.trial("confirm", comp, "private", error="independence_unknown")
         self.assertEqual(self.framed_confirmation(comp, "private")["code"], "independence_unknown")
         self.s.decide(comp, val, promote=False)

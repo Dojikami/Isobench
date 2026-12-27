@@ -219,25 +219,18 @@ fn resolve(
     if !eligible(db, s.actor, s.action)? {
         return Ok(Some("role_denied"));
     }
-    // A trial executor receives work through the supervisor. Its exact grants
-    // never authorize inspection of trial answers, records or catalog entries.
+    // Protect the trial itself. A grant for ordinary work or the catalog
+    // confers no authority to read a trial arm or its answers.
     let mut trial_execution = false;
-    if s.actor != local {
-        if matches!(s.action, "catalog_read" | "catalog_write" | "start")
-            && db.query_row("SELECT EXISTS(SELECT 1 FROM searches)", [], |r| r.get(0))?
-        {
+    if s.actor != local && s.target != "*" && protected_trial(db, s.target)? {
+        trial_execution = matches!(s.action, "resume" | "execute")
+            && db.query_row(
+                "SELECT kind='agent' FROM actors WHERE id=?",
+                [s.actor],
+                |r| r.get(0),
+            )?;
+        if !trial_execution {
             return Ok(Some("protected_search"));
-        }
-        if s.target != "*" && protected_trial(db, s.target)? {
-            trial_execution = matches!(s.action, "resume" | "execute")
-                && db.query_row(
-                    "SELECT kind='agent' FROM actors WHERE id=?",
-                    [s.actor],
-                    |r| r.get(0),
-                )?;
-            if !trial_execution {
-                return Ok(Some("protected_search"));
-            }
         }
     }
     let mut stmt=db.prepare_cached("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
@@ -404,14 +397,14 @@ pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
     tasks.iter().map(|t| pin(&t.input)).collect()
 }
 
-// Membership is the whole task input. A disclosed document can contain that
-// input at any depth, including as an object key for a string-valued case.
+// A disclosed document can contain a whole Task input at any depth,
+// including an object key when the Task input is a string.
 pub(crate) fn material_pins(view: &Value) -> Result<BTreeSet<String>> {
     let mut pending = vec![view];
     let mut pins = BTreeSet::new();
     while let Some(v) = pending.pop() {
         // The canonical domain bounds numbers and nesting. A surrounding
-        // record outside it cannot be a case, but its children still can.
+        // record outside it cannot be a Task input, but its children still can.
         if let Ok(digest) = pin(v) {
             pins.insert(digest);
         }
@@ -473,8 +466,26 @@ pub(crate) fn record_pins(record: &crate::record::Record) -> Result<BTreeSet<Str
 }
 
 pub(crate) fn material_context(view: &str, revision: &str, members: &BTreeSet<String>) -> Value {
-    json!({"schema":"material.view/2","view":view,"revision":revision,
+    json!({"schema":"material.view/3","view":view,"revision":revision,
         "members":members,"disclosure":"possibly_delivered"})
+}
+
+// Record what a represented caller supplied separately from the resolved
+// plan. A start grant does not authorize a read of the resulting experiment.
+pub(crate) fn authorize_start(
+    db: &Connection,
+    h: &History,
+    view: &str,
+    revision: &str,
+    input: &impl Serialize,
+) -> Result<()> {
+    if h.actor() == "local" {
+        authorize(db, h, "start", "*")?;
+    } else {
+        let members = material_pins(&serde_json::to_value(input)?)?;
+        material_view(db, h, view, "*", revision, &members)?;
+    }
+    Ok(())
 }
 
 // The checkpoint binds the access proof before a represented view can leave
@@ -488,6 +499,7 @@ pub(crate) fn material_view(
     members: &BTreeSet<String>,
 ) -> Result<()> {
     let action = match view {
+        "start.input" | "start.plan" => "start",
         "catalog.register" => "catalog_write",
         "catalog.inspect" | "catalog.list" | "plan" => "catalog_read",
         _ => "read",
@@ -531,7 +543,9 @@ impl Store {
         value: Value,
     ) -> Result<Value> {
         if self.history.actor() != "local" {
-            self.disclose(view, target, &pin(&value)?, &material_pins(&value)?)?;
+            let mut members = material_pins(&value)?;
+            self.add_view_cases(view, target, &value, &mut members)?;
+            self.disclose(view, target, &pin(&value)?, &members)?;
         }
         Ok(value)
     }

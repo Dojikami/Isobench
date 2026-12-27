@@ -1,5 +1,5 @@
-//! Exact input membership across the installation. The private operator may
-//! prepare cases, but represented views and strategy deliveries are exposure.
+//! Exact input membership within a search family. The private operator may
+//! prepare Tasks. Check actual selector views and strategy deliveries.
 use super::*;
 use crate::storage::disclosure::{self, Material};
 use std::collections::BTreeSet;
@@ -27,7 +27,7 @@ pub(super) fn tracked(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-// Only task inputs belong to the trial. Disclosures cover a wider set.
+// Only Task inputs belong to the trial. Disclosures cover a wider set.
 pub(super) fn definition(d: &Definition) -> Result<BTreeSet<String>> {
     let mut set = governance::case_pins(&d.plan.tasks)?;
     if let Some(s) = &d.selection {
@@ -36,12 +36,7 @@ pub(super) fn definition(d: &Definition) -> Result<BTreeSet<String>> {
     Ok(set)
 }
 
-pub(super) fn guard_reserved(db: &Connection, set: &BTreeSet<String>) -> Result<()> {
-    ensure!(!disclosure::reserved(db, set)?, "reserved_material");
-    Ok(())
-}
-
-fn access(decision: &Value, set: &BTreeSet<String>) -> Exposure {
+pub(super) fn access(decision: &Value, set: &BTreeSet<String>) -> Exposure {
     let c = &decision["context"];
     if decision["allowed"] == false {
         return Exposure::Clear;
@@ -49,11 +44,8 @@ fn access(decision: &Value, set: &BTreeSet<String>) -> Exposure {
     if decision["allowed"] != true || !decision["action"].is_string() {
         return Exposure::Unknown;
     }
-    if decision["actor"] == "local" && decision["action"] != "export" {
-        return Exposure::Clear;
-    }
     match c["schema"].as_str() {
-        Some("material.view/1" | "material.view/2") => {
+        Some("material.view/1" | "material.view/2" | "material.view/3") => {
             let Some(members) = c["members"].as_array() else {
                 return Exposure::Unknown;
             };
@@ -63,7 +55,7 @@ fn access(decision: &Value, set: &BTreeSet<String>) -> Exposure {
             {
                 return Exposure::Exposed;
             }
-            if c["schema"] != "material.view/2"
+            if c["schema"] != "material.view/3"
                 || !decision["actor"].as_str().is_some_and(wire::id)
                 || !decision["time"].is_i64()
                 || !c["view"].as_str().is_some_and(wire::id)
@@ -95,11 +87,11 @@ fn access(decision: &Value, set: &BTreeSet<String>) -> Exposure {
     Exposure::Clear
 }
 
-fn prior_pins(store: &Store, item: Material) -> Result<BTreeSet<String>> {
-    match item {
+fn prior_pins(store: &Store, family: &str, item: Material) -> Result<(BTreeSet<String>, bool)> {
+    let pins = match item {
         Material::Document(bytes) => governance::material_pins(&wire::decode(&bytes)?),
         Material::Run(id) => governance::record_pins(&store.load(&id)?),
-        Material::Review(id) => governance::record_pins(&store.load_review(&id)?),
+        Material::ResultUse(bytes) => return reuse::selected(store, family, &bytes),
         Material::Offer(bytes) => {
             let event: Value = wire::decode(&bytes)?;
             let result = &event["result"];
@@ -124,23 +116,31 @@ fn prior_pins(store: &Store, item: Material) -> Result<BTreeSet<String>> {
             // A rejected nomination still came from a participant.
             governance::material_pins(proposal)
         }
-    }
+    }?;
+    Ok((pins, true))
 }
 
-// The writer lock spans the scan and the reservation or head update. A
-// positive match takes precedence over a gap elsewhere in the inventory.
+// Check one immutable family and the actual participants in its selection.
+// The writer lock spans this scan and the reservation or conditional head update.
 pub(super) fn exposure(
     store: &Store,
+    family: &str,
+    selectors: &[String],
     set: &BTreeSet<String>,
-    confirmation: bool,
     current: Option<&str>,
 ) -> Result<Exposure> {
+    if disclosure::used(&store.db, family, set, current)? {
+        return Ok(Exposure::Exposed);
+    }
     let mut complete = disclosure::tracked(&store.db)?;
     let mut exposed = false;
-    store.visit_material(confirmation, current, |item| {
+    store.visit_material(family, selectors, current, |item| {
         if !exposed {
-            match prior_pins(store, item) {
-                Ok(pins) => exposed = !pins.is_disjoint(set),
+            match prior_pins(store, family, item) {
+                Ok((pins, known)) => {
+                    exposed = !pins.is_disjoint(set);
+                    complete &= known;
+                }
                 Err(_) => complete = false,
             }
         }
@@ -150,37 +150,40 @@ pub(super) fn exposure(
         return Ok(Exposure::Exposed);
     }
 
-    // Possible deliveries and import receipts can outlive a database cut.
-    let Ok(ids) = store.history.access_ids() else {
-        return Ok(Exposure::Unknown);
-    };
-    let entries = ids.into_iter().map(|key| {
-        let entry = store.history.read_access(&key)?;
-        match access(&entry["decision"], set) {
-            Exposure::Exposed => exposed = true,
-            Exposure::Unknown => complete = false,
-            Exposure::Clear => (),
+    // Include deliveries before opening the family and before revocation.
+    // An isolated report cannot cancel an actual delivery to a selector.
+    if !selectors.is_empty() {
+        let Ok(ids) = store.history.access_ids() else {
+            return Ok(Exposure::Unknown);
+        };
+        for key in ids {
+            let Ok(entry) = store.history.read_access(&key) else {
+                complete = false;
+                continue;
+            };
+            let decision = &entry["decision"];
+            let Some(actor) = decision["actor"].as_str() else {
+                complete = false;
+                continue;
+            };
+            if selectors.iter().any(|id| id == actor) {
+                match access(decision, set) {
+                    Exposure::Exposed => return Ok(Exposure::Exposed),
+                    Exposure::Unknown => complete = false,
+                    Exposure::Clear => (),
+                }
+            }
         }
-        Ok(entry)
-    });
-    let mut imported = false;
-    let imports = crate::portable::inspect_cases(store, entries, |pins| {
-        imported |= !pins.is_disjoint(set);
-    });
-    Ok(if exposed || imported {
-        Exposure::Exposed
-    } else if complete && matches!(imports, Ok(true)) {
+    }
+    Ok(if complete {
         Exposure::Clear
     } else {
         Exposure::Unknown
     })
 }
 
-pub(super) fn recheck(store: &Store, trial: &str) -> Result<Exposure> {
-    let (set, other) = disclosure::confirmation(&store.db, trial)?;
-    if other {
-        return Ok(Exposure::Exposed);
-    }
+pub(super) fn recheck(store: &Store, s: &Search, trial: &str) -> Result<Exposure> {
+    let set = disclosure::members(&store.db, trial)?;
     let reservation = event(&store.db, trial)?;
     let result = &reservation["result"];
     if set.is_empty()
@@ -190,7 +193,7 @@ pub(super) fn recheck(store: &Store, trial: &str) -> Result<Exposure> {
     {
         return Ok(Exposure::Unknown);
     }
-    exposure(store, &set, true, Some(trial))
+    exposure(store, &s.family, &s.policy.selectors, &set, Some(trial))
 }
 
 #[cfg(test)]
@@ -242,13 +245,22 @@ mod tests {
         legacy["context"]["schema"] = json!("material.view/1");
         legacy["context"]["members"] = json!([]);
         store.history.access(&legacy)?;
-        assert_eq!(exposure(&store, &set, true, None)?, Exposure::Unknown);
+        assert_eq!(
+            exposure(&store, "root", &["reader".into()], &set, None)?,
+            Exposure::Unknown
+        );
         decision["allowed"] = json!(false);
         store.history.access(&decision)?;
-        assert_eq!(exposure(&store, &set, true, None)?, Exposure::Unknown);
+        assert_eq!(
+            exposure(&store, "root", &["reader".into()], &set, None)?,
+            Exposure::Unknown
+        );
         decision["allowed"] = json!(true);
         store.history.access(&decision)?;
-        assert_eq!(exposure(&store, &set, true, None)?, Exposure::Exposed);
+        assert_eq!(
+            exposure(&store, "root", &["reader".into()], &set, None)?,
+            Exposure::Exposed
+        );
         Ok(())
     }
 
@@ -261,11 +273,11 @@ mod tests {
             "feedback":[{"metrics":feedback}]});
         let offer = json!({"result":{"input":input,"view_revision":pin(&input)?,
             "recipient":input["strategy"],"disclosure":"possibly_delivered"}});
-        let seen = prior_pins(&store, Material::Offer(canonical(&offer)?))?;
+        let (seen, _) = prior_pins(&store, "root", Material::Offer(canonical(&offer)?))?;
         assert!(seen.contains(&pin(&feedback)?));
         let reply = json!({"request":{"schema":"search.propose/1","candidate":"outside",
             "reason":"exact phrase"},"result":{"accepted":false}});
-        let seen = prior_pins(&store, Material::Proposal(canonical(&reply)?))?;
+        let (seen, _) = prior_pins(&store, "root", Material::Proposal(canonical(&reply)?))?;
         assert!(seen.contains(&pin(&json!("exact phrase"))?));
         assert!(!seen.contains(&pin(&json!("phrase"))?));
         Ok(())

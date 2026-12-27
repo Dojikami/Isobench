@@ -23,7 +23,7 @@ impl Disclosures {
         let c = &decision["context"];
         match c["schema"].as_str() {
             Some("import/1") => self.imports += 1,
-            Some("material.view/1" | "material.view/2") => {
+            Some("material.view/1" | "material.view/2" | "material.view/3") => {
                 ensure!(
                     decision["actor"].is_string()
                         && c["view"].is_string()
@@ -215,6 +215,9 @@ impl Positions {
             match kind.as_str() {
                 "search.open/1" => advance = Some(json!(state.policy.baseline)),
                 "search.fork/1" => (),
+                "search.result/1" => {
+                    reuse::verify_link(request, result, family)?;
+                }
                 "search.offer/1" => {
                     let input = &result["input"];
                     ensure!(

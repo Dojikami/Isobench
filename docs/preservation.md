@@ -168,9 +168,10 @@ from the one bound at dispatch. Resume with the original installation.
 
 ### Verify retirement of a workspace session
 
-During an undecided optimization confirmation, ordinary exports are
-blocked. Scoring still requires verified retirement of each workspace
-guest. For a completed, published session, the local custodian runs
+While an optimization confirmation is pending, the controller blocks
+ordinary exports of its two trial arms. Scoring still requires verified
+retirement of each workspace guest. For a completed, published session,
+the local custodian runs
 `authorize-retirement RUN --instance-sha SHA --export DIR` with the
 protected sibling directory named `retirement-RUN` (replace RUN with the
 run ID). The controller creates and verifies that copy under the existing

@@ -16,6 +16,7 @@ use wire::digest;
 
 pub(crate) mod disclosure;
 pub(crate) mod locks;
+mod view;
 pub(crate) use locks::{Live, RecoveryLocks, home_path};
 
 const SCHEMA: i64 = 2100;
@@ -808,7 +809,6 @@ impl Store {
     ) -> Result<()> {
         ensure!(record.verify()? == Stage::Pending, "expected pending work");
         let sha = if self.run_scope(&record.run)? == record.run {
-            crate::experiment::optimization::unreserved(&self.db, &record.definition)?;
             evidence::save(&self.path(&record.run, 0), record)?
         } else {
             ensure!(
@@ -827,7 +827,13 @@ impl Store {
             params![record.run, sha],
         )?;
         if let Some(sha) = command_sha {
-            crate::governance::authorize(&tx, &self.history, "start", "*")?;
+            crate::governance::authorize_start(
+                &tx,
+                &self.history,
+                "start.plan",
+                &record.fingerprint,
+                &record.definition,
+            )?;
             let result = serde_json::json!({"schema":"receipt/1","command_id":record.command,"fingerprint":sha,"references":{"run":record.run}});
             tx.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?)",

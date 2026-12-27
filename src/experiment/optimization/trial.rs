@@ -88,7 +88,7 @@ fn check_population(frozen: &Value, d: &Definition, phase: &str) -> Result<()> {
     Ok(())
 }
 
-// Membership follows the case content, independently of task names, source
+// Membership follows the Task input, independently of Task names, source
 // aliases, copies, subsets and the search that reserved the first use.
 fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BTreeSet<String>> {
     let db = &store.db;
@@ -100,29 +100,21 @@ fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BT
     // An unrelated workload carried in a dependency closure must not be
     // silently exposed as part of an otherwise disjoint trial.
     ensure!(material::definition(d)? == set, "additional_trial_material");
-    if phase == "explore" {
-        unreserved(db, d)?;
-        return Ok(set);
-    }
-    for m in &set {
-        let (count,limit,busy,exposed):(u32,Option<u32>,bool,bool)=db.query_row(
-            "SELECT count(*),min(m.ceiling),count(*) FILTER(WHERE t.outcome IS NULL)>0,
-             count(*) FILTER(WHERE t.phase<>'validate' OR EXISTS(
-               SELECT 1 FROM search_events WHERE id=t.outcome AND kind='search.abandon/1'))>0
-             FROM trial_members m JOIN search_trials t ON m.trial=t.id WHERE m.member=? AND t.released IS NULL",
-             [m],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-        ensure!(
-            !busy && !exposed && (phase != "confirm" || count == 0),
-            "material_not_independent"
-        );
-        ensure!(
-            count < limit.unwrap_or(s.policy.reuse).min(s.policy.reuse),
-            "material_limit"
-        );
-    }
-    let exposure = material::exposure(store, &set, phase == "confirm", None)?;
-    if phase == "confirm" || exposure == material::Exposure::Exposed {
-        exposure.require_clear()?;
+    let family = &s.family;
+    match phase {
+        "explore" => crate::storage::disclosure::guard_reserved(
+            db,
+            family,
+            &governance::material_pins(&serde_json::to_value(d)?)?,
+            false,
+        )?,
+        "validate" => {
+            crate::storage::disclosure::check_validation(db, family, &set, s.policy.reuse)?
+        }
+        "confirm" => {
+            material::exposure(store, family, &s.policy.selectors, &set, None)?.require_clear()?
+        }
+        _ => bail!("invalid_phase"),
     }
     Ok(set)
 }

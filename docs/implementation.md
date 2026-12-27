@@ -691,7 +691,8 @@ External strategies receive filtered data and propose settings.
 During protected confirmation, scoring waits for release and release
 requires verified retirement. The [local custodian](preservation.md#verify-retirement-of-a-workspace-session)
 can create and verify one protected copy for a completed, published
-workspace session bound to the guest. Ordinary export remains blocked.
+workspace session bound to the guest. Ordinary export of the pending
+confirmation arms remains blocked.
 Reauthorization checks the original copy. Preserve partial or damaged
 copies for review and keep all confirmation evidence away from proposers.
 
@@ -709,6 +710,22 @@ Review [the deployment procedure](qualification.md) before relying on
 another configuration. Keep all earlier holds and unresolved effects
 under their original release rules.
 
+## Independent confirmation within a search family
+
+The controller checks prior Task use across branches of the same search
+family. A row in `trial_members` links a Task input fingerprint to one
+trial, even when both configurations run the Task. The frozen policy
+names the represented selectors. The controller checks their recorded
+disclosures and follows [Result references](optimization.md#record-earlier-results)
+to the Tasks behind earlier scores. Each check runs in the SQLite
+transaction that reserves a confirmation or promotes the winner.
+
+The [regression tests](../tests/test_optimization_exposure.py) use
+synthetic Tasks to separate ordinary Evaluation, Result access and independent
+confirmation. The M21 operational evidence above retains its original
+scope. The [current rules](optimization.md#check-prior-disclosure) require
+their own qualification.
+
 ## What was checked
 
 | Scope | Evidence | Remaining limit |
@@ -717,7 +734,7 @@ under their original release rules.
 | Command and storage | Canonical ordering and numeric bounds, bad frames, duplicate delivery without bindings, conflict, foreign key rollback, lock substitution, snapshot readback, missing checkpoint, failed checkpoint publication and altered rows | Local effective account only. Independent administration of checkpoint storage depends on deployment permissions. |
 | Experiment | Six planned repetitions, stop between phases, publication conflict, lost evidence, interrupted assignment, retry lineage, findings, cancellation and late charge reporting | One writer, no automatic billing or general remote recovery |
 | [Analysis](analysis.md) | Paired loopback backends, numeric controls, incomplete populations, [held-out assessment](independence.md), correction impact, revocation, loss and replay | Bounded local comparisons, observed ranges only. No automatic causal attribution or baseline promotion |
-| [Optimization](optimization.md) | Data-only strategy proposals, shared funding and overlapping-case checks, paired validation and confirmation, conditional baseline promotion and reversal | One trusted custodian and writer in a private home. Confirmation checks recorded case separation. Independent evaluators and statistical generalization require separate evidence. |
+| [Optimization](optimization.md) | Data-only strategy proposals, shared funding and checks for overlapping Tasks, paired validation and confirmation, conditional baseline promotion and reversal | One trusted custodian and writer in a private home. Confirmation checks recorded Task use and disclosure. Independent evaluators and statistical generalization require separate evidence. |
 | [Replication](replication.md) | Frozen definitions, matrix lineage, fresh admission and accounting, replay and drift refusal | Same installation and exact bindings. The operator verifies external conditions |
 | [Inference and hardware](load.md) | [Streaming and journal reconstruction](../tests/test_streaming.py), [bounded request scheduling, clock mismatch, window rollover, range refusal, portable cuts and restoration](../tests/test_load.py) | Direct text only. Exact observed settings and peak overlap. Shared host memory only. Engine counters need separate coverage. No device, energy or cross-host clock guarantees. |
 | [Observation ingestion and measurement](measurement.md) | Stream registration, delayed and contradictory input, essential failures during preparation and execution, qualification renewal, mixed verdicts, interrupted publication, clock continuity, fractional arithmetic, retry and reassessment selection, separate Wasm reduction | Local represented collectors and bounded snapshots. Source accuracy and independent review require evidence from the operator. No general device qualification or cross-clock timing. |

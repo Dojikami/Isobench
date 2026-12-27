@@ -242,7 +242,7 @@ of its application-level result.
   the submitted query with the key. The independent Python audit checks
   journal responses, actions, submission and that calculation without
   executing SQL. Acceptance on unseen data requires a separate evaluator
-  using the sealed bytes, protected cases and a fresh environment. Keep
+  using the sealed bytes, protected evaluation data and a fresh environment. Keep
   that report linked to the run, source hash and seal. The controller
   records neither deployment qualification nor implementation independence
   from a passing development test.

@@ -4,6 +4,7 @@ mod funding;
 mod material;
 mod policy;
 pub(crate) mod recovery;
+mod reuse;
 mod trial;
 use super::*;
 use crate::governance::pin;
@@ -20,6 +21,12 @@ enum Change {
     Open { policy: Policy },
     #[serde(rename = "search.fork/1")]
     Fork { search: String, reason: String },
+    #[serde(rename = "search.result/1")]
+    UseResult {
+        search: String,
+        purpose: reuse::Purpose,
+        source: reuse::Source,
+    },
     #[serde(rename = "search.offer/1")]
     Offer { search: String, strategy: Strategy },
     #[serde(rename = "search.propose/1")]
@@ -92,6 +99,7 @@ impl Change {
         match self {
             Self::Open { .. } => id(),
             Self::Fork { search, .. }
+            | Self::UseResult { search, .. }
             | Self::Offer { search, .. }
             | Self::Propose { search, .. }
             | Self::Trial { search, .. }
@@ -284,11 +292,13 @@ pub(super) fn apply(
     let key = id();
     if let Change::Open { policy } = &change {
         policy.validate()?;
+        crate::storage::disclosure::check_selectors(tx, &policy.selectors)?;
         if policy.independent {
             material::tracked(tx)?;
         }
         doc["policy"]["semantics"] = json!(policy::SEMANTICS);
         doc["policy"]["allocation"] = json!(policy::ALLOCATION);
+        doc["policy"]["selectors"] = json!(policy.selectors);
         let raw = canonical(&doc["policy"])?;
         let head = id();
         tx.execute(
@@ -347,6 +357,9 @@ pub(super) fn apply(
             )?;
             json!({"parent":st.id,"from_event":prior,"baseline":st.head,"rule":st.rule})
         }
+        Change::UseResult {
+            source, purpose, ..
+        } => reuse::record(s, &st.family, source, purpose)?,
         Change::Offer { strategy, .. } => policy::offer(s, &st, &key, strategy)?,
         Change::Propose {
             offer,
@@ -473,7 +486,7 @@ pub(super) fn apply(
                 trial::eligible(s, &st, &comparison, &validation, confirmation.as_deref())?;
             let exposure = confirmation
                 .as_deref()
-                .map(|id| material::recheck(s, id))
+                .map(|id| material::recheck(s, &st, id))
                 .transpose()?;
             if let Some(status) = &exposure {
                 if promote {
@@ -559,9 +572,6 @@ pub(super) fn apply(
     Ok(result)
 }
 
-pub(crate) fn unreserved(db: &Connection, d: &Definition) -> Result<()> {
-    material::guard_reserved(db, &governance::material_pins(&serde_json::to_value(d)?)?)
-}
 pub(super) fn ordinary(db: &Connection, e: &str) -> Result<()> {
     ensure!(
         !db.query_row(

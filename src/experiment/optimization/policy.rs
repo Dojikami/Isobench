@@ -56,6 +56,9 @@ pub(super) struct Policy {
     pub reuse: u32,
     feedback: String,
     pub independent: bool,
+    // The family records who can influence its choices. This grants no access.
+    #[serde(default)]
+    pub selectors: Vec<String>,
     #[serde(default)]
     pub resources: BTreeMap<String, i64>,
 }
@@ -258,7 +261,7 @@ pub(super) fn offer(store: &Store, s: &Search, key: &str, strategy: Strategy) ->
         "objectives":s.policy.objectives,"space":s.policy.space.keys().collect::<Vec<_>>(),
         "baseline":s.baseline,"revision":s.head,"remaining":budget,"feedback":visible});
     let members = governance::material_pins(&input)?;
-    material::guard_reserved(db, &members)?;
+    crate::storage::disclosure::guard_reserved(db, &s.family, &members, true)?;
     // The operator's private receipt links the visible head and scheduling
     // to the family history at this cut, including failed decisions on forks.
     let (head, previous): (String,Option<String>) = db.query_row(

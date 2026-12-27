@@ -25,6 +25,16 @@ use wire::commands::{
 fn fresh<T: TryFrom<String, Error = &'static str>>() -> T {
     T::try_from(id()).expect("random ID")
 }
+
+pub(crate) fn case_pins(
+    db: &Connection,
+    experiment: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let id = experiment.parse().map_err(anyhow::Error::msg)?;
+    let d = execution::frozen(db, &id)?;
+    crate::governance::case_pins(&d.plan.tasks)
+}
+
 #[derive(clap::Subcommand, serde::Serialize, serde::Deserialize)]
 pub enum Cli {
     /// Freeze all included coordinates and create pending work. No dispatch.
@@ -628,7 +638,17 @@ fn accept(
         | Action::Settle { experiment, .. }
         | Action::Reconcile { experiment, .. } => ("account", experiment.as_str()),
     };
-    store.permit(action, scope)?;
+    if matches!(cmd.request, Action::Start { .. }) {
+        crate::governance::authorize_start(
+            &store.db,
+            &store.history,
+            "start.input",
+            sha,
+            &cmd.request,
+        )?;
+    } else {
+        store.permit(action, scope)?;
+    }
     let mut cancellation = Vec::new();
     let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
@@ -770,7 +790,17 @@ fn accept(
         receipt(&tx, &store.history, &cmd.command_id, Some(sha))?.is_none(),
         "concurrent_delivery"
     );
-    crate::governance::authorize(&tx, &store.history, action, scope)?;
+    if let Some(p) = &prepared {
+        crate::governance::authorize_start(
+            &tx,
+            &store.history,
+            "start.plan",
+            &p.fingerprint,
+            &p.definition,
+        )?;
+    } else {
+        crate::governance::authorize(&tx, &store.history, action, scope)?;
+    }
     if let Action::Replicate { source, .. } = &cmd.request {
         replication::authorize(&tx, &store.history, source)?;
         if prepared
@@ -785,9 +815,6 @@ fn accept(
     }
     for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event, None)?;
-    }
-    if let Some(p) = &prepared {
-        optimization::unreserved(&tx, &p.definition)?;
     }
     if let Action::Retry { experiment, .. } | Action::Reassess { experiment, .. } = &cmd.request {
         optimization::ordinary(&tx, experiment.as_str())?;
@@ -1190,6 +1217,31 @@ pub(crate) mod tests {
         };
         store.create(&r).unwrap();
         (temp, store, e, r)
+    }
+    #[test]
+    fn result_views_trace_cases_without_indexing_the_private_plan() -> Result<()> {
+        let case = json!({"prompt":{"x":"private text"}});
+        let (_dir, store, e, r) = with_tasks(vec![wire::Task {
+            id: "first".into(),
+            input: case.clone(),
+            needs: vec![],
+            outputs: vec!["answer".into()],
+        }]);
+        let summary = json!({"run":r.run,"score":1});
+        let mut members = crate::governance::material_pins(&summary)?;
+        let visible = members.clone();
+        store.add_view_cases("experiment.list", "*", &summary, &mut members)?;
+        assert_eq!(members, visible);
+        let mut expected = visible;
+        expected.insert(crate::governance::pin(&case)?);
+        store.add_view_cases("show", e.as_str(), &summary, &mut members)?;
+        assert_eq!(members, expected);
+        assert!(
+            store
+                .add_view_cases("show", &r.run, &summary, &mut members)
+                .is_err()
+        );
+        Ok(())
     }
     #[test]
     fn revocation_rechecks_an_issued_assignment_without_claiming_a_stop() {

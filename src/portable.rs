@@ -461,76 +461,64 @@ fn finish_import(
     Ok(result)
 }
 
-// Import receipts are deliberately outside the operational database. Match
-// both directions, including receipts issued after an older recovery cut.
+// Import receipts are outside SQLite. Recovery checks the whole inventory.
+// A selection decision checks only the authenticated receipt it references.
+fn imported(s: &Store, c: &Value) -> Result<(Value, Package)> {
+    let checkpoint = s.history.status();
+    let namespace = c["namespace"].as_str().context("namespace")?;
+    let (info, package, _) = check(
+        &s.root.join("imports").join(namespace),
+        c["manifest_sha"].as_str().context("manifest")?,
+        c["sender"].as_str().context("sender")?,
+        checkpoint["installation"]
+            .as_str()
+            .context("installation")?,
+        true,
+    )?;
+    Ok((info, package))
+}
+
 pub(crate) fn verify_imports(
     s: &Store,
     entries: impl Iterator<Item = Result<Value>>,
 ) -> Result<()> {
-    visit_imports(s, entries, |_, _| Ok(())).map(drop)
-}
-
-// Reuse the recovery inventory and receipt checks. A summary or an opaque
-// import carries no trustworthy list of the originally executed cases.
-pub(crate) fn inspect_cases(
-    s: &Store,
-    entries: impl Iterator<Item = Result<Value>>,
-    mut inspect: impl FnMut(BTreeSet<String>),
-) -> Result<bool> {
-    let mut complete = true;
-    let namespaces = visit_imports(s, entries, |info, package| {
-        complete &= info["readable"] == true && info["format"] == "record/3";
-        // Even a partial package can establish a positive match.
-        inspect(governance::material_pins(info)?);
-        package.visit_material(&mut inspect)?;
-        Ok(())
-    })?;
-    Ok(complete && namespaces == crate::recovery::retained_imports(s.history.guard())?)
-}
-
-fn visit_imports(
-    s: &Store,
-    entries: impl Iterator<Item = Result<Value>>,
-    mut visit: impl FnMut(&Value, &Package) -> Result<()>,
-) -> Result<BTreeSet<String>> {
     let root = s.root.join("imports");
     let mut namespaces = BTreeSet::new();
-    let checkpoint = s.history.status();
-    let recipient = checkpoint["installation"]
-        .as_str()
-        .context("installation")?;
-    let mut inspect = |entry: Value| -> Result<()> {
+    for entry in entries {
+        let entry = entry?;
         let d = &entry["decision"];
-        let c = &d["context"];
-        if c["schema"] == "import/1" && d["allowed"] == true {
-            import_context(&entry)?;
+        if d["context"]["schema"] == "import/1" && d["allowed"] == true {
+            let c = import_context(&entry)?;
             let name = c["namespace"].as_str().context("namespace")?;
             ensure!(
                 namespaces.insert(name.to_owned()),
                 "duplicate import receipt"
             );
-            let (info, package, _) = check(
-                &root.join(name),
-                c["manifest_sha"].as_str().context("manifest")?,
-                c["sender"].as_str().context("sender")?,
-                recipient,
-                true,
-            )?;
-            visit(&info, &package)?;
+            imported(s, c)?;
         }
-        Ok(())
-    };
-    // A damaged namespace must not hide a later positive match. Recovery
-    // still rejects the inventory if any proof or package failed.
-    let mut result = Ok(());
-    for entry in entries {
-        result = result.and(entry.and_then(&mut inspect));
     }
-    result?;
     if !namespaces.is_empty() || root.try_exists()? {
         exact(&root, &namespaces)?;
     }
-    Ok(namespaces)
+    Ok(())
+}
+
+pub(crate) fn result_material(
+    s: &Store,
+    receipt: &str,
+) -> Result<(String, BTreeSet<String>, bool)> {
+    let entry = s.history.read_access(receipt)?;
+    let c = import_context(&entry)?;
+    let (info, package) = imported(s, c)?;
+    let mut pins = governance::material_pins(&info)?;
+    package.visit_material(|p| pins.extend(p))?;
+    let manifest = c["manifest_sha"].as_str().context("manifest")?;
+    let namespace = c["namespace"].as_str().context("namespace")?;
+    let complete = info["readable"] == true
+        && info["format"] == "record/3"
+        && crate::recovery::retained_manifest(&s.history, namespace)
+            .is_ok_and(|retained| retained == manifest);
+    Ok((manifest.to_owned(), pins, complete))
 }
 impl Action {
     pub fn run(self, home: Option<&Path>, actor: Option<&str>) -> Result<Value> {
@@ -630,7 +618,9 @@ impl Action {
                 );
                 // Bind the recipient and all selected evidence before writing
                 // any files. The release below still names the resulting cut.
-                let mut members = BTreeSet::new();
+                // Even a stage-only export has a known population at its
+                // origin. Never add those fingerprints to the package.
+                let mut members = governance::case_pins(&r.definition.plan.tasks)?;
                 pkg.visit_material(|pins| members.extend(pins))?;
                 let mut context =
                     governance::material_context("portable.export", &revision, &members);

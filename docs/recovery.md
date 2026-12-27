@@ -50,6 +50,13 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
   commands, grants, profiles, spending capacity or operational records.
   Failed copies are restricted, even if some files were published.
 
+If an imported Result will guide an optimization search, [record its
+use](optimization.md#record-earlier-results) with the receiving
+installation's `receipt`. An aggregate can link to the original Tasks
+even when the selector sees only the score. A summary that cannot identify
+the Tasks leaves independence unknown. A private import or a report kept
+separate from selection has no effect on an unrelated search.
+
 ### Complete an interrupted import
 
 Retain the source package, release receipt and access to the same trusted
@@ -250,16 +257,21 @@ whether a guest, provider call or pending delivery has ceased.
 For [optimization](optimization.md), compare `positions.optimization` across
 the exact cut and a replay to the same head. Backup, rehearsal and repair
 check branch predecessors, command receipts, baseline revisions and heads,
-paired evidence links, arm funding and case membership. Inspect each
+paired evidence links, arm funding and Task membership. Inspect each
 family's remaining budget, commitments and unresolved amounts alongside
 the operation holds. `open_proposals` includes unanswered offers and accepted
 nominations without trials. Check the branch stop and current head before
 acting on either. Review open comparisons, both arms of each pending pair
 and the retained or released material. Disclosure counts and a digest bind
-the proposal views, catalog and preview disclosures, unclassified catalog
-access and import receipts without returning protected cases or feedback.
-Recovery preserves the original decisions. It cannot certify independence,
-settle external effects or grant fresh execution authority.
+the proposal views, recorded disclosures, unclassified catalog access and
+import receipts without returning protected Task inputs or feedback.
+
+Recovery checks the entire installation and preserves earlier decisions.
+Review the family's selectors and recorded result sources before resuming
+work. The [confirmation checks](optimization.md#check-prior-disclosure)
+consider only relevant uses and disclosures, including those before the
+search opened. Recovery alone cannot certify independence, settle external
+effects or grant fresh execution authority.
 
 For an incremental image keep a separate `integrity --snapshot BASE`,
 its independently recorded SHA-256 and the earlier verified set. Append

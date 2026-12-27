@@ -583,24 +583,27 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
                 Value::Null
             };
             let input: Value = wire::decode(&evidence::bytes(&inputs.file)?)?;
-            let sha = hash(&wire::commands::canonical(
-                &json!({"schema":"run.start/1","command_id":command,
-                "actor":actor,"input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps}),
-            )?);
-            let replay = |db: &Store| -> Result<Option<Value>> {
+            let request = json!({"schema":"run.start/1","command_id":command,
+                "actor":actor,"input":input,"key":key,"combination":combination,"repetition":repetition,"expect":expect,"steps":steps});
+            let sha = hash(&wire::commands::canonical(&request)?);
+            let replay = |db: &mut Store| -> Result<Option<Value>> {
                 let cmd = command.parse().map_err(anyhow::Error::msg)?;
                 if let Some(v) = experiment::receipt(&db.db, &db.history, &cmd, Some(&sha))? {
                     let run = v["references"]["run"]
                         .as_str()
                         .context("command_conflict")?;
                     let r = db.load(run)?;
-                    return Ok(Some(r.summary(r.verify()?)?));
+                    return Ok(Some(db.evidence_view(
+                        "run",
+                        run,
+                        r.summary(r.verify()?)?,
+                    )?));
                 }
                 Ok(None)
             };
             let home = cli.home.as_deref().context("supply --home")?;
             let existing = if home.join("controller.sqlite").try_exists()? {
-                let db = session.open(actor, store)?;
+                let db = session.open(actor, view_store)?;
                 if let Some(v) = replay(db)? {
                     return Ok(v);
                 }
@@ -637,7 +640,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             if let Some(v) = replay(db)? {
                 return Ok(v);
             }
-            db.permit("start", "*")?;
+            governance::authorize_start(&db.db, &db.history, "start.input", &sha, &request)?;
             if definition.selection.is_some() {
                 db.permit("catalog_read", "*")?;
             }
@@ -652,7 +655,14 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             };
             db.permit("read", &r.run)?;
             db.create_with_receipt(&r, Some(&sha))?;
-            runtime::offline(drive(&std::cell::RefCell::new(db), r, &install, steps))
+            let run = r.run.clone();
+            let summary = runtime::offline(drive(
+                &std::cell::RefCell::new(&mut *db),
+                r,
+                &install,
+                steps,
+            ))?;
+            db.evidence_view("run", &run, summary)
         }
         Command::Resume { run, steps } => {
             let db = session.open(actor, || {
@@ -662,7 +672,13 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             db.permit("read", &db.run_scope(&run)?)?;
             experiment::execution::standalone(&db.db, &run)?;
             let r = db.load(&run)?;
-            runtime::offline(drive(&std::cell::RefCell::new(db), r, &install()?, steps))
+            let summary = runtime::offline(drive(
+                &std::cell::RefCell::new(&mut *db),
+                r,
+                &install()?,
+                steps,
+            ))?;
+            db.evidence_view("resume", &run, summary)
         }
         Command::Cancel { run } => {
             let db = session.open(actor, || {
@@ -675,7 +691,7 @@ fn execute(cli: Cli, session: &mut storage::Session<'_>) -> Result<Value> {
             db.recover(&mut r)?;
             ensure!(r.verify()?.next().is_some(), "no pending action");
             db.advance(&mut r, Event::Cancelled)?;
-            r.summary(r.verify()?)
+            db.evidence_view("cancel", &run, r.summary(r.verify()?)?)
         }
         Command::List => {
             let db = session.open(actor, view_store)?;

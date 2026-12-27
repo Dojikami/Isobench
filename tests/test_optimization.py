@@ -85,7 +85,7 @@ class Search(unittest.TestCase):
         val = self.score(self.trial("validate", comp, "validation"))
         self.assertTrue(val["accepted"])
         self.decide(comp, val["trial"], error="acceptance_failed")
-        self.trial("confirm", comp, "validation", error="material_not_independent")
+        self.trial("confirm", comp, "validation", error="previously_exposed_material")
         conf = self.score(self.trial("confirm", comp, "confirmation"))
         self.assertTrue(conf["accepted"])
         args = (comp, val["trial"], conf["trial"])
@@ -126,13 +126,15 @@ class Search(unittest.TestCase):
         self.apply("reverse", expected=self.root["baseline"], restore=self.root["baseline"],
                    actor="strategy", reason="forbidden", error="role_denied")
         self.apply("propose", offer=offer, candidate="nearest", reason="new attempt")
-        self.trial("explore", offer, "hidden-evaluation", error="reserved_material")
+        self.trial("explore", offer, "hidden-evaluation")
         self.apply("propose", offer=offer, candidate="nearest", reason="replay", error="proposal_closed")
-        # Duplicating just one task under a new name does not bypass the boundary.
+        # An ordinary Evaluation can reuse the Task without reading the trial.
         alt = json.loads(json.dumps(PLAN))
         alt["tasks"][0]["input"]["text"] += " hidden-evaluation"
         alt["tasks"][0]["id"] = "renamed"
-        self.g.cli("experiment", "start", self.g.save(alt), error="reserved_material")
+        key = self.g.root / "renamed-key.json"
+        key.write_text(json.dumps({"renamed": "access", "second": "billing"}))
+        self.g.cli("experiment", "start", self.g.save(alt), "--key", key)
 
     def test_broad_grants_cannot_disclose_trial_material(self):
         self.g.actor("reader")
@@ -153,10 +155,11 @@ class Search(unittest.TestCase):
                     self.g.cli(*args, actor="reader", error="protected_search")
             self.assertFalse(dest.exists())
             self.g.cli("show", run)
-        for args in [("list",), ("experiment", "list"), ("catalog", "list"),
-                     ("catalog", "inspect", "secret@1"), ("experiment", "start", *self.g.inputs)]:
+        for args in [("list",), ("experiment", "list")]:
             with self.subTest(route=args[:2]):
                 self.g.cli(*args, actor="reader", error="protected_search")
+        self.g.cli("catalog", "list", actor="reader")
+        self.g.cli("experiment", "start", *self.g.inputs, actor="reader")
         self.g.cli("integrity")
 
     def test_forks_share_funding_and_rejections_count(self):
@@ -224,8 +227,7 @@ class Search(unittest.TestCase):
         self.g.cli("run", self.g.save(plan), "--key", self.g.inputs[2])
         self.open(independent=False, feedback="verdict", reuse=1)
         comp = self.freeze()
-        self.trial("validate", comp, "prior", error="previously_exposed_material")
-        t = self.trial("validate", comp, "held")
+        t = self.trial("validate", comp, "prior")
         self.score(t)
         self.decide(comp, t["trial"], promote=False)
         view = self.offer("hits")["input"]
@@ -237,7 +239,7 @@ class Search(unittest.TestCase):
         self.score(self.trial("explore", p["proposal"], "explore"))
         comp = self.apply("freeze", candidate="nearest", expected=self.root["baseline"],
                           reason="repeat under the same rule")["comparison"]
-        self.trial("validate", comp, "held", error="material_limit")
+        self.trial("validate", comp, "prior", error="material_limit")
 
 
 class ProtectedAgent(AgentFixture):
