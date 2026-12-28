@@ -377,7 +377,7 @@ pub(super) fn summary(s: &Store, e: &ExperimentId, detail: bool) -> Result<Value
              ON b.experiment=s.experiment AND b.source=s.id
            WHERE s.experiment=? GROUP BY s.rowid ORDER BY s.rowid"
     } else {
-        "SELECT id,collector,previous FROM observation_sources WHERE experiment=? ORDER BY rowid"
+        "SELECT id,collector FROM observation_sources WHERE experiment=? ORDER BY rowid"
     })?;
     for row in &mut sources {
         let src = stream::source(&s.db, key, row["id"].as_str().context("bad source")?)?;
@@ -385,8 +385,7 @@ pub(super) fn summary(s: &Store, e: &ExperimentId, detail: bool) -> Result<Value
         if detail {
             row["coverage"] = stream::coverage(&s.db, key, &src.id)?;
         } else if let Some(registration) = row["registration"].as_object_mut() {
-            // The inventory lists the predecessor without distinguishing
-            // a routine continuation from a broken collection window.
+            // Keep predecessor links and break reasons in the detailed view.
             for field in ["previous", "continues", "break_reason"] {
                 registration.remove(field);
             }

@@ -94,6 +94,7 @@ history. This administrative inventory leaves independent confirmation
 eligibility unchanged.
 
 Add `--detail` to check observation coverage before computing a measurement.
+Only the detailed view shows each source's predecessor (`sources[].previous`).
 It also shows batch counts, retained bytes, preparation time, current storage
 use and collection failures. A newly registered source with no activity
 reveals no Result. Once collection records observations, gaps, a closure
