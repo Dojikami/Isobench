@@ -1,6 +1,7 @@
 """Windows job boundary and per-invocation authorization on reused pipes."""
 import json
 import os
+import sys
 import unittest
 
 from test_workspace import FIXTURE, WorkspaceFixture, frames
@@ -15,6 +16,34 @@ class TransportScope(AgentFixture):
             self.cli("plan", self.example / "preview.json", "--key", self.example / "key.json",
                      error="run transport requires")
         self.assertFalse(self.server.paths)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux platform restriction")
+class LinuxWorkspaceTransport(WorkspaceFixture):
+    def test_disposable_session_rejects_windows_only_transport_before_launch(self):
+        markers = {service: self.root / f"{service}-launched" for service in ("tool", "inference")}
+        for service, marker in markers.items():
+            args = self.binding[service]["args"]
+            args[3] = f"from pathlib import Path; Path({str(marker)!r}).touch(); " + args[3]
+
+        self.launch()
+        error = "run transport requires a Windows-supervised disposable session"
+        for service in markers:
+            with self.subTest(service=service):
+                adapter = dict(self.binding[service], run_transport=True)
+                self.profile.write_text(json.dumps(dict(self.binding, **{service: adapter})))
+                self.cli("plan", self.input, "--key", self.example / "key.json", error=error)
+                self.cli(*self.run_agent, error=error)
+                self.assertFalse(self.directory.parent.exists())
+                self.assertFalse(any(marker.exists() for marker in markers.values()))
+                self.assertEqual(self.show()["operations"], [])
+                self.assertEqual(self.server.paths, [])
+
+        # Confirm that the same bound session launches when transport is disabled.
+        self.profile.write_text(json.dumps(self.binding))
+        self.cli(*self.run_agent)
+        self.assertTrue(all(marker.exists() for marker in markers.values()))
+        self.assertEqual((self.directory / "report.txt").read_bytes(), b"latest=51\n")
 
 
 @unittest.skipUnless(os.name == "nt", "Windows job containment")

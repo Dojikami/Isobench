@@ -1,10 +1,13 @@
 """Controlled fault scenarios. Timing output describes this run only."""
 import json
 import os
+import select
+import signal
 import sqlite3
 import time
 import unittest
 
+import test_delegation
 from test_adapters import idle_exit
 from test_agent import AgentFixture
 from test_inference import ServiceFixture
@@ -388,3 +391,221 @@ subprocess.Popen([sys.executable,"-I","-B","-c",
         self.assertEqual(self.show()["tool_budget"]["committed"], 1)
         self.assertFalse(self.server.requests)
         self.cli("integrity")
+
+
+WORKER_LEVELS = ("worker", "child", "grandchild")
+
+
+class WorkerIdentity:
+    """Observe a fixture process through its original operating-system identity."""
+
+    def __init__(self, pid):
+        if os.name == "nt":
+            import _winapi
+            process_terminate = 1  # Only used to clean up a surviving fixture.
+            self.handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE | process_terminate, False, pid)
+        else:
+            self.handle = os.pidfd_open(pid)
+            self.poll = select.poll()
+            self.poll.register(self.handle, select.POLLIN)
+
+    def exited(self):
+        if os.name == "nt":
+            import _winapi
+            return _winapi.WaitForSingleObject(self.handle, 0) == _winapi.WAIT_OBJECT_0
+        return bool(self.poll.poll(0))
+
+    def terminate(self):
+        if self.exited():
+            return
+        if os.name == "nt":
+            import _winapi
+            try:
+                _winapi.TerminateProcess(self.handle, 1)
+            except OSError:
+                if not self.exited():
+                    raise
+        else:
+            try:
+                signal.pidfd_send_signal(self.handle, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def close(self):
+        try:
+            self.terminate()
+        finally:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CloseHandle(self.handle)
+            else:
+                os.close(self.handle)
+
+
+class WorkerTermination(Resident, AgentFixture):
+    def start_tree(self, expiring):
+        script = self.root / "worker_tree.py"
+        script.write_text("""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1])
+level = int(sys.argv[2])
+if level == 0:
+    sys.stdin.buffer.read()
+if level < 2:
+    subprocess.Popen([sys.executable, "-I", "-B", __file__, str(root), str(level + 1)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+pending = root / f"pending-{level}"
+pending.write_text(str(os.getpid()))
+pending.replace(root / f"worker-{level}")
+time.sleep(10)
+""")
+        args = self.binding["tool"]["args"]
+        args[-1:] = [str(script), str(self.root), "0"]
+        self.binding["tool"]["dependencies"].append(str(script))
+        if expiring:
+            # Use the real activation protocol. Hold the synthetic tree for
+            # the supervisor so the adapter's conservative relative timer
+            # cannot stop it just before the wall-clock grant expiry.
+            adapter = self.root / "held_tool.py"
+            adapter.write_text("""
+import runpy
+import subprocess
+import sys
+
+tool = runpy.run_path(sys.argv[1])
+
+def hold(command, body, _root, _deadline):
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as worker:
+        worker.communicate(body, timeout=8)
+    raise RuntimeError("synthetic worker completed before supervisor teardown")
+
+tool["handle"].__globals__["execute"] = hold
+tool["run"](*sys.argv[2:])
+""")
+            args.insert(2, str(adapter))
+            self.binding["tool"]["dependencies"].append(str(adapter))
+        # The fixture call timeout must not win the race with grant expiry.
+        self.binding["tool"]["timeout_ms"] = 8000
+        self.start()
+        expiry = None
+        if expiring:
+            grant = test_delegation.Delegated.grant(self, "tool")
+            test_delegation.Delegated.apply(self, schema="grant.revoke/1", grant=grant["grant"],
+                            revision=grant["revision"])
+            expiry = int(time.time()) + 5
+            test_delegation.Delegated.apply(self, schema="grant.issue/1", subject="coder", action="tool",
+                            target="development-db", expires=expiry)
+        client = self.background(*self.run_agent)
+        deadline = time.monotonic() + 7
+        identities = {}
+        pids = set()
+        while len(identities) < 3:
+            self.assertLess(time.monotonic(), deadline, "worker tree did not start")
+            self.assertIsNone(client.poll())
+            for level in range(3):
+                marker = self.root / f"worker-{level}"
+                if level in identities or not marker.is_file():
+                    continue
+                pid = int(marker.read_text())
+                self.assertGreater(pid, 1)
+                self.assertNotIn(pid, pids)
+                pids.add(pid)
+                identity = WorkerIdentity(pid)
+                identities[level] = identity
+                self.addCleanup(identity.close)
+                self.assertFalse(identity.exited())
+            if len(identities) < 3:
+                time.sleep(.005)
+        ordered = [identities[level] for level in range(3)]
+        self.assertFalse(any(process.exited() for process in ordered))
+        return client, expiry, ordered
+
+    def observe_termination(self, case, start, limit, processes):
+        elapsed = [None] * len(processes)
+        deadline = start + limit
+        while time.monotonic() <= deadline:
+            for index, process in enumerate(processes):
+                if elapsed[index] is None and process.exited():
+                    elapsed[index] = (time.monotonic() - start) * 1000
+            if all(value is not None for value in elapsed):
+                break
+            time.sleep(.005)
+        times = [round(value, 1) if value is not None else None for value in elapsed]
+        print(f"MEASURE {case} worker/child/grandchild {times} ms limit={limit * 1000:.0f} ms")
+        for name, value in zip(WORKER_LEVELS, elapsed):
+            self.assertIsNotNone(value, name)
+            self.assertLessEqual(value, limit * 1000, name)
+
+    def test_cancel_stops_worker_tree(self):
+        client, _, processes = self.start_tree(expiring=False)
+        start = time.monotonic()
+        cancel = self.background("experiment", "cancel", self.e)
+        self.observe_termination("cancellation", start, 2.5, processes)
+        self.assertEqual(cancel.wait(5), 0, cancel.stderr.read())
+        self.assertEqual(client.wait(5), 0, client.stderr.read())
+
+    def observe_grant_expiry(self, expiry, processes):
+        start = time.monotonic() + (expiry - time.time())
+        self.assertGreater(start, time.monotonic())
+        while True:
+            sampled = time.monotonic()
+            for name, process in zip(WORKER_LEVELS, processes):
+                self.assertFalse(process.exited(), f"{name} exited before expiry liveness was confirmed")
+            if sampled >= start:
+                break
+            time.sleep(min(.005, max(0, start - time.monotonic())))
+        self.observe_termination("grant expiry", start, 2.2, processes)
+
+    def test_grant_expiry_stops_worker_tree(self):
+        client, expiry, processes = self.start_tree(expiring=True)
+        self.observe_grant_expiry(expiry, processes)
+        self.assertEqual(client.wait(5), 0, client.stderr.read())
+
+        self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "deadline")
+        state = self.show()
+        parent = state["operations"][0]["id"]
+        dispatch, = [row["data"] for row in frames(self.home / "supervisor" / (parent + ".log"))
+                     if row["event"] == "dispatch_intent"]
+        self.assertEqual(dispatch["authority"]["expires"], expiry)
+        self.assertEqual(dispatch["control"]["expires"], expiry)
+        call, = state["agent_calls"]
+        self.assertEqual(call["action"], "tool")
+        activation = json.loads((self.journal / call["operation"] / "dispatch_intent").read_bytes())
+        self.assertEqual(activation["expires"], expiry)
+        self.assertEqual(self.server.paths, [])
+
+    def test_grant_expiry_rejects_premature_tree_exits(self):
+        _, expiry, processes = self.start_tree(expiring=True)
+        # Failures are checked in tree order. Stop deepest-first so each
+        # member is independently named even as prior exits accumulate.
+        for name, process in reversed(list(zip(WORKER_LEVELS, processes))):
+            with self.subTest(member=name):
+                process.terminate()
+                deadline = time.monotonic() + min(1, expiry - time.time())
+                while not process.exited():
+                    self.assertLess(time.monotonic(), deadline, name)
+                    time.sleep(.005)
+                self.assertLess(time.time(), expiry, name)
+                with self.assertRaisesRegex(AssertionError,
+                                            rf"\b{name} exited before expiry liveness was confirmed"):
+                    self.observe_grant_expiry(expiry, processes)
+
+    def test_unsupported_transport_is_rejected_before_launch(self):
+        self.start()
+        marker = self.root / "launched"
+        self.binding["tool"].update(
+            run_transport=True, persistent=False,
+            args=["-I", "-B", "-c", "import sys; from pathlib import Path; Path(sys.argv[1]).touch()",
+                  str(marker)],
+        )
+        self.profile.write_text(json.dumps(self.binding))
+        self.cli("plan", self.example / "preview.json", "--key", self.example / "key.json",
+                 error="run transport requires a Windows-supervised disposable session")
+        self.cli(*self.resume, error="run transport requires a Windows-supervised disposable session")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.server.requests, [])

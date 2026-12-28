@@ -741,3 +741,239 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_worker_termination {
+    use super::*;
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        thread,
+    };
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+            WaitForSingleObject,
+        },
+    };
+
+    const WORKER: &str = "inference::supervisor::control::windows_worker_termination::worker";
+    const SUPERVISOR: &str =
+        "inference::supervisor::control::windows_worker_termination::test_supervisor";
+    const MEMBERS: [&str; 3] = ["worker", "child", "grandchild"];
+    const TREE_CONFIRMATION: Duration = Duration::from_millis(500);
+
+    // Pass a role and scratch path through ignored libtest filters. The
+    // fixtures do nothing during ordinary libtest execution.
+    fn fixture_args(test: &str, dir: &Path, role: &str) -> Result<[String; 6]> {
+        Ok([
+            "--exact".into(),
+            test.into(),
+            "--skip".into(),
+            dir.to_str().context("fixture path is not UTF-8")?.into(),
+            "--skip".into(),
+            role.into(),
+        ])
+    }
+
+    fn fixture(prefix: &str) -> Option<(String, PathBuf)> {
+        let mut args = std::env::args_os().rev();
+        let marker = args.next()?;
+        let role = marker.to_str()?.strip_prefix(prefix)?;
+        (args.next()?.to_str()? == "--skip").then_some(())?;
+        Some((role.to_owned(), args.next()?.into()))
+    }
+
+    #[test]
+    fn worker() -> Result<()> {
+        let Some((role, dir)) = fixture("ei03-tree-") else {
+            return Ok(());
+        };
+        let index = MEMBERS
+            .iter()
+            .position(|name| *name == role)
+            .context("unknown synthetic tree member")?;
+        let mut descendant = MEMBERS
+            .get(index + 1)
+            .map(|name| -> Result<Child> {
+                let args = fixture_args(WORKER, &dir, &format!("ei03-tree-{name}"))?;
+                Ok(Command::new(std::env::current_exe()?)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?)
+            })
+            .transpose()?;
+        let pending = dir.join(format!("{role}.tmp"));
+        fs::write(&pending, std::process::id().to_string())?;
+        fs::rename(&pending, dir.join(format!("{role}.pid")))?;
+        thread::sleep(Duration::from_secs(12));
+        if let Some(child) = &mut descendant {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_supervisor() -> Result<()> {
+        let Some((case, dir)) = fixture("ei03-supervisor-") else {
+            return Ok(());
+        };
+        let args = fixture_args(WORKER, &dir, "ei03-tree-worker")?;
+        let _worker = Session::start(&std::env::current_exe()?, &args)?;
+        let _control =
+            (case == "eof").then(|| super::super::control(Arc::new(AtomicBool::new(false))));
+        let _watchdog = if case == "watchdog" {
+            io::stdin().read_exact(&mut [0])?;
+            let now = Instant::now();
+            Some(watchdog(now, now + Duration::from_secs(10)))
+        } else {
+            None
+        };
+        thread::sleep(Duration::from_secs(12));
+        anyhow::bail!("synthetic supervisor was not interrupted")
+    }
+
+    struct Supervisor(Child);
+
+    impl Drop for Supervisor {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct ObservedProcess(OwnedHandle);
+
+    impl ObservedProcess {
+        fn open(pid: u32) -> Result<Self> {
+            // SAFETY: propagate failures and take ownership of the newly
+            // opened handle. The terminate right is for failed-test cleanup.
+            let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            if process.is_null() {
+                return Err(io::Error::last_os_error()).context("opening synthetic process");
+            }
+            let process = Self(unsafe { OwnedHandle::from_raw_handle(process) });
+            ensure!(
+                !process.stopped()?,
+                "synthetic process exited before trigger"
+            );
+            Ok(process)
+        }
+
+        fn stopped(&self) -> Result<bool> {
+            // SAFETY: the owned handle remains valid during the nonblocking wait.
+            match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                _ => Err(io::Error::last_os_error()).context("checking synthetic process"),
+            }
+        }
+    }
+
+    impl Drop for ObservedProcess {
+        fn drop(&mut self) {
+            if self.stopped().ok() == Some(false) {
+                // SAFETY: this handle identifies only the fixture process
+                // pinned before the trigger, even if the PID has been reused.
+                unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
+            }
+        }
+    }
+
+    #[test]
+    fn hard_supervisor_failures_stop_worker_tree() -> Result<()> {
+        for (case, limit_ms) in [("abrupt", 500), ("eof", 1000), ("watchdog", 2200)] {
+            let dir = tempfile::tempdir()?;
+            let args = fixture_args(SUPERVISOR, dir.path(), &format!("ei03-supervisor-{case}"))?;
+            let mut supervisor = Supervisor(
+                Command::new(std::env::current_exe()?)
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+            let mut observed = Vec::new();
+            let mut pids = Vec::new();
+            let setup = Instant::now();
+            for member in MEMBERS {
+                let marker = dir.path().join(format!("{member}.pid"));
+                while !marker.is_file() {
+                    ensure!(
+                        supervisor.0.try_wait()?.is_none(),
+                        "{case}: supervisor exited during setup"
+                    );
+                    ensure!(
+                        setup.elapsed() < Duration::from_secs(7),
+                        "{case}: {member} not ready"
+                    );
+                    thread::sleep(Duration::from_millis(4));
+                }
+                let pid = fs::read_to_string(marker)?.parse()?;
+                ensure!(
+                    pid != supervisor.0.id() && !pids.contains(&pid),
+                    "{case}: duplicate process ID"
+                );
+                pids.push(pid);
+                observed.push(ObservedProcess::open(pid)?);
+            }
+            let mut input = supervisor
+                .0
+                .stdin
+                .take()
+                .context("missing fixture control pipe")?;
+            let start = Instant::now();
+            match case {
+                "abrupt" => supervisor.0.kill()?,
+                "eof" => drop(input),
+                "watchdog" => input.write_all(&[1])?,
+                _ => unreachable!(),
+            }
+            let limit = Duration::from_millis(limit_ms);
+            let mut stop_times = [None; MEMBERS.len()];
+            let mut exit = None;
+            loop {
+                if exit.is_none()
+                    && let Some(status) = supervisor.0.try_wait()?
+                {
+                    exit = Some((start.elapsed(), status));
+                }
+                for (time, process) in stop_times.iter_mut().zip(&observed) {
+                    if time.is_none() && process.stopped()? {
+                        *time = Some(start.elapsed());
+                    }
+                }
+                if start.elapsed() >= limit
+                    || (exit.is_some() && stop_times.iter().all(Option::is_some))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            let elapsed_ms = stop_times.map(|value| value.map(|elapsed| elapsed.as_millis()));
+            eprintln!("{case} limit_ms={limit_ms} worker_child_grandchild_ms={elapsed_ms:?}");
+            let (supervisor_time, status) =
+                exit.with_context(|| format!("{case}: supervisor remained alive"))?;
+            assert!(
+                !status.success() && (case == "abrupt" || status.code() == Some(1)),
+                "{case}: {status}"
+            );
+            for (member, time) in MEMBERS.into_iter().zip(stop_times) {
+                assert!(
+                    time.is_some_and(
+                        |time| time <= limit && time <= supervisor_time + TREE_CONFIRMATION
+                    ),
+                    "{case}: {member} stop missed the deadline (observed {time:?})"
+                );
+            }
+        }
+        Ok(())
+    }
+}

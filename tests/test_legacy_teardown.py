@@ -2,10 +2,12 @@
 import hashlib
 import json
 import os
+import sys
 import time
 
 import test_agent
 import test_delegation
+import test_inference
 from test_adapters import frames
 from test_agent import AgentFixture
 from test_inference import ADAPTER, EX, MODULE, ServiceFixture
@@ -364,4 +366,102 @@ class NegativeConfirmation(Resident, AgentFixture):
         self.assertEqual(len(after["inference_evidence"]), 1)
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(witness.read_bytes(), negative)
+        self.cli("integrity")
+
+
+class Reconciliation(Resident, ServiceFixture):
+    def setUp(self):
+        super().setUp()
+        self.binding["inference"]["persistent"] = False
+
+    def assert_accounting(self, view, *, slot, committed, consumed, reports):
+        call, = view["inference_calls"]
+        op = call["operation"]
+        operation, = [row for row in view["operations"] if row["id"] == op]
+        charge, = [row for row in view["charges"] if row["unit"] == "requests"]
+        reservation, = [row for row in view["reservations"]
+                        if row["operation"] == op and row["kind"] == "inference"]
+        self.assertEqual(call["allocation"], "consumed" if consumed else "unresolved")
+        self.assertEqual(call["slot"], slot)
+        self.assertEqual(view["inference_budget"]["committed"], committed)
+        self.assertEqual(view["inference_budget"]["consumed"], consumed)
+        self.assertEqual(operation["reconciliation"], "resolved" if consumed else "unresolved")
+        self.assertEqual(len(view["inference_evidence"]), reports)
+        self.assertEqual((charge["operation"], charge["verified"]), (op, consumed))
+        self.assertEqual(charge["final"] is not None, bool(consumed))
+        self.assertEqual(reservation["released_by"] is not None, slot == "released")
+
+    def assert_same_accounting(self, before, after):
+        for key in ("revision", "reservations", "charges", "inference_evidence",
+                    "inference_calls", "inference_budget", "runs"):
+            self.assertEqual(before[key], after[key], key)
+
+    def test_withheld_confirmation_survives_restart(self):
+        observer = ADAPTER.with_name("archive.py")
+        inventory = self.root / "inventory.json"
+        inventory.write_text("{}")
+        self.binding["observer"] = dict(
+            program=sys.executable,
+            args=["-I", "-B", str(observer), str(self.journal), str(inventory)],
+            dependencies=[str(observer), str(ADAPTER), str(ADAPTER.with_name("tool.py"))],
+        )
+        # Retire the original adapter binding while keeping the observer usable.
+        marker = self.root / "binding"
+        marker.write_text("fixture")
+        self.binding["inference"]["dependencies"].append(str(marker))
+        op = self.hold_reply(True)
+        files = {path.relative_to(self.journal).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in (self.journal / op).iterdir()}
+        marker.unlink()
+        reconcile = ["experiment", "reconcile", self.e, op]
+        before = self.show()
+        self.assert_accounting(before, slot="held", committed=1, consumed=0, reports=0)
+
+        self.stop()
+        self.serve()
+        self.cli(*reconcile, error="adapter disconnected")
+        held = self.show()
+        self.assert_accounting(held, slot="held", committed=1, consumed=0, reports=0)
+        for key in ("inference_calls", "reservations", "charges"):
+            self.assertEqual(held[key], before[key], key)
+
+        inventory.write_text(json.dumps(files))
+        command = [*reconcile, "--command-id", "8" * 32]
+        receipt = self.cli(*command)
+        self.assertEqual(receipt["references"]["reconciliation"], "resolved")
+        settled = self.show()
+        self.assert_accounting(settled, slot="released", committed=0, consumed=1, reports=1)
+        self.assertEqual(settled["runs"], before["runs"])
+
+        self.stop()
+        self.serve()
+        self.assertEqual(self.cli(*command), receipt)
+        self.cli(*reconcile, "--command-id", "9" * 32, error="reconciliation_unavailable")
+        self.assert_same_accounting(settled, self.show())
+        self.assertEqual(len(self.server.requests), 1)
+        self.cli("integrity")
+
+    def test_duplicate_confirmation_after_restart(self):
+        submit = test_inference.Inference.late_report(self)
+        first = submit()
+        terminal = self.show()
+        self.assert_accounting(terminal, slot="held", committed=1, consumed=0, reports=1)
+
+        self.stop()
+        self.serve()
+        duplicate = submit()
+        self.assertNotEqual(first["command_id"], duplicate["command_id"])
+        self.assert_same_accounting(terminal, self.show())
+
+        capacity = dict(source_sha="b" * 64, slot_available=True)
+        first = submit(**capacity)
+        available = self.show()
+        self.assert_accounting(available, slot="released", committed=1, consumed=0, reports=2)
+        duplicate = submit(**capacity)
+        self.assertNotEqual(first["command_id"], duplicate["command_id"])
+        self.assert_same_accounting(available, self.show())
+
+        submit(source_sha="c" * 64, usage=dict(prompt_tokens=11, completion_tokens=3, response_sha="d" * 64))
+        self.assert_accounting(self.show(), slot="released", committed=0, consumed=1, reports=3)
+        self.assertEqual(len(self.server.requests), 1)
         self.cli("integrity")
