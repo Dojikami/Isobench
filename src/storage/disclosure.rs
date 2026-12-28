@@ -2,12 +2,18 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(super) const INITIALIZE: &str = "initialize material.view/5";
+pub(super) const INITIALIZE: &str = "initialize material.view/6";
 
 // Earlier homes may contain valid individual Result receipts but lack
 // coverage for some diagnostics. Replay them under their original rules.
 pub(crate) fn tracked(db: &Connection) -> Result<bool> {
     initialized_with(db, INITIALIZE)
+}
+
+// Version 5 recorded advancement but could return collection diagnostics
+// without a receipt. Keep its recovery positions intact.
+pub(crate) fn tracks_advancement(db: &Connection) -> Result<bool> {
+    Ok(tracked(db)? || initialized_with(db, "initialize material.view/5")?)
 }
 
 pub(crate) fn previous_tracking(db: &Connection) -> Result<bool> {

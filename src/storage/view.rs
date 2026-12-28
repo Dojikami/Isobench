@@ -132,6 +132,24 @@ impl Store {
                 }
                 crate::governance::pin(value)?
             }
+            "experiment.measurements" => {
+                // A registered but untouched source reveals no Result. The
+                // high sequence covers observations and explicit gaps. A
+                // closure or break can disclose loss even with no batches.
+                let sources = value["sources"].as_array().context("missing sources")?;
+                if value["collection"]["blocked"].is_null()
+                    && !value["collection"]["used"].as_u64().is_some_and(|n| n > 0)
+                    && !sources.iter().any(|source| {
+                        let coverage = &source["coverage"];
+                        coverage["high"].as_str().is_some_and(|high| high != "0")
+                            || !coverage["tail"].is_null()
+                            || coverage["broken"] == true
+                    })
+                {
+                    return Ok(None);
+                }
+                crate::governance::pin(value)?
+            }
             "experiment.measurement" => value["artifact"]
                 .as_str()
                 .context("missing measurement revision")?

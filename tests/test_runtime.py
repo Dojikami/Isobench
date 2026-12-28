@@ -68,7 +68,8 @@ class Controller(Resident, ServiceFixture):
         self.assertEqual(self.server.requests, [])
         self.stop()
         self.serve()
-        self.assertEqual(self.cli("experiment", "measurements", self.e)["collection"]["blocked"], "essential_loss")
+        detail = self.cli("experiment", "measurements", self.e, "--detail")
+        self.assertEqual(detail["collection"]["blocked"], "essential_loss")
         self.assertEqual(self.show()["inference_budget"]["consumed"], 0)
         self.cli("integrity")
 
@@ -124,7 +125,7 @@ class Controller(Resident, ServiceFixture):
         gate.set()
         self.stop()
         self.serve()
-        inventory = self.cli("experiment", "measurements", self.e)
+        inventory = self.cli("experiment", "measurements", self.e, "--detail")
         self.assertEqual(inventory["collection"]["blocked"], None if cause=="optional" else "essential_loss")
         coverage = inventory["sources"][0]["coverage"]
         self.assertEqual((coverage["broken"],coverage["conflicts"]), (preparing,int(not preparing)))

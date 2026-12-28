@@ -408,7 +408,7 @@ pub(crate) fn result_pins(record: &crate::record::Record) -> Result<BTreeSet<Str
 }
 
 pub(crate) fn material_context(view: &str, revision: &str, members: &BTreeSet<String>) -> Value {
-    json!({"schema":"material.view/5","view":view,"revision":revision,
+    json!({"schema":"material.view/6","view":view,"revision":revision,
         "members":members,"disclosure":"possibly_delivered"})
 }
 

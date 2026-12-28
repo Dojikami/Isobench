@@ -31,6 +31,12 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
   report-based cut also requires evaluation permission. A denied cut
   blocks the whole selection before writing the package. Summaries omit the
   protected body and carry a new ID and the original revision digest.
+- Before writing the package, the controller records possible delivery to
+  the recipient. For an export with measurements, the disclosure identifies
+  the Run revision and maps each selected measurement ID to its artifact
+  digest. Different selections for the same Run have distinct disclosure
+  revisions. If writing stops, the record survives even without a release.
+  Treat a partial package as private and incomplete.
 - Supply `manifest_sha`, `release` and the expected identities through
   a trusted channel independent of the package. A new manifest and
   matching object hashes can be constructed by anyone. Offline inspection

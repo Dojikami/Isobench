@@ -571,16 +571,17 @@ impl Action {
                 let revision = hash(&line);
                 line.push(b'\n');
                 pkg.0.insert("records/run.jsonl".into(), line);
+                let mut measurements = BTreeMap::new();
                 if !ids.is_empty() {
                     let experiment =
                         ExperimentId::try_from(scope.clone()).map_err(anyhow::Error::msg)?;
                     let mut lines = Vec::new();
-                    let mut seen = BTreeSet::new();
                     for key in ids {
-                        ensure!(seen.insert(key.clone()), "duplicate measurement");
+                        ensure!(!measurements.contains_key(&key), "duplicate measurement");
                         let cut = pkg.add_cut(&db, &experiment, &key)?;
-                        lines.extend(canonical(&serde_json::to_value(cut)?)?);
+                        lines.extend(canonical(&serde_json::to_value(&cut)?)?);
                         lines.push(b'\n');
+                        measurements.insert(key, cut.artifact);
                     }
                     pkg.0.insert("records/measurements.jsonl".into(), lines);
                 }
@@ -615,6 +616,13 @@ impl Action {
                 } else {
                     governance::material_context("portable.export", &revision, &members)
                 };
+                if !measurements.is_empty() {
+                    // Bind every selected ID and verified artifact to the Run
+                    // even if writing stops before a release receipt exists.
+                    let selection = json!({"run_revision":revision,"measurements":measurements});
+                    context["revision"] = json!(governance::pin(&selection)?);
+                    context["selection"] = selection;
+                }
                 context["recipient"] = json!(recipient);
                 let tx = db
                     .db

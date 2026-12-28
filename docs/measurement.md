@@ -85,7 +85,22 @@ the acknowledgement and inventory.
 isobench --on-behalf-of meter experiment ingest EXP probe samples.jsonl
 isobench --on-behalf-of meter experiment measure EXP close.json
 isobench experiment measurements EXP
+isobench experiment measurements EXP --detail
 ```
+
+Use `experiment measurements EXP` to find source registrations, configured
+storage limits, metric definitions, measurement IDs and qualification
+history. This administrative inventory leaves independent confirmation
+eligibility unchanged.
+
+Add `--detail` to check observation coverage before computing a measurement.
+It also shows batch counts, retained bytes, preparation time, current storage
+use and collection failures. A newly registered source with no activity
+reveals no Result. Once collection records observations, gaps, a closure
+or a break, a represented read can reveal a Result. The controller records
+possible delivery before returning the details. If the reader can influence
+selection, this affects [independent confirmation](optimization.md#record-earlier-results).
+To read one calculation, continue to use `experiment measurement EXP ID`.
 
 The framed command uses `measurement.apply/1` with `experiment` and `change`.
 For ingestion the change is `batch/1` with `source` and a `data` string

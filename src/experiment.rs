@@ -105,9 +105,13 @@ pub enum Cli {
         source: String,
         file: PathBuf,
     },
-    /// Query registered sources, missing ranges and measurement identities.
+    /// List registered sources, metrics and measurement identities.
     Measurements {
         experiment: ExperimentId,
+        /// Include observation coverage, storage use and collection failures.
+        #[arg(long)]
+        #[serde(default)]
+        detail: bool,
     },
     /// Read the pinned schedule for a direct load.
     Load {
@@ -248,7 +252,10 @@ impl Cli {
         // Only reads that can return Results need the represented writer.
         let inventory = matches!(
             self,
-            Self::List | Self::Lineage { .. } | Self::Load { .. } | Self::Measurements { .. }
+            Self::List
+                | Self::Lineage { .. }
+                | Self::Load { .. }
+                | Self::Measurements { detail: false, .. }
         );
         let mut view = |name: &str, target: &str, read: &dyn Fn(&Store) -> Result<Value>| {
             let s = session.open(actor, || match actor {
@@ -344,9 +351,9 @@ impl Cli {
                     change: json!({"schema":"batch/1","source":source,"data":data}),
                 }
             }
-            Self::Measurements { experiment } => {
+            Self::Measurements { experiment, detail } => {
                 return view("experiment.measurements", experiment.as_str(), &|s| {
-                    measurement::summary(s, &experiment)
+                    measurement::summary(s, &experiment, detail)
                 });
             }
             Self::Load { experiment } => {

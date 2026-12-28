@@ -289,7 +289,7 @@ class Operating(Fixture):
                                "--period-ms", "2", "--window", "150"], capture_output=True, text=True,
                               timeout=30, env=self.env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for i, src in enumerate(self.action("measurements")["sources"]):
+        for i, src in enumerate(self.action("measurements", "--detail")["sources"]):
             self.assertTrue(src["coverage"]["complete"])
             self.assertEqual(src["batches"], 2)
             samples = (directory / f"{i}.jsonl").read_text().splitlines()
@@ -324,7 +324,7 @@ class Operating(Fixture):
         self.server.release.set()
         _, err = client.communicate(timeout=15)
         self.assertEqual(client.returncode, 0, err)
-        summary = self.action("measurements")
+        summary = self.action("measurements", "--detail")
         self.assertEqual(len(summary["sources"]), 2)
         self.assertTrue(all(s["coverage"]["complete"] for s in summary["sources"]))
         self.assertIsNone(summary["collection"]["blocked"])

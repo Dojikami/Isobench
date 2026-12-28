@@ -362,26 +362,42 @@ pub(super) fn apply(
     Ok(result)
 }
 
-pub(super) fn summary(s: &Store, e: &ExperimentId) -> Result<Value> {
+pub(super) fn summary(s: &Store, e: &ExperimentId, detail: bool) -> Result<Value> {
     let key = e.as_str();
     ensure!(
         crate::storage::version(&s.db)? >= 1401,
         "measurement upgrade required"
     );
     let rows = |sql| query::rows(&s.db, sql, key);
-    let mut sources = rows(
+    let mut sources = rows(if detail {
         "SELECT s.id,s.collector,s.previous,count(b.artifact) AS batches,
            coalesce(sum(b.size),0) AS retained_bytes,
            coalesce(sum(CAST(b.prepare_us AS INTEGER)),0) AS prepare_us
            FROM observation_sources s LEFT JOIN observation_batches b
              ON b.experiment=s.experiment AND b.source=s.id
-           WHERE s.experiment=? GROUP BY s.rowid ORDER BY s.rowid",
-    )?;
+           WHERE s.experiment=? GROUP BY s.rowid ORDER BY s.rowid"
+    } else {
+        "SELECT id,collector,previous FROM observation_sources WHERE experiment=? ORDER BY rowid"
+    })?;
     for row in &mut sources {
         let src = stream::source(&s.db, key, row["id"].as_str().context("bad source")?)?;
         row["registration"] = src.public()?;
-        row["coverage"] = stream::coverage(&s.db, key, &src.id)?;
+        if detail {
+            row["coverage"] = stream::coverage(&s.db, key, &src.id)?;
+        } else if let Some(registration) = row["registration"].as_object_mut() {
+            // The inventory lists the predecessor without distinguishing
+            // a routine continuation from a broken collection window.
+            for field in ["previous", "continues", "break_reason"] {
+                registration.remove(field);
+            }
+        }
     }
+    let collection = rows(if detail {
+        "SELECT experiment,maximum,reserve,used,blocked FROM collection_profiles WHERE experiment=?"
+    } else {
+        "SELECT experiment,maximum,reserve FROM collection_profiles WHERE experiment=?"
+    })?
+    .pop();
     let mut metrics = rows(
         "SELECT name,revision,sha,CAST(definition AS TEXT) AS definition FROM metrics WHERE experiment=? ORDER BY rowid",
     )?;
@@ -395,7 +411,7 @@ pub(super) fn summary(s: &Store, e: &ExperimentId) -> Result<Value> {
     }
     Ok(
         json!({"schema":"measurements/1","experiment":key,"sources":sources,"metrics":metrics,
-        "collection":rows("SELECT * FROM collection_profiles WHERE experiment=?")?.pop(),
+        "collection":collection,
         "measurements":rows("SELECT * FROM measurements WHERE experiment=? ORDER BY rowid")?,
         "qualifications":rows("SELECT q.evaluation,q.report_sha,q.reviewer,q.revision,q.reviewed_at FROM evaluation_qualifications q JOIN evaluations v ON v.id=q.evaluation WHERE v.experiment=? ORDER BY q.rowid")?}),
     )

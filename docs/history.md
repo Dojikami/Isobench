@@ -70,7 +70,7 @@ same search rules. Preserve old comparisons as recorded. Searches without
 Start a new search for new trials.
 
 New independent confirmation requires a home initialized with
-`material.view/5`. Earlier homes, including `material.view/4`, cannot
+`material.view/6`. Earlier homes, including `material.view/5`, cannot
 establish complete coverage of Result disclosures and advancement
 decisions. Preserve individual receipts from those homes. For an unverifiable
 historical confirmation, `experiment search` adds

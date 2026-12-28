@@ -55,7 +55,7 @@ class Exposure(unittest.TestCase):
             self.assertGreater(decision["time"], 0)
             self.assertTrue(decision["allowed"])
             self.assertIsNotNone(entry["transaction"])
-            self.assertEqual(context["schema"], "material.view/5")
+            self.assertEqual(context["schema"], "material.view/6")
             self.assertEqual(set(context["members"]), expected)
             self.assertEqual(context["disclosure"], "possibly_delivered")
             self.assertRegex(context["revision"], "^[0-9a-f]{64}$")
@@ -131,6 +131,71 @@ class Exposure(unittest.TestCase):
         compute = dict(schema="compute/1", name="credit", revision=1)
         cut = g.cli("experiment", "measure", exp, g.save(compute))["references"]["measurement"]
         return exp, cut
+
+    def collection(self, suffix):
+        g = self.g
+        exp = self.readable_experiment(suffix)
+        g.grant("meter", "collect", exp)
+        g.grant("meter", "read", exp)
+        profile = dict(schema="collection/1", maximum=100000, reserve=1024)
+        source = dict(id="sensor", collector="meter", priority="essential", clock="ticks",
+                      accuracy_ns="1", resource="board", kinds={"reading": None})
+        for change in (profile, dict(schema="source/1", registration=source)):
+            g.cli("experiment", "measure", exp, g.save(change))
+        return exp
+
+    def observe(self, exp):
+        event = dict(schema="observation/1", source="sensor", seq="2", event="reading",
+                     clock="ticks", t_ns="1", resource="board")
+        self.g.cli("experiment", "ingest", exp, "sensor", self.g.save(event), actor="meter")
+
+    def test_measurement_inventory_and_empty_detail_stay_clear(self):
+        g = self.g
+        g.actor("reader")
+        g.actor("meter")
+        exp = self.collection("inventory")
+        args = ("experiment", "measurements", exp)
+        empty = g.cli(*args, "--detail", actor="reader")
+        self.assertEqual(empty["sources"][0]["coverage"]["high"], "0")
+        inventory = g.cli(*args, actor="reader")
+        self.assertEqual(set(inventory["collection"]), {"experiment", "maximum", "reserve"})
+        self.assertEqual(set(inventory["sources"][0]), {"id", "collector", "previous", "registration"})
+        self.observe(exp)
+        self.assertEqual(g.cli(*args, actor="reader"), inventory)
+        comp, val = self.compare(selectors=["reader"])
+        self.promote(comp, val, "inventory")
+
+    def test_collection_detail_before_measurement_blocks_reservation_and_late_promotion(self):
+        g = self.g
+        g.actor("reader")
+        g.actor("meter")
+        early = self.collection("coverage")
+        self.observe(early)
+        detail = g.cli("experiment", "measurements", early, "--detail", actor="reader")
+        self.assertEqual(detail["measurements"], [])
+        source, = detail["sources"]
+        self.assertEqual(source["coverage"]["missing"], [["1", "1"]])
+        self.assertEqual(source["batches"], 1)
+        self.assertGreater(source["retained_bytes"], 0)
+        self.assertEqual(source["retained_bytes"], detail["collection"]["used"])
+        self.assertGreaterEqual(source["prepare_us"], 0)
+        self.check_disclosure("experiment.measurements", "coverage")
+
+        late = self.collection("loss")
+        gap = dict(schema="gap/1", source="sensor", first="1", last="1", reason="lost")
+        g.cli("experiment", "measure", late, g.save(gap), actor="meter")
+        inventory = g.cli("experiment", "measurements", late, actor="reader")
+        self.assertNotIn("blocked", inventory["collection"])
+        comp, val = self.compare(selectors=["reader"])
+        self.s.trial("confirm", comp, "coverage", error="previously_exposed_material")
+        reserved = self.s.trial("confirm", comp, "loss")
+        self.assertEqual(reserved["confirmation_exposure"], "clear")
+        conf = self.s.score(reserved)
+        detail = g.cli("experiment", "measurements", late, "--detail", actor="reader")
+        self.assertEqual(detail["collection"]["used"], 0)
+        self.assertEqual(detail["collection"]["blocked"], "essential_loss")
+        self.check_disclosure("experiment.measurements", "loss")
+        self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
 
     def test_analysis_and_impact_include_peer_tasks(self):
         from test_analysis import specification
@@ -535,6 +600,56 @@ class Exposure(unittest.TestCase):
         comp, val = self.compare(selectors=["reader"])
         self.s.trial("confirm", comp, "stage", error="previously_exposed_material")
         self.promote(comp, val, "separate")
+
+    def test_portable_export_pins_each_selection_before_writing(self):
+        g = self.g
+        g.actor("reader", "evaluator")
+        exp, first = self.work_measurement("portable")
+        run = g.cli("experiment", "show", exp)["runs"][0]["run"]
+        compute = dict(schema="compute/1", name="credit", revision=1)
+        second = g.cli("experiment", "measure", exp, g.save(compute))["references"]["measurement"]
+        cuts = g.cli("experiment", "measurements", exp, actor="reader")["measurements"]
+        artifacts = {cut["id"]: cut["artifact"] for cut in cuts}
+        for action in ("export", "evaluate"):
+            g.grant("reader", action, exp)
+        comp, val = self.compare(selectors=["reader"])
+        reserved = self.s.trial("confirm", comp, "portable")
+        self.assertEqual(reserved["confirmation_exposure"], "clear")
+        conf = self.s.score(reserved)
+
+        def export(name, *ids, error=None):
+            return g.cli("portable", "export", run, g.root / name, "--recipient", "f"*32,
+                         "--include-protected", *[a for i in ids for a in ("--measurement", i)],
+                         actor="reader", error=error)
+
+        # A duplicate fails during selection. An occupied destination stops
+        # the package writer after disclosure, before it can issue a release.
+        export("duplicate", first, first, error="duplicate measurement")
+        stopped = g.root / "stopped"
+        stopped.mkdir()
+        export("stopped", first, second, error="destination exists")
+        self.assertEqual(list(stopped.iterdir()), [])
+        snapshot = backup(g.cli, g.root / "snapshot")
+        g.home.rename(g.root / "prior")
+        self.assertFalse(g.cli(*review(g.cli, snapshot))["dispatch"])
+        self.check_disclosure("portable.export", "portable")
+        self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
+        for name, cut in (("one", first), ("two", second)):
+            self.assertEqual(export(name, cut)["measurements"], [cut])
+        audit = g.cli("governance", "audit", "--actor", "reader")["access"]
+        views = [entry["record"]["decision"].get("context") or {} for entry in audit]
+        self.assertEqual(sum(v.get("schema") == "release/1" for v in views), 2)
+        exports = [v for v in views if v.get("view") == "portable.export"]
+        self.assertEqual(len(exports), 3)
+        self.assertEqual(len({v["revision"] for v in exports}), 3)
+        for view in exports:
+            selection = json.dumps(view["selection"], sort_keys=True, separators=(",", ":")).encode()
+            self.assertEqual(view["revision"], hashlib.sha256(selection).hexdigest())
+        revision = json.loads((g.root / "one/export.json").read_bytes())["revision"]
+        self.assertCountEqual([v["selection"] for v in exports], [
+            {"run_revision": revision, "measurements": {i: artifacts[i] for i in ids}}
+            for ids in ((first,), (second,), (first, second))])
+        g.cli("integrity")
 
     def test_unrelated_family_cannot_claim_permission_from_selector_declaration(self):
         self.g.actor("reader")

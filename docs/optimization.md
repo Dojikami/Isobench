@@ -114,9 +114,9 @@ own resume receipt under its current scoped grant. Keep this executor and
 its service bindings separate from the proposal participant.
 
 Independent confirmation requires a home initialized with
-`material.view/5`. Earlier homes lack complete Result disclosure history.
-For example, version 4 could omit an unresolved operation from a
-selector's disclosure history.
+`material.view/6`. Earlier homes lack complete Result disclosure history.
+For example, version 5 could show observation coverage to a selector
+without recording the disclosure.
 A schema upgrade cannot recover what a selector saw. Preserve those
 homes and use their original controller for historical work.
 Keep one controller build per home. The current reader preserves the original
@@ -287,6 +287,13 @@ and diagnostics. An unresolved operation, a call outcome without timing
 or a frozen balance can reveal a Result. A pending request or a reserved
 budget alone provides no such evidence.
 
+The [measurement inventory](measurement.md) lists registrations and IDs.
+Inspecting it leaves eligibility unchanged. Adding `--detail` can disclose
+observations or collection failures even before a measurement exists.
+The controller checks these disclosures at reservation and again at
+promotion. A [portable export](recovery.md#exchange-a-result) records
+the selected measurement identities before writing any package files.
+
 The local custodian uses
 `experiment optimize FILE --command-id ID` to record any other Results
 available to influence selection, even if a selector never reads them.
@@ -314,7 +321,7 @@ source. A number alone cannot identify the Tasks that produced it.
 | `{"trial":"ID"}` | Scored or abandoned trial. Access checks cover both arms of a comparison. |
 | `{"run":"ID"}` | Ordinary local Run with a sealed submission or a failure. A partial Run can already have a Result. Use `trial` for a trial arm. |
 | `{"import":"SHA"}` | Receipt digest of an authorized import |
-| `{"view":"SHA"}` | Access record digest for a Result view (`material.view/5` or an earlier `material.view/4` receipt) |
+| `{"view":"SHA"}` | Access record digest for a Result view (`material.view/6` or a version 4 or 5 receipt) |
 | `{"untraced":"SHA"}` | SHA-256 of a Result whose underlying Tasks cannot be established |
 
 Use `selection` whenever a Result is available to guide a choice. Use

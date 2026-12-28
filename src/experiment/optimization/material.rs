@@ -38,7 +38,7 @@ pub(super) fn view_members(decision: &Value) -> Result<BTreeSet<String>> {
             && decision["time"].is_i64()
             && matches!(
                 c["schema"].as_str(),
-                Some("material.view/4" | "material.view/5")
+                Some("material.view/4" | "material.view/5" | "material.view/6")
             )
             && c["view"].as_str().is_some_and(wire::id)
             && (c["view"] != "portable.export"

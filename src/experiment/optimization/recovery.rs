@@ -25,11 +25,11 @@ impl Disclosures {
             Some("import/1") => self.imports += 1,
             Some(
                 "material.view/1" | "material.view/2" | "material.view/3" | "material.view/4"
-                | "material.view/5",
+                | "material.view/5" | "material.view/6",
             ) => {
                 if matches!(
                     c["schema"].as_str(),
-                    Some("material.view/4" | "material.view/5")
+                    Some("material.view/4" | "material.view/5" | "material.view/6")
                 ) {
                     material::view_members(decision)?;
                 }
@@ -128,7 +128,7 @@ struct Positions {
 impl Positions {
     fn family(&mut self, db: &Connection, state: &Search, installation: &Value) -> Result<()> {
         let family = &state.family;
-        let advancement = crate::storage::disclosure::tracked(db)?;
+        let advancement = crate::storage::disclosure::tracks_advancement(db)?;
         let tracked = advancement || crate::storage::disclosure::previous_tracking(db)?;
         let mut latest = BTreeMap::new();
         let mut branches = Links::new();
