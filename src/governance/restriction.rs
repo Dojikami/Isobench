@@ -1,0 +1,214 @@
+//! Only verified reductions of authority may outlive a failed access write.
+//! Keep the effect in the original, history-bound command receipt. A later
+//! reconciliation has its own receipt and cannot edit or replay the original.
+use super::*;
+
+pub(crate) struct Restriction<'a>(Check<'a>);
+
+impl<'a> Restriction<'a> {
+    pub(crate) fn cancel(db: &Connection, h: &'a History, experiment: &'a str) -> Result<Self> {
+        Self::verify(db, h, "cancel", experiment)
+    }
+
+    pub(super) fn administer(db: &Connection, h: &'a History) -> Result<Self> {
+        Self::verify(db, h, "administer", "*")
+    }
+
+    fn verify(db: &Connection, h: &'a History, action: &'a str, target: &'a str) -> Result<Self> {
+        h.check_session(db)?;
+        let check = evaluate(db, h, h.actor(), action, target, Value::Null, None)?;
+        if let Some(reason) = check.denied {
+            check.record(h)?.context("access_audit_unavailable")?;
+            bail!(reason)
+        }
+        Ok(Self(check))
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        h: &History,
+        command: &str,
+        scope: Value,
+        effect: Value,
+        incomplete: bool,
+    ) -> Result<Value> {
+        let mut result = json!({"command_id":command,"initiator":h.actor(),"revision":h.next_revision(),
+            "scope":scope,"enforcement":effect,"stop_verified":false});
+        self.0.context = result.clone();
+        let recorded = self.0.record(h)?.is_some();
+        result["recording"] = json!(if recorded && !incomplete {
+            "recorded"
+        } else {
+            "pending"
+        });
+        Ok(result)
+    }
+}
+
+// An outstanding revocation covers the original subject and any narrower
+// delegations, including representations. Check this on fresh admission,
+// even if a replacement grant would now satisfy the ordinary resolver.
+pub(super) fn pending(db: &Connection, s: &Scope<'_>) -> Result<bool> {
+    if s.actor == "local"
+        || !matches!(
+            s.action,
+            "resume" | "execute" | "evaluate" | "inference" | "tool" | "retry"
+        )
+    {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare_cached(
+            "WITH RECURSIVE pending AS (
+            SELECT grant_id FROM revocations JOIN authority_changes c USING(revision)
+            WHERE json_extract(CAST(response AS TEXT),'$.restriction.recording')='pending'
+            AND NOT EXISTS (SELECT 1 FROM authority_changes r WHERE r.revision>c.revision
+                AND json_extract(CAST(r.response AS TEXT),'$.reconciled')=c.command)
+        ), suspended(id) AS (
+            SELECT grant_id FROM pending
+            UNION SELECT g.id FROM grants g JOIN suspended s ON g.parent=s.id
+        )
+        SELECT EXISTS(
+            SELECT 1 FROM grants JOIN suspended USING(id) WHERE coalesce(represented,subject)=?1
+                AND action IN ('*',?2) AND target IN ('*',?3))",
+        )?
+        .query_row(params![s.actor, s.action, s.target], |r| r.get(0))?)
+}
+
+// A later allow must not silently discharge a pending deny. Keeping the
+// deny in force also protects represented subjects and delegated paths.
+pub(super) fn require_reconciled_policy(
+    db: &Connection,
+    actor: &str,
+    action: &str,
+    target: &str,
+) -> Result<()> {
+    let pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM policies p JOIN authority_changes c USING(revision)
+         WHERE p.actor=? AND p.action=? AND p.target=? AND p.rule='deny'
+         AND json_extract(CAST(response AS TEXT),'$.restriction.recording')='pending'
+         AND NOT EXISTS(SELECT 1 FROM authority_changes r
+             WHERE json_extract(CAST(r.response AS TEXT),'$.reconciled')=c.command))",
+        params![actor, action, target],
+        |r| r.get(0),
+    )?;
+    ensure!(!pending, "restriction_pending");
+    Ok(())
+}
+
+pub(super) fn outstanding(db: &Connection, actor: Option<&str>) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT json_extract(CAST(response AS TEXT),'$.restriction') AS detail FROM (
+            SELECT response, command FROM authority_changes
+            UNION ALL SELECT response, command FROM receipts) c
+         WHERE json_extract(CAST(response AS TEXT),'$.restriction.recording')='pending'
+         AND (?1 IS NULL OR json_extract(detail,'$.initiator')=?1)
+         AND NOT EXISTS(SELECT 1 FROM authority_changes r
+             WHERE json_extract(CAST(r.response AS TEXT),'$.reconciled')=c.command)
+         ORDER BY json_extract(detail,'$.revision')",
+    )?;
+    stmt.query_map([actor], |r| r.get::<_, String>(0))?
+        .map(|row| Ok(wire::decode(row?.as_bytes())?))
+        .collect()
+}
+
+pub(super) fn reconcile(db: &Connection, h: &History, command: &str) -> Result<()> {
+    let original = outstanding(db, None)?
+        .into_iter()
+        .find(|r| r["command_id"] == command)
+        .context("restriction_not_pending")?;
+    let scope = &original["scope"];
+    let revision = original["revision"]
+        .as_i64()
+        .context("restriction revision")?;
+    let retained: bool = if let Some(grant) = scope["grant"].as_str() {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revocations WHERE grant_id=? AND revision=?)",
+            params![grant, revision],
+            |r| r.get(0),
+        )?
+    } else if let Some(e) = scope["experiment"].as_str() {
+        if let Some(v) = scope["evaluation"].as_str() {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM evaluations v JOIN activities a ON a.id=v.activity
+                WHERE v.experiment=? AND v.id=? AND a.state IN ('cancelled','failed','timed_out'))",
+                params![e, v],
+                |r| r.get(0),
+            )?
+        } else {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM experiments WHERE id=? AND state='cancelled')",
+                [e],
+                |r| r.get(0),
+            )?
+        }
+    } else {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM policies WHERE revision=? AND rule='deny')",
+            [revision],
+            |r| r.get(0),
+        )?
+    };
+    ensure!(retained, "restriction_mismatch");
+    if let Some(fenced) = original["enforcement"]["fenced"].as_array() {
+        for assignment in fenced {
+            ensure!(db.query_row(
+                "SELECT state IN ('closing','closed') OR (state='issued' AND reason='authority_lost')
+                 FROM assignments WHERE id=?", [assignment.as_str().context("assignment")?],
+                |r| r.get::<_,bool>(0))?, "restriction_mismatch");
+        }
+    }
+    h.access(
+        &json!({"actor":h.actor(),"action":"restriction.reconcile","time":now()?,
+        "allowed":true,"context":original}),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_deny_survives_reopen_and_cannot_be_relaxed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path(), true)?;
+        let file = dir.path().join("change.json");
+        let apply = |store: &mut Store, change: Value| {
+            std::fs::write(&file, serde_json::to_vec(&change)?)?;
+            Cli::Apply {
+                file: file.clone(),
+                command_id: None,
+            }
+            .run(
+                dir.path(),
+                None,
+                &mut crate::storage::Session {
+                    resident: Some(store),
+                    local: None,
+                },
+            )
+        };
+        let policy = |rule: &str| json!({"schema":"policy.set/1","actor":"local","action":"execute","target":"*","rule":rule});
+        let access = store.history.guard().join("access");
+        let saved = dir.path().join("saved");
+        std::fs::rename(&access, &saved)?;
+        let receipt = apply(&mut store, policy("deny"))?;
+        assert_eq!(receipt["restriction"]["recording"], "pending");
+        std::fs::rename(saved, access)?;
+        drop(store);
+        let mut store = Store::open(dir.path(), true)?;
+        assert_eq!(
+            apply(&mut store, policy("allow")).unwrap_err().to_string(),
+            "restriction_pending"
+        );
+        apply(
+            &mut store,
+            json!({"schema":"restriction.reconcile/1","command":receipt["command_id"]}),
+        )?;
+        assert!(store.permit("execute", "*").is_err());
+        apply(&mut store, policy("allow"))?;
+        store.permit("execute", "*")?;
+        Ok(())
+    }
+}

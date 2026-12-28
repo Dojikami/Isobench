@@ -140,6 +140,73 @@ class Contact(Resident, ServiceFixture):
 
 
 class Containment(Resident, AgentFixture):
+    def stop_during_access_outage(self, revoke):
+        client = self.worker("""
+import sys,time
+from pathlib import Path
+sys.stdin.buffer.read()
+Path(sys.argv[1]).touch()
+time.sleep(12)
+""")
+        view = self.show()
+        op = view["supervisor_allocation"]["latest_call"]
+        stopped = self.journal / op / "stopped"
+        grant, = [g for g in self.cli("governance", "list")["grants"]
+                  if g["subject"] == "coder" and g["action"] == "tool"]
+        with self.access_outage():
+            # A rejected request must leave a live worker under its existing lease.
+            self.cli("--on-behalf-of", "coder", "experiment", "cancel", self.e, error="access_audit_unavailable")
+            self.change(dict(schema="grant.revoke/1", grant=grant["grant"], revision=1),
+                        error="access_audit_unavailable")
+            time.sleep(.45)
+            self.assertIsNone(client.poll())
+            self.assertFalse(stopped.exists())
+            start = time.perf_counter_ns()
+            if revoke:
+                receipt = self.change(dict(schema="grant.revoke/1", grant=grant["grant"],
+                                           revision=grant["revision"]))
+            else:
+                receipt = self.cli("experiment", "cancel", self.e)
+            while not stopped.exists() or not stopped.stat().st_size:
+                self.assertLess(time.perf_counter_ns() - start, 1_500_000_000)
+                time.sleep(.005)
+            self.assertLess(measure("revoke_access_fault" if revoke else "cancel_access_fault", start), 1500)
+            self.assertTrue(json.loads(stopped.read_bytes())["disconnected"])
+            self.assertEqual(client.wait(4), 0, client.stderr.read())
+        evidence = receipt["restriction"]
+        self.assertEqual(evidence["recording"], "pending")
+        self.assertFalse(evidence["stop_verified"])
+        self.assertEqual(evidence["initiator"], "local")
+        self.assertGreater(evidence["revision"], grant["revision"])
+        if revoke:
+            self.assertEqual(evidence["scope"]["grant"], grant["grant"])
+            self.assertEqual(evidence["enforcement"]["fenced"], [view["operations"][0]["assignment"]])
+        else:
+            self.assertEqual(evidence["scope"], {"experiment": self.e})
+            self.assertEqual(evidence["enforcement"], "cancelled")
+        self.stop()
+        self.serve()
+        self.assertEqual(self.cli("governance", "audit")["pending_restrictions"], [evidence])
+        for reconciled in (False, True):
+            if reconciled:
+                self.change(dict(schema="restriction.reconcile/1", command=evidence["command_id"]))
+            state = self.show()
+            self.assertEqual(state["runs"][0]["state"], "failed" if revoke else "cancelled")
+            self.assertEqual(state["tool_budget"]["committed"], 1)
+            self.assertEqual(state["agent_calls"][0]["tool_slot"], "held")
+            if not revoke:
+                self.cli(*self.run_agent, error="experiment_not_active")
+            self.assertFalse(self.server.requests)
+            self.cli("integrity")
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory-only ACL fault")
+    def test_cancel_during_access_outage(self):
+        self.stop_during_access_outage(False)
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory-only ACL fault")
+    def test_revoke_during_access_outage(self):
+        self.stop_during_access_outage(True)
+
     def worker(self, script):
         args = self.binding["tool"]["args"]
         args[-1:] = ["-c", script, str(self.root / "marker")]
