@@ -2,22 +2,91 @@ name: CI
 
 "on":
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
     branches: [main]
-  push:
-    branches: [main]
+  issues:
+    types: [closed]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A documentation push must not cancel an earlier push running the full suite.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  # Supersede PR builds. Serialize eligible full runs for the same commit.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number)
+      || (github.event_name == 'workflow_dispatch' || (github.event.issue.milestone && github.event.issue.state_reason == 'completed')) && github.sha
+      || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  milestone:
+    name: Check Milestone completion
+    if: github.event_name == 'issues' && github.event.issue.milestone && github.event.issue.state_reason == 'completed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      actions: read
+    outputs:
+      run_full: ${{ steps.check.outputs.run_full }}
+    steps:
+      - name: Check remaining Issues and prior full results
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 -I -B {0}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def get(path):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/" + path]))
+
+          def decide():
+              issue = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["issue"]
+              number = issue["milestone"]["number"]
+              current = get(f"issues/{issue['number']}")
+              if (current["state"] != "closed" or current.get("state_reason") != "completed"
+                      or current["closed_at"] != issue["closed_at"]
+                      or (current.get("milestone") or {}).get("number") != number):
+                  return False, "The completed Issue was reopened or reassigned."
+              milestone = get(f"milestones/{number}")
+              if milestone["state"] != "open" or milestone["open_issues"] != 0:
+                  return False, f"Milestone {number} is closed or still has open work."
+
+              # A green Issue check can have two skipped jobs. Only reuse real passes.
+              sha = os.environ["GITHUB_SHA"]
+              if get("git/ref/heads/main")["object"]["sha"] != sha:
+                  raise SystemExit("main changed before regression. Check the intended commit and run CI manually.")
+              runs = get(f"actions/workflows/ci.yml/runs?head_sha={sha}&status=success&per_page=100")
+              for run in runs["workflow_runs"]:
+                  if (run["conclusion"] != "success" or run["event"] not in ("issues", "workflow_dispatch")
+                          or run["head_sha"] != sha
+                          or run["head_branch"] != "main" or str(run["id"]) == os.environ["GITHUB_RUN_ID"]):
+                      continue
+                  jobs = get(f"actions/runs/{run['id']}/jobs")["jobs"]
+                  passed = {j["name"] for j in jobs if j["conclusion"] == "success"}
+                  if {"CI / Linux", "CI / Windows"} <= passed:
+                      return False, f"Reuse [full regression]({run['html_url']}) for `{sha}`."
+              return True, f"No open work in Milestone {number}. Run full regression on `{sha}`."
+
+          run, message = decide()
+          print(message)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(message + "\n", encoding="utf-8")
+          Path(os.environ["GITHUB_OUTPUT"]).write_text(f"run_full={str(run).lower()}\n", encoding="utf-8")
+
   regression:
+    needs: milestone
+    # PR and manual events intentionally skip the Milestone check.
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      (needs.milestone.result == 'success' && needs.milestone.outputs.run_full == 'true')) }}
     name: CI / ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -43,6 +112,11 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Record the tested commit and file tree
+        run: |
+          echo "Commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tree: $(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -50,17 +124,17 @@ jobs:
 
       - name: Check for documentation-only changes
         id: changes
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'pull_request'
         shell: python -I -B {0}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           import os
           import subprocess
           from fnmatch import fnmatchcase
           from pathlib import Path
 
-          # Compare the merge result or the entire push. A missing base,
+          # Compare the proposed merge with its base. A missing base,
           # empty diff or failed comparison keeps normal CI enabled.
           diff = subprocess.run([
               "git", "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none",
@@ -73,6 +147,38 @@ jobs:
               Path(os.environ["GITHUB_OUTPUT"]).write_text("docs_only=true\n", encoding="utf-8")
               Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(
                   "Documentation only. Skipped builds, lint and regression tests.\n", encoding="utf-8")
+
+      - name: Read the current PR test selection
+        if: github.event_name == 'pull_request' && steps.changes.outputs.docs_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python -I -B {0}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          # A rerun keeps the original event. Read the current fields for that same head.
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          path = f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{event['number']}"
+          pr = json.loads(subprocess.check_output(["gh", "api", path]))
+          if pr["head"]["sha"] != event["pull_request"]["head"]["sha"] or pr["base"]["ref"] != "main":
+              raise SystemExit("The PR changed. Use the run for the current PR head targeting main.")
+          lines = (pr["body"] or "").splitlines()
+
+          def field(label):
+              values = [line.partition("=")[2].strip() for line in lines
+                        if line.partition("=")[0].strip() == label]
+              if len(values) != 1 or not values[0]:
+                  raise SystemExit(f"Set one nonempty '{label} = ...' line in the PR description.")
+              return values[0]
+
+          ids = [name.strip() for name in field("Python tests").split(",")]
+          field("Test rationale")
+          if not (1 <= len(ids) <= 20 and all(ids) and len(set(ids)) == len(ids) and "full" not in ids):
+              raise SystemExit("Choose 1-20 distinct unittest IDs. Full runs are separate from PR checks.")
+          Path(os.environ["RUNNER_TEMP"], "selection.json").write_text(json.dumps(ids), encoding="utf-8")
 
       - name: Set up Node for the portable harness
         if: steps.changes.outputs.docs_only != 'true'
@@ -152,35 +258,20 @@ jobs:
                   else:
                       yield item
 
-          selection = "full"
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
-              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-              lines = (event["pull_request"]["body"] or "").splitlines()
-
-              def field(label):
-                  values = [line.partition("=")[2].strip() for line in lines
-                            if line.partition("=")[0].strip() == label]
-                  if len(values) != 1 or not values[0]:
-                      raise SystemExit(f"Set one nonempty '{label} = ...' line in the PR description.")
-                  return values[0]
-
-              selection = field("Python tests")
-              field("Test rationale")
-
           loader = unittest.TestLoader()
           suite = loader.discover("tests")
           if loader.errors:
               raise SystemExit("\n".join(loader.errors))
-          if selection != "full":
-              # PR text can only select discovered cases. Never import or execute it.
-              requested = [name.strip() for name in selection.split(",")]
+          mode = "full"
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              # Only select discovered cases. Never import or execute PR text.
+              requested = json.loads(Path(os.environ["RUNNER_TEMP"], "selection.json").read_text(encoding="utf-8"))
               available = {case.id(): case for case in cases(suite)}
-              if not (1 <= len(requested) <= 20 and len(set(requested)) == len(requested)
-                      and all(name in available for name in requested)):
-                  raise SystemExit("Use 1-20 distinct, exact unittest IDs separated by commas, or full.")
+              if not all(name in available for name in requested):
+                  raise SystemExit("Use exact unittest IDs from discovery.")
               suite = unittest.TestSuite(available[name] for name in requested)
-
-          mode = "full" if selection == "full" else "selected"
+              mode = "selected"
+              print("Selected IDs: " + ", ".join(requested), flush=True)
           print(f"Python coverage: {mode} ({suite.countTestCases()} cases)", flush=True)
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if not result.wasSuccessful():
@@ -193,6 +284,6 @@ jobs:
             echo 'Skipped cases and their reasons appear in the verbose test log.'
             echo 'Live infrastructure and historical executables are outside this run.'
             echo
-            grep -E '^(Python coverage: |Ran [0-9]+ tests? in |OK($| )|FAILED )' "$log" | sed 's/^/    /' || true
+            grep -E '^(Selected IDs: |Python coverage: |Ran [0-9]+ tests? in |OK($| )|FAILED )' "$log" | sed 's/^/    /' || true
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$result"
