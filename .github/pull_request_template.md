@@ -16,11 +16,12 @@ Summarize what changed. -->
 
 ## Python coverage
 
-<!-- Replace full with up to 20 comma-separated unittest IDs, e.g. test_agent.Agent.test_tool_cancel.
-For docs-only changes, explain the manual checks and retain a valid fallback selection.
-Keep full for broad or uncertain impact. Keep each field on one line and explain the selection. -->
+<!-- Select 1–20 distinct, comma-separated unittest IDs. Include a runnable case on each platform.
+Cover changed behavior, shared callers and failure paths. Explain gaps in Test rationale.
+For docs only, describe text and link checks and supply a valid fallback selection.
+Keep each field on one line. After changing only the selection, re-run both PR jobs. -->
 
-Python tests = full
+Python tests =
 
 Test rationale =
 

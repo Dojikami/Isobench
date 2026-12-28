@@ -16,6 +16,14 @@ Run the [development checks](README.md#development) and build both reference mod
 
 Keep ordinary regression and integration assertions with the tests. A focused deployment check should record the affected boundary, configuration, result and limitation. Before a substantial live campaign, specify the engineering decision, controls, required evidence, cost and time limits, cleanup and stopping conditions. Only claim operational enforcement for the combination actually checked. No milestone requires an experiment for its own sake.
 
+## Select checks for a pull request
+
+Opening or reopening a PR against `main`, or pushing a new commit, starts both required jobs. Confirmed documentation-only PRs skip builds, lint and tests. Otherwise both jobs build, run the Rust checks and run the selected Python cases.
+
+- Put 1–20 distinct, comma-separated `unittest` IDs on one `Python tests =` line and explain the selection on one `Test rationale =` line. Include a runnable case on each platform and a valid fallback for documentation. Reserve full runs for Milestones or an explicit owner request.
+- Cover changed behavior, shared callers and failure paths. State remaining risks. Batch corrections and set the selection before pushing.
+- Review the change while CI runs. Editing the description, marking ready or approving does not start CI. If only the selected cases change, the owner uses **Re-run all jobs** on the current PR run so both jobs read the updated fields. Compare the selected IDs in both summaries with the description before merge.
+
 ## Submit a draft pull request
 
 1. Before the first public push and each update, review every outgoing commit and its metadata for unintended disclosure. Run a secret scan. Keep private evidence out of commits, PRs and logs.
@@ -29,9 +37,19 @@ Resolve review conversations and document how material findings were addressed. 
 
 To approve, use `Approved <full-candidate-SHA>` and state any conditions explicitly. Keep the milestone open until they are resolved. Passing checks or editing the PR description cannot grant acceptance.
 
-Only the owner merges an accepted candidate. If the PR head changes, obtain a decision on the new SHA before merging. Record the integrated SHA and compare its tree with the reviewed tree. Review any differences and repeat affected checks before treating the integrated result as accepted.
+Only the owner merges an accepted candidate. Verify `CI / Linux` and `CI / Windows` passed for the reviewed PR head, subject to the emergency procedure below. A new head requires a new owner decision.
+
+Merging does not start CI. Record the resulting SHA on `main` and compare its Git tree with the tested merge tree in both job summaries. Account for intervening changes to `main`, investigate differences and repeat affected checks before closing the Issue.
 
 Merging a linked PR leaves the Issue open. After verifying the merge and resolving all required conditions, the Project Owner moves the Issue to `Done` in the Project. This closes the Issue automatically.
+
+## Verify a Milestone
+
+Closing the final Issue as completed in an open Milestone starts full regression on the exact `main` commit at closure. The workflow checks remaining work and reuses a successful full run for that commit when available. A skipped check alone does not establish coverage.
+
+- Allow 40–60 minutes and flag the expected duration before completing the last Issue. Continue unrelated work while both platforms run.
+- Verify successful full results on Linux and Windows for the commit the owner will accept. Keep the Milestone open if results are missing, fail or cover a different commit. Investigate failures and verify corrections.
+- If needed, the owner can use **Actions → CI → Run workflow** on the intended branch. Confirm the run SHA. Only the owner accepts and closes the Milestone after the required checks and conditions are met. Release publication is separate.
 
 ## Handle emergencies
 

@@ -50,9 +50,11 @@ The public Isobench repository is `Dojikami/Isobench`.
 
 - Implement the approved milestone or assignment without unnecessary scope expansion.
 - Test proportionately, including relevant failure and recovery scenarios.
-- CI skips builds, lint and regression tests only for confirmed documentation-only PRs and pushes. Eligible paths are `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, Markdown under `docs/` and `.github/ISSUE_TEMPLATE/`, and `.github/pull_request_template.md`. Review the text and links. Keep the PR coverage fields valid in case CI cannot confirm the diff.
-- The implementation agent lists the affected Python tests and explains the risks they cover in the PR description. Use the exact IDs from unittest discovery. Include at least one runnable case per platform. Choose `full` before merging if the impact is broad or uncertain.
-- The reviewer checks that the selection covers the current diff, including shared callers and relevant failure paths. Update the selection when the scope changes and review the new CI results. Other pushes to `main` and all manual runs use the full suite.
+- CI skips builds, lint and regression tests only for confirmed documentation-only PRs. Eligible paths are `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, Markdown under `docs/` and `.github/ISSUE_TEMPLATE/`, and `.github/pull_request_template.md`. Review the text and links. Keep the PR coverage fields valid in case CI cannot confirm the diff.
+- Batch corrections and run focused checks locally. Before pushing, select 1–20 distinct Python test IDs from unittest discovery, with at least one runnable case per platform. Explain the risks, shared callers, failure paths and remaining gaps in the PR. Never request `full` in the PR fields.
+- Review while CI runs. Pending checks alone are not a finding. Before merge, verify both required jobs on the latest head and match the executed selection to the PR. After a selection-only edit, ask the owner to re-run all jobs on the current PR run. Routine prose edits need no rerun.
+- Merging does not start CI. Compare the integrated tree with the tested tree and investigate differences. Completing the last Issue of an open Milestone triggers full regression on `main` unless both platforms already passed for that commit. Verify the exact commit before Milestone acceptance.
+- Warn the owner before work expected to exceed 15 minutes, including the final Issue closure (allow 40–60 minutes). Report concrete gaps that warrant an earlier full run and obtain owner authorization. Continue independent work in parallel.
 - Report defects, limitations, uncertainties and architectural concerns explicitly.
 - Support qualification claims with evidence.
 - As the implementer, push only to the assigned `develop/<work-item>` branch. Follow [CONTRIBUTING.md](CONTRIBUTING.md), open a draft PR against `main` and pause for review at the designated checkpoint.
