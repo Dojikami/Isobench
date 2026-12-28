@@ -402,8 +402,10 @@ impl Channels {
     }
 }
 
-fn control(cleaning: Arc<AtomicBool>) -> mpsc::Receiver<Value> {
-    let (tx, rx) = mpsc::sync_channel(1);
+fn control(on_eof: impl FnOnce() + Send + 'static) -> mpsc::Receiver<Value> {
+    // One activation or renewal can be in flight when authority is lost.
+    // Keep space for its stop without ever blocking the EOF watchdog.
+    let (tx, rx) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         loop {
@@ -426,7 +428,7 @@ fn control(cleaning: Arc<AtomicBool>) -> mpsc::Receiver<Value> {
             }
         }
         drop(tx);
-        eof_fence(&cleaning);
+        on_eof();
     });
     rx
 }
@@ -532,7 +534,7 @@ pub(super) use allocation::Authority;
 // Keep ownership through the terminal observation window. No renewals,
 // service effects or late results are permitted during this wait.
 pub(super) async fn observe_stop(link: &mut Link, session: &mut Session) {
-    link.stop(session);
+    link.stop(session, None);
     let until = Instant::now() + OBSERVE;
     while Instant::now() < until && session.poll().is_ok() {
         crate::runtime::turn().await;
@@ -553,7 +555,8 @@ pub(super) fn refusal(offer: &str) -> Value {
 
 pub fn run() -> Result<()> {
     let cleaning = Arc::new(AtomicBool::new(false));
-    let input = control(cleaning.clone());
+    let terminal = cleaning.clone();
+    let input = control(move || eof_fence(&terminal));
     let mut channels = Channels::default();
     let mut controller = None;
     while let Ok(start) = input.recv() {
@@ -702,8 +705,14 @@ pub fn run() -> Result<()> {
         }
         let deadline =
             (accepted_at + Duration::from_millis(valid)).min(b.started + Duration::from_secs(300));
-        let lease =
-            control::Lease::activate_direct(&input, &owner, &confirmation, expires, deadline)?;
+        let lease = control::Lease::activate_direct(
+            &input,
+            &owner,
+            &confirmation,
+            expires,
+            deadline,
+            &mut journal,
+        )?;
         journal.append(
             "dispatch_intent",
             json!({"control":lease.progress(),"authority":activation["authority"],"execution":activation["execution"],
@@ -732,10 +741,11 @@ pub fn run() -> Result<()> {
         allocation::fence(&lease, &cleaning);
         let Ok(value) = result else {
             let ceased = channels.close(None).is_empty();
-            journal.append(
-                "stop",
-                json!({"cessation":"unconfirmed","local_ceased":ceased}),
-            )?;
+            let mut data = json!({"cessation":"unconfirmed","local_ceased":ceased});
+            if let Some(note) = lease.restriction(Duration::ZERO) {
+                data["restriction"] = note;
+            }
+            journal.append("stop", data)?;
             break;
         };
         let reuse = reuse && adapter.idle();

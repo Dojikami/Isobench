@@ -149,6 +149,37 @@ pub(super) struct Teardown {
     // Preserve the exact canonical seal of every historical observation.
     #[serde(default, skip_serializing_if = "StopFailures::is_empty")]
     pub stop_failures: StopFailures,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction: Option<Value>,
+}
+
+pub(super) fn valid_restriction(note: &Value, activated: i64) -> bool {
+    let s = &note["scope"];
+    let id = |key: &str| s[key].as_str().is_some_and(crate::valid_id);
+    let scope = match s.as_object().map(|o| o.len()) {
+        Some(1) => id("experiment"),
+        Some(2) => {
+            (id("experiment") && id("evaluation"))
+                || (id("grant")
+                    && s["revision"]
+                        .as_i64()
+                        .is_some_and(|r| r > 1 && note["revision"].as_i64().is_some_and(|v| r < v)))
+        }
+        Some(4) => {
+            s["rule"] == "deny"
+                && ["actor", "target"]
+                    .iter()
+                    .all(|key| s[*key] == "*" || s[*key].as_str().is_some_and(wire::id))
+                && s["action"].as_str().is_some_and(wire::id)
+        }
+        _ => false,
+    };
+    scope
+        && note.as_object().is_some_and(|o| o.len() == 5)
+        && note["command_id"].as_str().is_some_and(crate::valid_id)
+        && note["initiator"].as_str().is_some_and(wire::id)
+        && note["revision"].as_i64().is_some_and(|r| r > activated)
+        && note["effect"] == "admission_closed"
 }
 fn teardown_digest(op: &str, seq: u32, head: &str, note: &Teardown) -> Result<String> {
     digest(&("supervision.teardown/1", op, seq, head, note))
@@ -382,6 +413,10 @@ pub(super) fn read_segment(
                 && (!note.transport_ceased || note.stop_failures.is_empty())
                 && control["owner"] == note.owner
                 && control["revision"] == note.revision
+                && note
+                    .restriction
+                    .as_ref()
+                    .is_none_or(|r| valid_restriction(r, note.revision))
                 && checked["progress"] == json!(note.progress),
             "invalid teardown evidence"
         );

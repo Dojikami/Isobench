@@ -243,8 +243,14 @@ async fn receive(
                     let reply = session.receive(deadline, || {
                         ensure!(allowed(db, op, activated)?, "authority lost");
                         Ok(())
-                    })?;
-                    ensure!(allowed(db, op, activated)?, "authority lost");
+                    });
+                    if !allowed(db, op, activated)? {
+                        if let Some(lease) = link.as_deref_mut() {
+                            lease.restrict(session, &db.db, op);
+                        }
+                        anyhow::bail!("authority lost");
+                    }
+                    let reply = reply?;
                     if let Some(ref mut lease) = link {
                         if let Some(value) = lease.respond(session, reply, deadline, None)? {
                             return Ok(value);
@@ -270,7 +276,7 @@ async fn poll_supervisor(
     loop {
         if !allowed(&writer.borrow(), op, activated)? {
             if let Some(lease) = link {
-                lease.stop(session)
+                lease.restrict(session, &writer.borrow().db, op)
             }
             anyhow::bail!("authority lost")
         }

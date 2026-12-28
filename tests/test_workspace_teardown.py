@@ -102,7 +102,8 @@ class Teardown(WorkspaceFixture):
         control = rows[2]["data"]["control"]
         for field in ("owner", "revision"):
             self.assertEqual(note[field], control[field])
-        fields = ("owner", "revision", "elapsed_us", "stop_sent", "transport_ceased", "progress")
+        self.assertEqual(note["restriction"]["effect"], "admission_closed")
+        fields = ("owner", "revision", "elapsed_us", "stop_sent", "transport_ceased", "progress", "restriction")
         binding = ["supervision.teardown/1", self.op, len(rows), pins[-64:].decode(),
                    {k: note[k] for k in fields}]
         seal = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
@@ -133,7 +134,9 @@ class Teardown(WorkspaceFixture):
         changed = bytearray(original)
         changed[len(self.pins) + 1] ^= 1
         replay = original + original[len(self.pins):]
-        for bad in (changed, original[:-1], replay):
+        altered = original.replace(b'"initiator":"local"', b'"initiator":"other"')
+        self.assertNotEqual(altered, original)
+        for bad in (changed, original[:-1], replay, altered):
             self.witness.write_bytes(bad)
             self.cli("integrity", error="Error")
         self.witness.write_bytes(original)

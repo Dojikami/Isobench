@@ -67,6 +67,8 @@ enum Change {
     },
     #[serde(rename = "grant.revoke/1")]
     Revoke { grant: String, revision: i64 },
+    #[serde(rename = "restriction.reconcile/1")]
+    Reconcile { command: String },
     #[serde(rename = "policy.set/1")]
     Policy {
         actor: String,
@@ -99,12 +101,31 @@ fn scope(action: &str, target: &str) -> Result<()> {
     );
     Ok(())
 }
-fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
+fn changes(db: &Connection, h: &History, c: Change, cmd: &str) -> Result<Value> {
     let issuer = h.actor();
     let rev = h.next_revision();
     let key = id();
     // A represented actor can only issue a narrower child of its own grant.
+    let mut restriction = None;
     match &c {
+        Change::Revoke { grant, revision } => {
+            restriction = Some((
+                Restriction::administer(db, h)?,
+                json!({"grant":grant,"revision":revision}),
+            ));
+        }
+        Change::Policy {
+            actor,
+            action,
+            target,
+            rule,
+            ..
+        } if rule == "deny" => {
+            restriction = Some((
+                Restriction::administer(db, h)?,
+                json!({"actor":actor,"action":action,"target":target,"rule":rule}),
+            ));
+        }
         Change::Grant {
             parent: Some(parent),
             action,
@@ -128,6 +149,10 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
     }
     let mut response = json!({"revision":rev});
     match c {
+        Change::Reconcile { command } => {
+            restriction::reconcile(db, h, &command)?;
+            response["reconciled"] = command.into();
+        }
         Change::Team(team) => {
             response["organization"] = team.apply(db, h)?.into();
         }
@@ -239,6 +264,9 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
         } => {
             scope(&action, &target)?;
             ensure!(actor == "*" || exists(db, &actor)?, "unknown_actor");
+            if rule == "allow" {
+                restriction::require_reconciled_policy(db, &actor, &action, &target)?;
+            }
             match rule.as_str() {
                 "allow" | "deny" => ensure!(bound.is_none(), "unexpected_bound"),
                 "live_revocation" => ensure!(
@@ -262,8 +290,14 @@ fn changes(db: &Connection, h: &History, c: Change) -> Result<Value> {
             response["rule"] = rule.into();
         }
     }
-    response["reassessed"] = assignment::reassess(db, h)?.into();
+    let review = assignment::reassess(db, h, restriction.is_some())?;
+    response["reassessed"] = review.count.into();
     crate::organization::restrict(db)?;
+    if let Some((verified, scope)) = restriction {
+        let effect = json!({"fenced":review.fenced,"incomplete":review.incomplete});
+        response["restriction"] =
+            verified.finish(h, cmd, scope, effect, !review.incomplete.is_empty())?;
+    }
     Ok(response)
 }
 fn apply(store: &mut Store, file: &Path, cmd: String) -> Result<Value> {
@@ -309,7 +343,7 @@ fn apply(store: &mut Store, file: &Path, cmd: String) -> Result<Value> {
     );
     let change: Change =
         serde_json::from_value(input).map_err(|_| anyhow::anyhow!("invalid_change"))?;
-    let mut response = changes(&tx, h, change)?;
+    let mut response = changes(&tx, h, change, &cmd)?;
     response["command_id"] = cmd.clone().into();
     response["issuer"] = h.actor().into();
     tx.execute(
@@ -418,7 +452,8 @@ impl Cli {
                             .push(json!({"digest":sha,"record":log,"transaction":links.get(&sha)}));
                     }
                 }
-                Ok(json!({"access":entries}))
+                let pending = restriction::outstanding(&store.db, actor.as_deref())?;
+                Ok(json!({"access":entries,"pending_restrictions":pending}))
             }
             Self::Affected {
                 grant,

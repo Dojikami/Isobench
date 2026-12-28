@@ -73,6 +73,8 @@ impl Prefix {
         let mut rest = bytes.as_slice();
         let mut head = hash(self.operation.as_bytes());
         let mut result = None;
+        let mut issued = None;
+        let mut activated = None;
         for seq in 1..=4 {
             if rest.is_empty() && seq > 2 {
                 break;
@@ -91,16 +93,40 @@ impl Prefix {
             ensure!(
                 canonical(&v)? == raw
                     && match seq {
-                        1 => event == "received",
+                        1 => {
+                            let plan = &v["data"]["allocation"];
+                            if plan["parent"] == self.operation && plan["tool"].is_null() {
+                                issued = v["data"]["owner"]["issued_revision"].as_i64();
+                            }
+                            event == "received"
+                        }
                         2 =>
                             head == self.head
                                 && (event == "accepted" || (event == "refused" && tail.is_empty())),
-                        3 => event == "dispatch_intent",
+                        3 if event == "stop" => {
+                            let data = &v["data"];
+                            tail.is_empty()
+                                && data.as_object().is_some_and(|o| o.len() == 3)
+                                && data["cessation"] == "unconfirmed"
+                                && data["authority_revision"].as_i64().is_some_and(|rev| {
+                                    issued.is_some_and(|i| i > 0 && i < rev)
+                                        && journal::valid_restriction(&data["restriction"], rev)
+                                })
+                        }
+                        3 => {
+                            activated = v["data"]["control"]["revision"].as_i64();
+                            event == "dispatch_intent"
+                        }
                         4 => match event {
-                            "stop" =>
-                                v["data"] == json!({"cessation":"unconfirmed"})
-                                    || [true, false].into_iter().any(|ceased| v["data"]
-                                        == json!({"cessation":"unconfirmed","local_ceased":ceased})),
+                            "stop" => {
+                                let mut data = v["data"].clone();
+                                let note =
+                                    data.as_object_mut().and_then(|o| o.remove("restriction"));
+                                note.is_none_or(|r| activated.is_some_and(|a| journal::valid_restriction(&r,a)))
+                                    && (data == json!({"cessation":"unconfirmed"})
+                                        || [true, false].into_iter().any(|ceased| data
+                                            == json!({"cessation":"unconfirmed","local_ceased":ceased})))
+                            }
                             "observed" => v["data"]["digest"]
                                 .as_str()
                                 .is_some_and(crate::catalog::sha),
@@ -427,4 +453,129 @@ pub fn acknowledge(store: &mut Store, backup: Option<&Path>) -> Result<Value> {
     Ok(
         json!({"acknowledgement":format!("{key}_through"),"count":messages.len(),"withheld":withheld}),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn stop_during_direct_confirmation() -> Result<()> {
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "ISOBENCH_TEST_DIRECT_CONFIRMATION";
+    let op = "a".repeat(32);
+    let restriction = json!({"command_id":"b".repeat(32),"initiator":"operator",
+        "scope":{"experiment":"c".repeat(32)},"revision":10});
+    let stop = |owner: &Value| {
+        json!({"schema":"supervision.stop/1","owner":owner,
+        "revision":9,"restriction":restriction})
+    };
+    if let Ok(mode) = std::env::var(CHILD) {
+        let owner: Owner = serde_json::from_value(json!({"installation":crate::id(),
+            "generation":"1","controller":crate::id(),"supervisor":std::process::id(),
+            "assignment":crate::id(),"ownership":1,"operation":op,
+            "fingerprint":hash(b"direct"),"issued_revision":8}))?;
+        let confirmation = Link::new(&owner, 9)?.confirm(json!({}));
+        let mut log = Journal::create(&op)?;
+        log.append(
+            "received",
+            json!({"owner":owner,"allocation":{"parent":op}}),
+        )?;
+        log.append("accepted", json!({}))?;
+        log.reply(confirmation.clone())?;
+        let (closed, eof) = mpsc::sync_channel(1);
+        let input = control(move || {
+            let _ = closed.send(());
+        });
+        if mode != "challenge" {
+            // Hold the consumer until the production reader has processed
+            // both frames. A full queue must never turn a stop into bare EOF.
+            eof.recv_timeout(Duration::from_secs(5))?;
+            let first = input.try_recv()?;
+            if mode == "renewal" {
+                assert_eq!(first["schema"], "supervision.renew/1");
+                assert_eq!(input.try_recv()?, stop(&confirmation["owner"]));
+                return Ok(());
+            }
+            assert_eq!(first, confirmation);
+        }
+        let activation = control::Lease::activate_direct(
+            &input,
+            &owner,
+            &confirmation,
+            governance::now()? + 30,
+            Instant::now() + Duration::from_secs(5),
+            &mut log,
+        );
+        assert!(activation.is_err(), "stop granted dispatch authority");
+        return Ok(());
+    }
+
+    for mode in ["queued", "renewal", "challenge"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("supervisor"))?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["stop_during_direct_confirmation", "--quiet", "--nocapture"])
+            .env(CHILD, mode)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Respond to the first real challenge without racing a timer or a worker.
+        let mut output = io::BufReader::new(child.stdout.take().unwrap());
+        let mut frames = output
+            .by_ref()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(&line.ok()?).ok());
+        let accepted = frames.next().context("no acceptance")?;
+        assert_eq!(accepted["sequence"], 2);
+        if mode == "challenge" {
+            let status = frames.next().context("missing challenge")?;
+            assert_eq!(status["schema"], "supervision.status/1");
+            assert_eq!(status["round"], 1);
+            assert_eq!(status["revision"], 9);
+            writeln!(child.stdin.as_mut().unwrap(), "{}", stop(&status["owner"]))?;
+        } else {
+            let confirmation = &accepted["value"];
+            let owner = &confirmation["owner"];
+            let first = if mode == "renewal" {
+                json!({"schema":"supervision.renew/1","owner":owner,
+                    "revision":9,"round":1,"challenge":crate::id()})
+            } else {
+                confirmation.clone()
+            };
+            writeln!(child.stdin.take().unwrap(), "{first}\n{}", stop(owner))?;
+        }
+        let mut tail = String::new();
+        output.read_to_string(&mut tail)?;
+        assert!(child.wait()?.success(), "{tail}");
+        if mode == "renewal" {
+            continue;
+        }
+
+        // Reopen only after the supervisor exits. The accepted cursor stays at two.
+        let guard = root.join("allocations");
+        let mut prefix = Prefix {
+            operation: op.clone(),
+            sequence: 2,
+            head: accepted["head"].as_str().unwrap().into(),
+            delegated: false,
+            suffix: None,
+        };
+        prefix.suffix = prefix.suffix(root, &guard)?;
+        let suffix = prefix.suffix.as_ref().context("missing stop")?;
+        assert_eq!((suffix.sequence, suffix.event.as_str()), (3, "stop"));
+        assert!(prefix.verify(root, &guard)?);
+        let backup = root.join("backup");
+        prefix.backup(root, &guard, &backup)?;
+        let mut expected = restriction.clone();
+        expected["effect"] = json!("admission_closed");
+        for dir in [root, backup.as_path()] {
+            let mut file = File::open(dir.join("supervisor").join(format!("{op}.log")))?;
+            let rows = journal::prefix(&mut file, &op, 3, &suffix.head, None)?;
+            assert_eq!(rows[2]["data"]["restriction"], expected);
+            assert_eq!(rows[2]["data"]["cessation"], "unconfirmed");
+            assert!(rows.iter().all(|row| row["event"] != "dispatch_intent"));
+        }
+    }
+    Ok(())
 }

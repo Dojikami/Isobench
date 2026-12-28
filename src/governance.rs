@@ -2,6 +2,7 @@
 //! revisions. A decision authorizes one controller action, never a service call.
 mod assignment;
 mod management;
+mod restriction;
 use crate::{
     integrity::History,
     storage::{Store, id},
@@ -9,6 +10,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 pub use assignment::{fence, index, issue};
 pub use management::Cli;
+pub(crate) use restriction::Restriction;
+pub(crate) use restriction::stop_evidence;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -292,20 +295,49 @@ pub(super) fn decide(
     target: &str,
     context: Value,
 ) -> Result<Decision> {
-    decide_with_path(db, h, actor, action, target, context, None)
+    let check = evaluate(db, h, actor, action, target, context, None)?;
+    check.record(h)?.context("access_audit_unavailable")
+}
+
+// A resolved check cannot be indexed, dispatched or used as an Exchange.
+// Only publication of the protected record yields a Decision.
+struct Check<'a> {
+    scope: Scope<'a>,
+    context: Value,
+    path: PathEvidence,
+    denied: Option<&'static str>,
+}
+
+impl Check<'_> {
+    fn record(self, h: &History) -> Result<Option<Decision>> {
+        let s = self.scope;
+        let evidence = json!({"actor":s.actor,"action":s.action,"target":s.target,"time":s.at,
+            "allowed":self.denied.is_none(),"reason":self.denied,"authority":self.path,"context":self.context});
+        let Some(digest) = h.try_access(&evidence)? else {
+            return Ok(None);
+        };
+        Ok(Some(Decision {
+            digest,
+            actor: s.actor.into(),
+            action: s.action.into(),
+            target: s.target.into(),
+            path: self.path,
+            denied: self.denied,
+        }))
+    }
 }
 
 // Preserve the selected chain on reassessment only if it still satisfies
 // every identity, scope, policy, expiry and revocation check.
-fn decide_with_path(
+fn evaluate<'a>(
     db: &Connection,
     h: &History,
-    actor: &str,
-    action: &str,
-    target: &str,
+    actor: &'a str,
+    action: &'a str,
+    target: &'a str,
     context: Value,
     preferred: Option<&str>,
-) -> Result<Decision> {
+) -> Result<Check<'a>> {
     let s = Scope {
         actor,
         action,
@@ -313,16 +345,15 @@ fn decide_with_path(
         at: now()?,
     };
     let mut p = PathEvidence::default();
-    let denied = resolve(db, h, &s, &mut p, preferred)?;
-    let digest = h.access(
-        &json!({"actor":actor,"action":action,"target":target,"time":s.at,
-        "allowed":denied.is_none(),"reason":denied,"authority":p,"context":context}),
-    )?;
-    Ok(Decision {
-        digest,
-        actor: actor.into(),
-        action: action.into(),
-        target: target.into(),
+    let mut denied = resolve(db, h, &s, &mut p, preferred)?;
+    // Fresh authority, including represented cancellation, must respect
+    // pending revocations. Reassessment verifies the indexed path separately.
+    if preferred.is_none() && denied.is_none() && restriction::pending(db, &s)? {
+        denied = Some("restriction_pending");
+    }
+    Ok(Check {
+        scope: s,
+        context,
         path: p,
         denied,
     })

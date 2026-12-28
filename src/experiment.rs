@@ -618,7 +618,11 @@ fn accept(
         | Action::Settle { experiment, .. }
         | Action::Reconcile { experiment, .. } => ("account", experiment.as_str()),
     };
-    store.permit(action, scope)?;
+    if action == "cancel" {
+        crate::governance::Restriction::cancel(&store.db, &store.history, scope)?;
+    } else {
+        store.permit(action, scope)?;
+    }
     let mut cancellation = Vec::new();
     let mut effect = None;
     let load = || Installation::load(profile.context("installation_required")?);
@@ -760,7 +764,16 @@ fn accept(
         receipt(&tx, &store.history, &cmd.command_id, Some(sha))?.is_none(),
         "concurrent_delivery"
     );
-    crate::governance::authorize(&tx, &store.history, action, scope)?;
+    let restriction = if action == "cancel" {
+        Some(crate::governance::Restriction::cancel(
+            &tx,
+            &store.history,
+            scope,
+        )?)
+    } else {
+        crate::governance::authorize(&tx, &store.history, action, scope)?;
+        None
+    };
     if let Action::Replicate { source, .. } = &cmd.request {
         replication::authorize(&tx, &store.history, source)?;
         if prepared
@@ -803,7 +816,20 @@ fn accept(
             (&owner, &cmd.command_id),
         )?
     };
-    let result = json!({"schema":"receipt/1","command_id":cmd.command_id,"fingerprint":sha,"references":references});
+    let mut result = json!({"schema":"receipt/1","command_id":cmd.command_id,"fingerprint":sha,"references":references});
+    if let Some(restriction) = restriction {
+        let mut target = json!({"experiment":scope});
+        if let Action::CancelEvaluation { evaluation, .. } = &cmd.request {
+            target["evaluation"] = json!(evaluation);
+        }
+        result["restriction"] = restriction.finish(
+            &store.history,
+            cmd.command_id.as_str(),
+            target,
+            references["state"].clone(),
+            false,
+        )?;
+    }
     let bytes = commands::canonical(&result)?;
     ensure!(bytes.len() <= commands::FRAME, "receipt_too_large");
     tx.execute(
@@ -979,6 +1005,7 @@ pub fn resume_error(err: anyhow::Error) -> anyhow::Error {
     if matches!(
         err.to_string().as_str(),
         "grant_denied"
+            | "restriction_pending"
             | "role_denied"
             | "policy_denied"
             | "representation_denied"
@@ -1036,6 +1063,7 @@ pub fn public_error(e: anyhow::Error) -> Value {
             | "resume_accepted_action_denied"
             | "representation_denied"
             | "grant_denied"
+            | "restriction_pending"
             | "policy_denied"
             | "role_denied"
             | "receipt_actor_mismatch"
@@ -1181,6 +1209,15 @@ pub(crate) mod tests {
     }
     #[test]
     fn revocation_rechecks_an_issued_assignment_without_claiming_a_stop() {
+        issued_revocation(false);
+    }
+
+    #[test]
+    fn a_fenced_offer_cannot_use_an_unrecorded_replacement_path() {
+        issued_revocation(true);
+    }
+
+    fn issued_revocation(outage: bool) {
         let (temp, store, e, mut record) = pending();
         drop(store);
         let apply = |change: Value| {
@@ -1240,6 +1277,40 @@ pub(crate) mod tests {
             .run(temp.path(), None, &mut crate::storage::Session::default())
             .unwrap()
         };
+        if outage {
+            let mut store = Store::open(temp.path(), true).unwrap();
+            let access = store.history.guard().join("access");
+            let saved = temp.path().join("saved");
+            std::fs::rename(&access, &saved).unwrap();
+            let file = temp.path().join("admin.json");
+            let change = json!({"schema":"grant.revoke/1","grant":first["grant"],"revision":first["revision"]});
+            std::fs::write(&file, serde_json::to_vec(&change).unwrap()).unwrap();
+            let result = crate::governance::Cli::Apply {
+                file,
+                command_id: None,
+            }
+            .run(
+                temp.path(),
+                None,
+                &mut crate::storage::Session {
+                    resident: Some(&mut store),
+                    local: None,
+                },
+            )
+            .unwrap();
+            std::fs::rename(saved, access).unwrap();
+            drop(store);
+            assert_eq!(result["restriction"]["recording"], "pending");
+            assert_eq!(affected(&first)["decisions"][0]["reason"], "authority_lost");
+            apply(json!({"schema":"restriction.reconcile/1","command":result["command_id"]}));
+            let store = Store::open(temp.path(), true)
+                .unwrap()
+                .acting(Some("worker"))
+                .unwrap();
+            store.permit("execute", e.as_str()).unwrap();
+            assert!(store.exchange(&request, &"a".repeat(64)).is_err());
+            return;
+        }
         assert_eq!(revoke(&first)["reassessed"], 1);
         assert_eq!(
             affected(&first)["decisions"][0]["last_decision_permitted"],

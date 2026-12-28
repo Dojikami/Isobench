@@ -560,6 +560,7 @@ pub(super) fn run(
             transport_ceased,
             stop_failures,
             progress: finish["progress"].as_array().cloned().unwrap_or_default(),
+            restriction: work.lease.restriction(Duration::from_millis(400)),
         })?;
         return Err(err);
     }

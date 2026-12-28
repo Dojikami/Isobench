@@ -101,6 +101,10 @@ pub(crate) async fn execute(
         poll_supervisor(writer, &mut session, op, deadline, Some(&mut link)).await
     }
     .await;
+    // Keep the pipe open for bounded role cleanup and terminal journal sync.
+    if response.is_err() {
+        observe_stop(&mut link, &mut session).await;
+    }
     let s = &mut **writer.borrow_mut();
     s.check_session()?;
     if !running(s, r, op)? {
@@ -198,14 +202,30 @@ pub(super) fn run(frame: &Value, input: &mpsc::Receiver<Value>) -> Result<()> {
             json!({"failure":Failure::Restricted})
         }
         Ok(output) => json!({"sha":evidence::save(&dir.join("output.json"),&output)?}),
-        Err(err) if err.is::<supervision::Unconfirmed>() => return Err(err),
+        Err(err) if err.is::<supervision::Unconfirmed>() => {
+            record_stop(&mut journal, &lease)?;
+            return Err(err);
+        }
         Err(err) if err.is::<supervision::Deadline>() => json!({"failure":Failure::Deadline}),
         Err(_) => json!({"failure":Failure::Unavailable}),
     };
-    lease.check()?;
+    if let Err(err) = lease.check() {
+        record_stop(&mut journal, &lease)?;
+        return Err(err);
+    }
     journal.append(
         "observed",
         json!({"digest":digest(&result)?,"control":lease.progress()}),
     )?;
     journal.reply(result)
+}
+
+fn record_stop(journal: &mut Journal, lease: &control::Lease<'_>) -> Result<()> {
+    if let Some(note) = lease.restriction(Duration::ZERO) {
+        journal.append(
+            "stop",
+            json!({"cessation":"unconfirmed","restriction":note}),
+        )?;
+    }
+    Ok(())
 }

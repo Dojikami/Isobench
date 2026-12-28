@@ -127,6 +127,7 @@ derives the issuer and rejects unknown fields. See the
 | `representation.issue/1` | `actor`, `action`, `target`, `expires`. A wildcard action requires a wildcard target. |
 | `grant.issue/1` | `subject`, `action`, `target`, `expires`, optional `delegable` (default false) and optional `parent` grant ID |
 | `grant.revoke/1` | Exact `grant` and `revision` for a grant or representation |
+| `restriction.reconcile/1` | Administrator only. Set `command` to the original pending restriction's command ID. |
 | `policy.set/1` | `actor` or `*`, `action`, `target`, `rule` and any required integer `bound` |
 
 To delegate, act as the subject of a delegable parent and name that parent.
@@ -186,6 +187,65 @@ Each active assignment keeps its original expiry. A shorter fallback
 or a denial fences the assignment even if another grant later becomes
 available. Policies requiring a guaranteed revocation delay continue to
 block execution.
+
+## Recover a missing restriction audit
+
+If access file creation fails while the controller and control channel remain
+healthy, verified cancellations, exact grant revocations and policy denials
+still take effect. The command receipt's `restriction` identifies the initiator,
+scope, controller revision and enforcement outcome. `recording` is `pending`
+if any required access write failed, or `recorded` otherwise. The controller
+retains the receipt in its existing transaction history. A fence closes
+admission. Only separate termination evidence can establish cessation.
+
+Of the policy rules, only a new `deny` can take effect with a pending
+access record. Applying `live_revocation`, `retention_limit`, `managed_key`
+or `allow` still requires a successful access write. Existing policies
+continue to apply during the outage.
+
+When the supervisor receives the restriction on its active control channel,
+the direct stop record or sealed allocation teardown includes a `restriction`
+with the same `command_id`, `initiator`, `scope` and `revision` as the receipt.
+The supervisor records its own observed effect, `admission_closed`. Check the
+separate local or transport observations for evidence of termination. Older
+journals and stops without a matching control message can lack this field.
+Journal acknowledgement and backup retain the original evidence.
+
+If a direct supervisor receives a verified stop during initial confirmation,
+the journal ends with `accepted` followed by `stop`. The stop carries the
+activation's `authority_revision` and the newer restriction. No dispatch intent
+was issued. Cessation remains unconfirmed.
+
+Revocation reassesses the whole assignment. `enforcement.fenced` identifies
+assignments that lost authority or could not record a changed permission path.
+`enforcement.incomplete` identifies incomplete reassessment records. For these,
+`last_decision_permitted` in `governance affected` describes the last indexed
+decision. Check the assignment state and reason as well. Unchanged verified
+paths keep their existing limits. Grants and new dispatch still require
+successful access writes.
+
+After restoring access storage, run `governance audit` as the administrator.
+Inspect `pending_restrictions`, including any command whose reply was lost.
+For each entry, check the affected operations and supervisor evidence, then
+submit a fresh command using the original restriction ID.
+
+```sh
+echo '{"schema":"restriction.reconcile/1","command":"ORIGINAL_COMMAND_ID"}' > "$change"
+"$app" governance apply "$change"
+"$app" governance audit
+```
+
+The controller checks the retained effect and records reconciliation separately.
+Replaying the original command returns its historical outcome subject to current
+read permissions. Restart and replacement grants leave pending restrictions in
+force. A pending revocation blocks fresh use of the affected permissions,
+including non-execution actions and wildcard delegations that cover a suspended
+target. Independent scopes and the custodian's recovery permissions remain
+subject to their usual checks. Reconciliation never reopens cancelled work,
+renews a fenced assignment or releases an uncertain reservation. New work
+requires current authority.
+Missing prior evidence, broken ownership and incomplete history publication
+remain subject to the existing integrity and recovery checks.
 
 ## Review an inference or tool request
 

@@ -227,6 +227,13 @@ impl History {
         self.seq + 1
     }
     pub fn access(&self, decision: &Value) -> Result<String> {
+        self.try_access(decision)?
+            .context("access_audit_unavailable")
+    }
+
+    // Only a failed create is deferrable for a verified restriction. Ownership,
+    // encoding, readback and integrity errors still invalidate the operation.
+    pub(crate) fn try_access(&self, decision: &Value) -> Result<Option<String>> {
         if let Some(live) = &self.live {
             live.validate(None)?;
         }
@@ -239,10 +246,12 @@ impl History {
         );
         let sha = hash(&bytes);
         let path = self.guard.join("access").join(format!("{sha}.json"));
-        evidence::protected(&path, &bytes).context("access_audit_unavailable")?;
+        if evidence::protected(&path, &bytes).is_err() {
+            return Ok(None);
+        }
         verify_protected(&path, &bytes)?;
         self.checks.borrow_mut().push(sha.clone());
-        Ok(sha)
+        Ok(Some(sha))
     }
     pub fn read_access(&self, sha: &str) -> Result<Value> {
         ensure!(

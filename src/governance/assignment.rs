@@ -111,7 +111,7 @@ impl Store {
             "SELECT o.activity,o.assignment FROM operations o JOIN assignments a ON a.id=o.assignment
             JOIN assignment_authority d ON d.assignment=a.id
             WHERE o.id=? AND o.run=? AND o.request_sha=? AND o.actor=? AND o.state='running'
-            AND a.state=? AND a.revision=? AND a.supervisor='local-restricted' AND a.ownership=1
+            AND a.state=? AND a.revision=? AND a.supervisor='local-restricted' AND a.ownership=1 AND a.reason IS NULL
             AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)
             AND d.permitted AND d.actor=? AND d.action=? AND d.target=?",
             params![b.operation,b.run,request_sha,h.actor(),"issued",1,h.actor(),d.action,target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -163,9 +163,15 @@ impl Store {
     }
 }
 
+pub(super) struct Review {
+    pub count: usize,
+    pub fenced: BTreeSet<String>,
+    pub incomplete: BTreeSet<String>,
+}
+
 // A waiting call admits control changes. Revocation can interrupt the
 // transport but cannot prove that the service has stopped.
-pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
+pub(super) fn reassess(db: &Connection, h: &History, restrictive: bool) -> Result<Review> {
     let mut stmt=db.prepare("SELECT a.id,d.actor,d.action,d.target,d.expires,d.decision FROM assignments a JOIN assignment_authority d ON d.assignment=a.id
         WHERE a.state IN ('issued','active') AND d.revision=(SELECT MAX(revision) FROM assignment_authority WHERE assignment=a.id)")?;
     let rows = stmt
@@ -180,8 +186,10 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut checks = std::collections::BTreeMap::new();
+    let mut fenced = BTreeSet::new();
     for (id, actor, action, target, previous_expiry, previous) in &rows {
-        let d = decide_with_path(
+        let check = evaluate(
             db,
             h,
             actor,
@@ -190,17 +198,74 @@ pub fn reassess(db: &Connection, h: &History) -> Result<usize> {
             json!({"assignment":id,"revision":h.next_revision(),"phase":"reassessment","previous":previous}),
             Some(previous),
         )?;
-        index(db, h, id, &d)?;
         // A shorter replacement path must not leave an older, longer
         // lease in force. Only a new assignment can obtain new authority.
-        if d.denied.is_some()
-            || d.expires()
+        if check.denied.is_some()
+            || check
+                .path
+                .expires
                 .is_some_and(|end| previous_expiry.is_none_or(|old| end < old))
         {
+            fenced.insert(id.clone());
+        }
+        checks
+            .entry(id)
+            .or_insert_with(Vec::new)
+            .push((previous, check));
+    }
+    // Close admission under the supervisor's existing journal lock before
+    // attempting access publication. Never install a partial MAX(revision)
+    // set or point the index at an access file that could not be written.
+    if restrictive {
+        for id in &fenced {
             fence(db, h, id)?;
         }
     }
-    Ok(rows.iter().map(|r| &r.0).collect::<BTreeSet<_>>().len())
+    let mut incomplete = BTreeSet::new();
+    let count = checks.len();
+    for (id, group) in checks {
+        let mut recorded = Vec::new();
+        let mut changed = false;
+        for (previous, check) in group {
+            if restrictive && !fenced.contains(id) {
+                let mut stmt = db.prepare_cached(
+                    "SELECT grant_id,revision FROM assignment_grants WHERE decision=?",
+                )?;
+                let prior = stmt
+                    .query_map([previous], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<BTreeSet<(String, i64)>>>()?;
+                changed |= prior.len() != check.path.grants.len()
+                    || check.path.grants.iter().any(|g| !prior.contains(g));
+            }
+            if let Some(d) = check.record(h)? {
+                recorded.push(d);
+            } else {
+                ensure!(restrictive, "access_audit_unavailable");
+                incomplete.insert(id.clone());
+            }
+        }
+        // A changed path needs a complete recorded replacement. An unrelated
+        // assignment can still rely on its unchanged, verified decision set.
+        if incomplete.contains(id) {
+            if changed && fenced.insert(id.clone()) {
+                fence(db, h, id)?;
+            }
+        } else {
+            for d in recorded {
+                index(db, h, id, &d)?;
+            }
+        }
+    }
+    if !restrictive {
+        for id in &fenced {
+            fence(db, h, id)?;
+        }
+    }
+    Ok(Review {
+        count,
+        fenced,
+        incomplete,
+    })
 }
 
 pub fn fence(db: &Connection, h: &History, id: &str) -> Result<()> {
@@ -226,14 +291,14 @@ pub fn affected(
     let db = &store.db;
     let mut stmt=db.prepare(
         "SELECT d.assignment,d.decision,d.revision,d.actor,d.action,d.target,d.permitted,a.state,o.id,o.reconciliation,
-         (SELECT permitted FROM assignment_authority WHERE assignment=a.id AND action=d.action ORDER BY revision DESC LIMIT 1),o.state
+         (SELECT permitted FROM assignment_authority WHERE assignment=a.id AND action=d.action ORDER BY revision DESC LIMIT 1),o.state,a.reason
          FROM assignment_authority d JOIN assignments a ON a.id=d.assignment JOIN operations o ON o.assignment=a.id
          WHERE EXISTS(SELECT 1 FROM assignment_grants g WHERE g.decision=d.decision AND g.grant_id=?1 AND (?2 IS NULL OR g.revision=?2))
          OR EXISTS(SELECT 1 FROM assignment_policies p WHERE p.decision=d.decision AND p.revision=?3) ORDER BY d.revision,a.rowid")?;
     let rows=stmt.query_map(params![grant,revision,policy],|r|Ok(json!({
         "assignment":r.get::<_,String>(0)?,"decision":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
         "actor":r.get::<_,String>(3)?,"action":r.get::<_,String>(4)?,"target":r.get::<_,String>(5)?,
-        "permitted_at_revision":r.get::<_,bool>(6)?,"state":r.get::<_,String>(7)?,
+        "permitted_at_revision":r.get::<_,bool>(6)?,"state":r.get::<_,String>(7)?,"reason":r.get::<_,Option<String>>(12)?,
         "operation":r.get::<_,String>(8)?,"reconciliation":r.get::<_,String>(9)?,"last_decision_permitted":r.get::<_,bool>(10)?,"operation_state":r.get::<_,String>(11)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let delegated = crate::storage::version(db)? >= 908;

@@ -5,12 +5,34 @@ import time
 import hashlib
 import sqlite3
 import subprocess
+import unittest
+from contextlib import contextmanager
 
 from test_inference import ServiceFixture
 from test_agent import AgentFixture
 
 
 class Resident:
+    @contextmanager
+    def access_outage(self):
+        # Deny file creation only in this fresh fixture's access directory.
+        # Do not replace watched directories or disturb the controller pipe.
+        access = self.root / "checkpoints" / "access"
+        before = set(access.iterdir())
+        subprocess.run(["icacls", access, "/deny", "*S-1-1-0:(WD)"], check=True, capture_output=True)
+        try:
+            self.cli("governance", "list", error="access_audit_unavailable")
+            yield
+            self.assertEqual(before, set(access.iterdir()))
+            self.assertIsNone(self.controller.poll())
+        finally:
+            subprocess.run(["icacls", access, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+
+    def change(self, change, *args, error=None):
+        path = self.root / "change.json"
+        path.write_text(json.dumps(change))
+        return self.cli("governance", "apply", path, *args, error=error)
+
     def setUp(self):
         super().setUp()
         for name in ("inference", "tool"):
@@ -282,6 +304,46 @@ class Controller(Resident, ServiceFixture):
 
 
 class Governed(Resident, AgentFixture):
+    @unittest.skipUnless(os.name == "nt", "Windows directory-only ACL fault")
+    def test_restriction_replay_and_recovery(self):
+        self.start()
+        grants = self.cli("governance", "list")["grants"]
+        grant, = [g for g in grants if g["subject"] == "coder" and g["action"] == "execute"]
+        revoke = dict(schema="grant.revoke/1", grant=grant["grant"], revision=grant["revision"])
+        issue = dict(schema="grant.issue/1", subject="coder", action="execute",
+                     target=self.e, expires=int(time.time())+3600)
+        cmd = ("--command-id", "3"*32)
+        with self.access_outage():
+            self.cli("--on-behalf-of", "coder", "experiment", "cancel", self.e, error="access_audit_unavailable")
+            self.change(dict(revoke, revision=1), error="access_audit_unavailable")
+            self.change(issue, error="access_audit_unavailable")
+        self.assertEqual(grants, self.cli("governance", "list")["grants"])
+        self.assertEqual(self.show()["runs"][0]["state"], "pending")
+        with self.access_outage():
+            receipt = self.change(revoke, *cmd)
+            self.change(revoke, *cmd, error="access_audit_unavailable")
+            self.change(issue, *cmd, error="access_audit_unavailable")
+            reconcile = dict(schema="restriction.reconcile/1", command=receipt["command_id"])
+            self.change(reconcile, error="access_audit_unavailable")
+        self.assertEqual(receipt["restriction"]["recording"], "pending")
+        self.assertEqual(self.cli("governance", "audit")["pending_restrictions"], [receipt["restriction"]])
+        self.assertEqual(self.cli("governance", "audit", "--actor", "coder")["pending_restrictions"], [])
+        self.assertEqual(self.change(revoke, *cmd), receipt)
+        self.change(issue, *cmd, error="command_conflict")
+        self.change(revoke, error="stale_or_protected_grant")
+        self.change(issue)
+        self.stop()
+        self.serve()
+        self.cli(*self.run_agent, error="restriction_pending")
+        self.assertFalse(self.server.requests)
+        self.assertEqual(self.show()["assignments"], [])
+        self.assertEqual(self.change(reconcile)["reconciled"], receipt["command_id"])
+        self.assertEqual(self.cli("governance", "audit")["pending_restrictions"], [])
+        self.change(reconcile, error="restriction_not_pending")
+        self.cli(*self.run_agent)
+        self.assertEqual(len(self.server.requests), 3)
+        self.cli("integrity")
+
     def test_revoke_during_discovery(self):
         self.start()
         self.server.accept.clear()
