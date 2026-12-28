@@ -28,8 +28,10 @@ protected export before authorizing attended retirement of a disposable guest.
 from a bounded search space. Unrelated searches can use the same Tasks in
 one database. Check permission to run a Task, permission to read or import
 a Result and eligibility for independent confirmation separately. A Task
-can support independent confirmation if its previous Results were
-unavailable to influence selection. A selector can know the Task itself.
+can support independent confirmation only when its previous Results
+were unavailable to influence selection and did not determine whether
+any candidate in the same search family advanced to confirmation.
+A selector can know the Task itself.
 See the [100-question example](docs/optimization.md#example-with-100-questions).
 
 **[Analysis and comparison](docs/analysis.md)** Select an exact measurement

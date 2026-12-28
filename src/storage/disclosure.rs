@@ -2,13 +2,23 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(super) const INITIALIZE: &str = "initialize material.view/4";
+pub(super) const INITIALIZE: &str = "initialize material.view/5";
 
+// Earlier homes may contain valid individual Result receipts but lack
+// coverage for some diagnostics. Replay them under their original rules.
 pub(crate) fn tracked(db: &Connection) -> Result<bool> {
+    initialized_with(db, INITIALIZE)
+}
+
+pub(crate) fn previous_tracking(db: &Connection) -> Result<bool> {
+    initialized_with(db, "initialize material.view/4")
+}
+
+fn initialized_with(db: &Connection, marker: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM history WHERE seq=1
          AND json_extract(CAST(entry AS TEXT),'$.decision')=?)",
-        [INITIALIZE],
+        [marker],
         |r| r.get(0),
     )?)
 }
@@ -67,8 +77,15 @@ pub(crate) fn check_reservation(
     Ok(())
 }
 
-// The family determines which selection history to check. Only Result
-// disclosures in that history can establish exposure.
+// The decision that preceded a reversal is bound to the previous revision,
+// even if no strategy offer showed that intermediate baseline.
+pub(crate) fn baseline_decision(db: &Connection, revision: &str) -> Result<String> {
+    Ok(db
+        .prepare_cached("SELECT decision FROM baseline_revision WHERE id=?")?
+        .query_row([revision], |r| r.get(0))?)
+}
+
+// Follow both selection and automatic validation outcomes in this family.
 pub(crate) fn visit_results(
     db: &Connection,
     family: &str,
@@ -83,4 +100,21 @@ pub(crate) fn visit_results(
         visit(row.get_ref(0)?.as_blob()?);
     }
     Ok(())
+}
+
+pub(crate) fn trial_outcome(db: &Connection, id: &str) -> Result<String> {
+    db.prepare_cached(
+        "SELECT outcome FROM search_trials WHERE id=? AND outcome IS NOT NULL AND released IS NULL",
+    )?
+    .query_row([id], |r| r.get(0))
+    .optional()?
+    .context("result_unavailable")
+}
+
+pub(crate) fn run_revision(db: &Connection, run: &str, sha: &str) -> Result<usize> {
+    Ok(db.query_row(
+        "SELECT n FROM revisions WHERE run=? AND sha=?",
+        params![run, sha],
+        |r| Ok(r.get::<_, u32>(0)? as usize),
+    )?)
 }

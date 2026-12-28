@@ -285,7 +285,7 @@ fn arm(store: &Store, e: &str) -> Result<Value> {
     )
 }
 
-fn arms(db: &Connection, id: &str) -> Result<Vec<String>> {
+pub(super) fn arms(db: &Connection, id: &str) -> Result<Vec<String>> {
     let (a, b): (String, Option<String>) = db
         .query_row(
             "SELECT challenger,reference FROM search_trials WHERE id=? AND released IS NULL",
@@ -343,13 +343,10 @@ pub(super) fn verify(store: &Store, id: &str) -> Result<Value> {
 }
 
 pub(super) fn verify_group(store: &Store, ids: &[&str]) -> Result<Vec<Value>> {
-    let mut query = store
-        .db
-        .prepare_cached("SELECT outcome FROM search_trials WHERE id=? AND outcome IS NOT NULL")?;
     ids.iter()
         .zip(scores(store, ids)?)
         .map(|(id, values)| {
-            let outcome: String = query.query_row([id], |r| r.get(0))?;
+            let outcome = crate::storage::disclosure::trial_outcome(&store.db, id)?;
             let result = event(&store.db, &outcome)?["result"].clone();
             ensure!(result["scores"] == json!(values), "trial_evidence_changed");
             Ok(result)

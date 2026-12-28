@@ -618,8 +618,7 @@ pub(super) fn history(s: &Store, id: &str) -> Result<Value> {
     for item in &mut events {
         item["record"] = event(db, field(item, "id")?)?;
         // Keep the original decision and replayed receipt exactly as issued.
-        // Earlier disclosures did not distinguish Task knowledge from
-        // availability of Results. Preserve the original outcome alongside it.
+        // Earlier histories cannot prove both disclosure and advancement.
         if !tracked && item["record"]["request"]["confirmation"].is_string() {
             item["historical_independence"] = json!(material::Exposure::Unknown);
         }

@@ -1,4 +1,4 @@
-"""Result availability before and during selection in synthetic, governed homes."""
+"""Result availability and automatic advancement in synthetic, governed homes."""
 from copy import deepcopy
 import hashlib
 import json
@@ -39,10 +39,10 @@ class Exposure(unittest.TestCase):
         self.g.cli("catalog", "register", self.g.save(definitions), actor=actor)
         return work["id"]
 
-    def check_disclosure(self, view, suffix):
+    def check_disclosure(self, view, *suffixes):
         access = self.g.cli("governance", "audit", "--actor", "reader")["access"]
         inputs = [json.dumps(task["input"], sort_keys=True, separators=(",", ":")).encode()
-                  for task in workload(suffix)["tasks"]]
+                  for suffix in suffixes for task in workload(suffix)["tasks"]]
         expected = {hashlib.sha256(value).hexdigest() for value in inputs}
         self.assertNotIn("forgot my password", json.dumps(access))
         self.assertNotIn("invoice copy", json.dumps(access))
@@ -55,14 +55,14 @@ class Exposure(unittest.TestCase):
             self.assertGreater(decision["time"], 0)
             self.assertTrue(decision["allowed"])
             self.assertIsNotNone(entry["transaction"])
-            self.assertEqual(context["schema"], "material.view/4")
+            self.assertEqual(context["schema"], "material.view/5")
             self.assertEqual(set(context["members"]), expected)
             self.assertEqual(context["disclosure"], "possibly_delivered")
             self.assertRegex(context["revision"], "^[0-9a-f]{64}$")
             for member in context["members"]:
                 self.assertRegex(member, "^[0-9a-f]{64}$")
             return self.g.guard / "access" / (entry["digest"] + ".json")
-        self.fail(f"Missing {view} disclosure of {suffix} for reader")
+        self.fail(f"Missing {view} disclosure of {suffixes} for reader")
 
     def import_run(self, suffix, summary=False, nested=False):
         source = gov.Governance("test_evaluation_report_requires_current_evaluator_grant")
@@ -114,6 +114,99 @@ class Exposure(unittest.TestCase):
         self.assertEqual(value["stage"], "agreed")
         self.assertNotIn("confirmation_exposure", value)
         return value
+
+    def readable_experiment(self, suffix):
+        g = self.g
+        refs = g.cli("experiment", "start", g.save(workload(suffix)), "--key", g.inputs[2])["references"]
+        g.grant("reader", "read", refs["experiment"])
+        return refs["experiment"]
+
+    def work_measurement(self, suffix):
+        from test_measurement import work
+
+        g = self.g
+        exp = self.readable_experiment(suffix)
+        g.cli("experiment", "resume", exp)
+        g.cli("experiment", "measure", exp, g.save(dict(schema="metric/1", metric=work())))
+        compute = dict(schema="compute/1", name="credit", revision=1)
+        cut = g.cli("experiment", "measure", exp, g.save(compute))["references"]["measurement"]
+        return exp, cut
+
+    def test_analysis_and_impact_include_peer_tasks(self):
+        from test_analysis import specification
+
+        g = self.g
+        g.actor("reader", "evaluator")
+        left, first = self.work_measurement("left")
+        right, second = self.work_measurement("peer")
+        doc = specification(first, value="count", tolerance="0",
+                            comparison=dict(experiment=right, measurement=second))
+        key = g.cli("experiment", "analyze", left, g.save(doc))["references"]["analysis"]
+        for exp in (left, right):
+            g.grant("reader", "analyze", exp)
+            g.grant("reader", "evaluate", exp)
+        # The summary reveals both cohorts' outcomes without giving the selector the peer ID.
+        summary = g.cli("experiment", "analysis", left, key, actor="reader")
+        self.assertNotIn(right, json.dumps(summary))
+        self.assertEqual([v["outcomes"] for v in summary["finding"]["cohorts"]], [{"pass": 2}] * 2)
+        self.check_disclosure("experiment.analysis", "left", "peer")
+        comp, val = self.compare(selectors=["reader"])
+        for suffix in ("left", "peer"):
+            self.s.trial("confirm", comp, suffix, error="previously_exposed_material")
+        impact = g.cli("experiment", "impact", right, "measurement", second, actor="reader")
+        self.assertEqual(impact["analyses"][0]["analysis"], key)
+        self.check_disclosure("experiment.impact", "left", "peer")
+        self.promote(comp, val, "unrelated")
+
+    def test_measurement_and_evaluation_report_require_authorized_delivery(self):
+        g = self.g
+        g.actor("reader", "evaluator")
+        exp, cut = self.work_measurement("measured")
+        g.cli("experiment", "measurement", exp, cut, actor="reader", error="grant_denied")
+        g.grant("reader", "evaluate", exp)
+        result = g.cli("experiment", "measurement", exp, cut, actor="reader")
+        self.assertEqual(result["output"]["groups"][0]["count"], "2")
+        self.check_disclosure("experiment.measurement", "measured")
+        for suffix in ("denied", "reported"):
+            exp = self.readable_experiment(suffix)
+            g.cli("experiment", "resume", exp)
+            evaluation, = g.cli("experiment", "show", exp)["evaluations"]
+            args = ("experiment", "evaluation-report", exp, evaluation["id"])
+            if suffix == "denied":
+                g.cli(*args, actor="reader", error="grant_denied")
+            else:
+                g.grant("reader", "evaluate", exp)
+                self.assertEqual(len(g.cli(*args, actor="reader")["judgments"]), 2)
+                self.check_disclosure("experiment.evaluation-report", suffix)
+        comp, val = self.compare(selectors=["reader"])
+        for suffix in ("measured", "reported"):
+            self.s.trial("confirm", comp, suffix, error="previously_exposed_material")
+        self.promote(comp, val, "denied")
+
+    def test_resident_obligations_disclosure_survives_shutdown(self):
+        from test_runtime import Resident
+
+        g = self.g
+        g.actor("reader")
+        exp = self.readable_experiment("resident")
+        proc = subprocess.Popen([*g.app[:3], "serve"], env=g.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(Resident.retire, proc)
+        self.assertTrue(json.loads(proc.stdout.readline())["ready"])
+        g.app.insert(1, "--connect")
+        args = ("experiment", "obligations", exp)
+        self.assertEqual(g.cli(*args, actor="reader")["publications"], [])
+        comp, val = self.compare(selectors=["reader"])
+        reserved = self.s.trial("confirm", comp, "resident")
+        self.assertEqual(reserved["confirmation_exposure"], "clear")
+        conf = self.s.score(reserved)
+        g.cli("experiment", "resume", exp)
+        self.assertEqual(g.cli(*args, actor="reader")["publications"][0]["state"], "verified")
+        self.assertTrue(g.cli("shutdown")["shutdown"])
+        self.assertEqual(proc.wait(10), 0)
+        g.app.remove("--connect")
+        self.check_disclosure("experiment.obligations", "resident")
+        self.s.decide(comp, val, conf["trial"], error="previously_exposed_material")
 
     def test_unrelated_families_confirm_identical_tasks_and_ignore_unrelated_history(self):
         # Same database, method, Task inputs, strategy and source strings.
@@ -170,6 +263,22 @@ class Exposure(unittest.TestCase):
         s.decide(comp, val, error="acceptance_failed")
         self.promote(comp, val, "never used")
 
+    def test_aggregate_with_two_sources_excludes_both_populations(self):
+        local = self.ordinary("local")
+        imported = self.import_run("elsewhere")
+        self.s.open()
+        # Record each contributor. Only the combined number reaches the strategy.
+        self.s.apply("result", purpose="selection", source={"run": local["run"]})
+        self.use_import(imported)
+        passes = sum(v == "pass" for _, v in local["assessment"])
+        score = (passes + self.source_scores[imported["receipt"]]) // 2
+        self.assertEqual(score, 2)
+        comp = self.choose_from_score(score)
+        val = self.s.score(self.s.trial("validate", comp, "other"))
+        for suffix in ("local", "elsewhere"):
+            self.s.trial("confirm", comp, suffix, error="previously_exposed_material")
+        self.promote(comp, val["trial"], "disjoint")
+
     def retry(self, feedback):
         s = self.s
         offer = s.offer()
@@ -207,18 +316,81 @@ class Exposure(unittest.TestCase):
         s.trial("confirm", comp, "held", error="material_limit")
         self.promote(comp, val, "permitted")
 
-    def test_validation_feedback_and_private_reuse(self):
+    def test_validation_screens_the_current_candidate_without_feedback(self):
+        comp, val = self.compare(feedback="none", reuse=2)
+        before = self.g.cli("experiment", "search", self.s.search)
+        self.s.trial("confirm", comp, "validation", error="previously_exposed_material")
+        self.assertEqual(self.g.cli("experiment", "search", self.s.search), before)
+        self.promote(comp, val, "private")
+
+    def test_failed_validation_screens_other_candidates_after_restore(self):
+        s = self.s
+        space = opt.policy()["space"]
+        space["alternate"] = deepcopy(opt.PLAN["config"])
+        space["alternate"]["examples"][1]["text"] = "invoice copy"
+        s.open(space=space, feedback="none", reuse=3)
+        comp = s.freeze()
+        pair = s.apply("trial", phase="validate", selection=comp, source="sample",
+                       input=workload("screen"), key=opt.KEY | {"second": "access"})
+        failed = s.score(pair)
+        self.assertFalse(failed["accepted"])
+        s.decide(comp, failed["trial"], promote=False)
+        s.search = s.apply("fork", reason="Try a different candidate")["search"]
+        offer = s.offer()
+        self.assertEqual(offer["input"]["feedback"], [])
+        proposal = s.apply("propose", offer=offer["event"], candidate="alternate", reason="New candidate")
+        s.score(s.trial("explore", proposal["proposal"], "new exploration"))
+        comp = s.apply("freeze", candidate="alternate", expected=s.root["baseline"],
+                       reason="Compare the alternate")["comparison"]
+        val = s.score(s.trial("validate", comp, "different"))
+        self.assertTrue(val["accepted"])
+        args = backup(self.g.cli, self.g.root / "snapshot")
+        self.g.home.rename(self.g.root / "prior")
+        self.assertFalse(self.g.cli(*review(self.g.cli, args))["dispatch"])
+        for _ in range(2):
+            s.trial("confirm", comp, "screen", error="previously_exposed_material")
+        self.promote(comp, val["trial"], "fresh")
+
+    def test_private_advancement_in_an_unrelated_family_stays_clear(self):
+        comp, val = self.compare(feedback="none", reuse=2)
+        self.s.decide(comp, val, promote=False)
+        first = self.s.search
+        self.s.open(feedback="none", reuse=2)
+        self.assertNotEqual(first, self.s.search)
+        comp = self.s.freeze()
+        val = self.s.score(self.s.trial("validate", comp, "different"))
+        self.promote(comp, val["trial"], "validation")
+
+    def test_earlier_validation_excluded_with_or_without_feedback(self):
         for mode in ("none", "verdict", "aggregate"):
             with self.subTest(feedback=mode):
                 s = self.s
                 comp, val = self.compare(feedback=mode)
                 s.decide(comp, val, promote=False)
                 comp, val = self.retry(mode)
-                if mode == "none":
-                    self.promote(comp, val, "validation")
-                else:
-                    s.trial("confirm", comp, "validation", error="previously_exposed_material")
-                    self.promote(comp, val, "other")
+                s.trial("confirm", comp, "validation", error="previously_exposed_material")
+                self.promote(comp, val, "other")
+
+    def test_reversal_before_next_offer_reveals_confirmation(self):
+        s = self.s
+        comp, val = self.compare(feedback="none", reuse=2)
+        conf = s.score(s.trial("confirm", comp, "reversed"))
+        win = s.decide(comp, val, conf["trial"])
+        initial = s.root["baseline"]
+        restored = s.apply("reverse", expected=win["baseline"], restore=initial,
+                           reason="Restore before any offer")
+        s.root["baseline"] = restored["baseline"]
+        offer = s.offer()
+        self.assertEqual(offer["input"]["baseline"], "common")
+        self.assertNotEqual(offer["input"]["revision"], initial)
+        self.assertNotIn(conf["event"], json.dumps(offer["input"]))
+        reply = s.apply("propose", offer=offer["event"], candidate="nearest", reason="New evidence")
+        s.score(s.trial("explore", reply["proposal"], "explore"))
+        comp = s.apply("freeze", candidate="nearest", expected=restored["baseline"],
+                       reason="Compare again")["comparison"]
+        val = s.score(s.trial("validate", comp, "other"))
+        s.trial("confirm", comp, "reversed", error="previously_exposed_material")
+        self.promote(comp, val["trial"], "fresh")
 
     def test_observable_promotion_discloses_both_pairs(self):
         s = self.s
@@ -597,6 +769,105 @@ class Exposure(unittest.TestCase):
             self.g.cli("export", arm["runs"][0], dest, "--include-protected", error="confirmation_pending")
             self.assertFalse(dest.exists())
         self.assertTrue(s.decide(comp, val["trial"], conf["trial"])["promoted"])
+
+    def test_abandoned_trial_traces_both_arms_without_releasing_them(self):
+        s, g = self.s, self.g
+        s.open()
+        frozen = s.freeze()
+        unused = s.trial("validate", frozen, "unused")
+        for arm in (unused, unused["reference"]):
+            g.cli("experiment", "cancel", arm["experiment"])
+        s.apply("release", trial=unused["trial"], reason="Never started")
+        pair = s.trial("validate", frozen, "abandoned")
+        g.cli("experiment", "resume", pair["experiment"])
+        other = pair["reference"]["experiment"]
+        g.cli("experiment", "cancel", other)
+        s.apply("abandon", trial=pair["trial"], reason="Only one arm completed")
+        comp, val = self.compare()
+        s.apply("result", purpose="selection", source={"trial": unused["trial"]}, error="trial_missing")
+        s.apply("result", purpose="selection", source={"run": pair["runs"][0]}, error="frozen_trial")
+        source = {"trial": pair["trial"]}
+        g.policy("evaluate", "deny", target=other)
+        s.apply("result", purpose="selection", source=source, error="policy_denied")
+        g.policy("evaluate", "allow", target=other)
+        link = s.apply("result", purpose="selection", source=source)
+        self.assertTrue(link["complete"])
+        s.trial("confirm", comp, "abandoned", error="previously_exposed_material")
+        self.promote(comp, val, "unused")
+
+    def test_partial_run_links_survive_resume(self):
+        s, g = self.s, self.g
+        comp, val = self.compare()
+        run = g.cli("run", g.save(workload("partial")), "--key", g.inputs[2], "--steps", 0)["run"]
+        source = {"run": run}
+        s.apply("result", purpose="selection", source=source, error="result_unavailable")
+        for stage in ("sealed", "assessed"):
+            result = g.cli("resume", run, "--steps", 1)
+            self.assertEqual(result["stage"], stage)
+            link = s.apply("result", purpose="selection", source=source)
+            self.assertEqual(link["source_revision"], result["record_sha"])
+        self.assertEqual(g.cli("resume", run)["stage"], "agreed")
+        s.trial("confirm", comp, "partial", error="previously_exposed_material")
+        self.promote(comp, val, "fresh")
+
+    def historical_trial(self, correction):
+        import time
+
+        s, g = self.s, self.g
+        original = g.profile.read_bytes()
+        profile = json.loads(original)
+        plan = g.root / "earlier.json"
+        plan.write_text(json.dumps(workload("earlier")))
+        inputs = [plan, "--key", g.inputs[2]]
+        proof = g.root / "qualification"
+        proof.write_bytes(b"Synthetic comparison")
+        policy = dict(revision="earlier.1", criterion="classification.1", scope="submission",
+                      scope_sha=g.cli("plan", *inputs)["evaluation_scope"], rule="latest_checked",
+                      issuer="reviewer", limitations="Synthetic only",
+                      evidence_sha=hashlib.sha256(proof.read_bytes()).hexdigest(),
+                      assessor_sha=profile["roles"]["assessor"]["sha256"],
+                      checker_sha=profile["roles"]["checker"]["sha256"], checker_key=True)
+        profile["evaluation"] = dict(file=str(proof), approval=policy)
+        s.open()
+        prior = s.root
+        proposal = s.propose()
+        policy["expires"] = g.until if correction else int(time.time()) + 12
+        g.profile.write_text(json.dumps(profile))
+        score = s.score(s.trial("explore", proposal, "earlier"))
+        source = {"trial": score["trial"]}
+        g.profile.write_bytes(original)
+        comp, val = self.compare()
+        first = s.apply("result", purpose="selection", source=source)
+        if correction:
+            # Another Experiment commissions a correction to that method.
+            g.profile.write_text(json.dumps(profile))
+            refs = g.cli("experiment", "start", *inputs)["references"]
+            e = refs["experiment"]
+            g.cli("experiment", "resume", e)
+            ev, = g.cli("experiment", "show", e)["evaluations"]
+            policy.update(revision="corrected.2", corrects=ev["method_sha"])
+            g.profile.write_text(json.dumps(profile))
+            g.cli("experiment", "reassess", e, refs["runs"][0], "--previous", ev["id"],
+                  "--target", ev["target"], "--kind", "correction", "--funding", "audit",
+                  "--reason", "Synthetic correction")
+            g.profile.write_bytes(original)
+            error = "method_under_correction"
+        else:
+            time.sleep(max(0, policy["expires"] - time.time() + 0.05))
+            error = "expired evaluation approval"
+        # Current eligibility and the original Task association are separate.
+        s.apply("freeze", search=prior["search"], candidate="nearest", expected=prior["baseline"],
+                reason="Try to rank using the old method", error=error)
+        later = s.apply("result", purpose="selection", source=source)
+        self.assertEqual(later["source_revision"], first["source_revision"])
+        s.trial("confirm", comp, "earlier", error="previously_exposed_material")
+        self.promote(comp, val, "fresh")
+
+    def test_trial_attribution_survives_method_correction(self):
+        self.historical_trial(correction=True)
+
+    def test_trial_attribution_survives_approval_expiry(self):
+        self.historical_trial(correction=False)
 
 
 class HistoricalExposure(unittest.TestCase):

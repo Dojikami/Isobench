@@ -40,7 +40,9 @@ service first. Keep that evidence separate from the live runs. Use a fresh
    and compare their distinct totals with the family balances.
 3. Freeze the comparison before validation. For independent confirmation,
    verify that no previous Result for the Tasks was available to influence
-   selection. Check for `Clear` at reservation and again at promotion.
+   selection or determined whether a candidate in the same family
+   advanced to confirmation. Check for `Clear` at reservation and again
+   at promotion.
    Verify the validation limits separately. Record a rejection if the
    evidence fails the rule. Exercise promotion and reversal on a
    deterministic fixture even when live results are inconclusive.

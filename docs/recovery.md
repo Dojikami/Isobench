@@ -56,7 +56,7 @@ installation's `receipt`. An aggregate can link to the original Tasks
 even when the selector sees only the score. If the score cannot be
 traced to its Tasks and there is no known exposure, independence is
 unknown. A private import or a report kept separate from selection
-leaves independence intact.
+and advancement leaves independence intact.
 
 ### Complete an interrupted import
 

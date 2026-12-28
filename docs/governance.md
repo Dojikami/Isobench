@@ -105,7 +105,8 @@ access to the resulting experiment. Broad read grants still exclude
 protected trial arms. Listing a selector in the search policy records
 whose access to previous Results matters for confirmation and grants no
 authority. A selector's knowledge of a Task alone leaves independence
-intact.
+intact. The controller also checks validation decisions in the search
+family, including those made without giving feedback to any selector.
 
 To separate the two execution roles, grant the researcher `resume` and
 `execute`, and the evaluator `resume` and `evaluate`. Grant `read` where

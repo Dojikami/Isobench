@@ -70,8 +70,9 @@ same search rules. Preserve old comparisons as recorded. Searches without
 Start a new search for new trials.
 
 New independent confirmation requires a home initialized with
-`material.view/4`. Earlier records, including `material.view/3`, cannot
-establish complete Result disclosure history. For an unverifiable
+`material.view/5`. Earlier homes, including `material.view/4`, cannot
+establish complete coverage of Result disclosures and advancement
+decisions. Preserve individual receipts from those homes. For an unverifiable
 historical confirmation, `experiment search` adds
 `"historical_independence":"unknown"` beside the original record.
 The decision, baseline and command receipt retain
@@ -90,8 +91,9 @@ or promoted revisions from these references. Earlier controllers counted
 ordinary experiments and standalone runs across the installation as prior
 exposure. The [current check](optimization.md#check-prior-disclosure)
 follows previous Results available to influence the choice, wherever
-they originated. A prior Run or knowledge of the Task alone leaves
-independence intact.
+they originated. It also checks which Results determined advancement
+in the same search family. A prior Run or knowledge of the Task alone
+leaves independence intact.
 
 Version 0.20.1 adds [exchange timing and decision references](../src/exchange.sql).
 Schema 2000 rows retain their wall times and identifiers. New fields are

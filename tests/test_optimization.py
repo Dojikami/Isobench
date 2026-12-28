@@ -86,8 +86,9 @@ class Search(unittest.TestCase):
         self.assertTrue(val["accepted"])
         self.decide(comp, val["trial"], error="acceptance_failed")
         self.trial("confirm", comp, "explore", error="previously_exposed_material")
-        # The private validation consumed one use. Confirmation consumes the second.
-        conf = self.score(self.trial("confirm", comp, "validation"))
+        # Validation gated confirmation even though feedback was withheld.
+        self.trial("confirm", comp, "validation", error="previously_exposed_material")
+        conf = self.score(self.trial("confirm", comp, "fresh"))
         self.assertTrue(conf["accepted"])
         args = (comp, val["trial"], conf["trial"])
         cmd = "d"*32

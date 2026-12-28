@@ -1253,12 +1253,14 @@ pub(crate) mod tests {
         );
         crate::tests::start(&mut store, &mut r);
         assert!(result_pins(&r)?.is_empty());
-        let running = query::inspect(&store, &e, false)?;
-        assert!(
-            store
-                .result_view("experiment.show", scope, &running)?
-                .is_none()
-        );
+        for (view, only_open) in [("experiment.show", false), ("experiment.obligations", true)] {
+            let running = query::inspect(&store, &e, only_open)?;
+            assert_eq!(
+                running["unresolved_operations"][0]["reconciliation"],
+                "pending"
+            );
+            assert!(store.result_view(view, scope, &running)?.is_none());
+        }
         store.advance(
             &mut r,
             Event::Failure {

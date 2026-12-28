@@ -23,8 +23,14 @@ impl Disclosures {
         let c = &decision["context"];
         match c["schema"].as_str() {
             Some("import/1") => self.imports += 1,
-            Some("material.view/1" | "material.view/2" | "material.view/3" | "material.view/4") => {
-                if c["schema"] == "material.view/4" {
+            Some(
+                "material.view/1" | "material.view/2" | "material.view/3" | "material.view/4"
+                | "material.view/5",
+            ) => {
+                if matches!(
+                    c["schema"].as_str(),
+                    Some("material.view/4" | "material.view/5")
+                ) {
                     material::view_members(decision)?;
                 }
                 ensure!(
@@ -122,7 +128,8 @@ struct Positions {
 impl Positions {
     fn family(&mut self, db: &Connection, state: &Search, installation: &Value) -> Result<()> {
         let family = &state.family;
-        let tracked = crate::storage::disclosure::tracked(db)?;
+        let advancement = crate::storage::disclosure::tracked(db)?;
+        let tracked = advancement || crate::storage::disclosure::previous_tracking(db)?;
         let mut latest = BTreeMap::new();
         let mut branches = Links::new();
         let mut proposals = Links::new();
@@ -302,7 +309,7 @@ impl Positions {
                     );
                     let reference = &baseline()?["candidate"];
                     self.material
-                        .push(material_position(db, state, &body, reference)?);
+                        .push(material_position(db, state, &body, reference, tracked)?);
                     trials.insert(id.clone(),json!({"id":id,"search":search,"phase":request["phase"],
                         "candidate":result["candidate"],"proposal":single.then_some(chosen),
                         "comparison":(!single).then_some(chosen),"challenger":result["experiment"],
@@ -322,7 +329,12 @@ impl Positions {
                         t["outcome"] = json!(id);
                         if kind == "search.score/1" {
                             check_score(db, t, result)?;
-                            if tracked && material::ranker(result)? {
+                            // Preserve the original recovery digest on earlier homes.
+                            let phase = field(t, "phase")?;
+                            if tracked
+                                && material::excludes(phase, result)?
+                                && (advancement || phase == "explore")
+                            {
                                 self.disclosures.records.insert(pin(result)?);
                             }
                         } else if let Some(key) = t["comparison"].as_str() {
@@ -463,6 +475,7 @@ fn material_position(
     state: &Search,
     body: &Value,
     reference: &Value,
+    tracked: bool,
 ) -> Result<Value> {
     let result = &body["result"];
     let request = &body["request"];
@@ -483,7 +496,7 @@ fn material_position(
         .iter()
         .map(|m| field(m, "member").map(str::to_owned))
         .collect::<Result<BTreeSet<_>>>()?;
-    if request["phase"] == "confirm" && crate::storage::disclosure::tracked(db)? {
+    if request["phase"] == "confirm" && tracked {
         ensure!(
             result["confirmation_exposure"] == "clear"
                 && result["members_sha"] == wire::digest(&members)?,

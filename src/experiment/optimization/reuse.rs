@@ -1,6 +1,7 @@
 //! Record which existing result a family uses, without releasing the result.
 //! The reference and purpose are part of the immutable, receipted search event.
 use super::*;
+use crate::storage::disclosure;
 use std::collections::BTreeSet;
 
 #[derive(Deserialize, serde::Serialize, PartialEq, Clone, Copy)]
@@ -29,6 +30,55 @@ pub(super) enum Source {
     Untraced(String),
 }
 
+// Historical attribution needs the recorded outcome and its Tasks. Re-ranking
+// with today's approval or correction policy could erase a genuine exposure.
+fn trial_result(store: &Store, id: &str) -> Result<(String, BTreeSet<String>, bool)> {
+    let db = &store.db;
+    let arms = trial::arms(db, id)?;
+    check_arms(db, &store.history, &arms)?;
+    let body = event(db, &disclosure::trial_outcome(db, id)?)?;
+    let result = &body["result"];
+    let pins = disclosure::members(db, id)?;
+    ensure!(
+        result["trial"] == id && !pins.is_empty(),
+        "missing_trial_members"
+    );
+    let abandoned = body["request"]["schema"] == "search.abandon/1" && result["abandoned"] == true;
+    ensure!(
+        abandoned
+            || (body["request"]["schema"] == "search.score/1"
+                && result["scores"].as_array().map(Vec::len) == Some(arms.len())),
+        "invalid_trial_outcome"
+    );
+    for (index, arm) in arms.iter().enumerate() {
+        if abandoned {
+            // An explicit negative outcome may have no score for either arm.
+            ensure!(
+                crate::experiment::case_pins(db, arm)? == pins,
+                "invalid_trial_members"
+            );
+        } else {
+            let score = &result["scores"][index];
+            let report = assessment::read(
+                store,
+                &arm.parse().map_err(anyhow::Error::msg)?,
+                field(score, "evaluation")?,
+            )?;
+            let r = store.load(field(&report, "source_run")?)?;
+            ensure!(
+                score["experiment"] == *arm
+                    && score["run"] == r.run
+                    && score["report_sha"] == wire::digest(&report)?
+                    && score["record_sha"] == wire::digest(&r)?
+                    && governance::result_pins(&r)? == pins,
+                "trial_evidence_changed"
+            );
+            crate::preservation::verify(store, &r)?;
+        }
+    }
+    Ok((pin(result)?, pins, true))
+}
+
 impl Source {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -44,27 +94,27 @@ impl Source {
 
     // A score, its source revision and the population are different things.
     // Never try to reconstruct lineage from equality of aggregate numbers.
-    fn resolve(&self, store: &Store) -> Result<(String, BTreeSet<String>, bool)> {
+    fn resolve(
+        &self,
+        store: &Store,
+        revision: Option<&str>,
+    ) -> Result<(String, BTreeSet<String>, bool)> {
         self.validate()?;
         match self {
-            Self::Trial(id) => {
-                let result = trial::verify(store, id)?;
-                let pins = crate::storage::disclosure::members(&store.db, id)?;
-                ensure!(!pins.is_empty(), "missing_trial_members");
-                Ok((pin(&result)?, pins, true))
-            }
+            Self::Trial(id) => trial_result(store, id),
             Self::Run(id) => {
                 let target = store.run_scope(id)?;
-                // A trial has its own scored result and checks for both arms.
+                // A trial has its own outcome and checks for both arms.
                 ordinary(&store.db, &target)?;
                 store.permit("read", &target)?;
-                let r = store.load(id)?;
-                let stage = r.verify()?;
-                ensure!(
-                    !stage.running() && stage.next().is_none(),
-                    "result_unavailable"
-                );
+                let mut r = store.load(id)?;
                 crate::preservation::permit_record(store, &r)?;
+                // load() checks the entire revision chain. A later assessment
+                // or check leaves the original sealed Result verifiable.
+                if let Some(sha) = revision {
+                    r.log
+                        .truncate(disclosure::run_revision(&store.db, id, sha)?);
+                }
                 let pins = governance::result_pins(&r)?;
                 ensure!(!pins.is_empty(), "result_unavailable");
                 Ok((wire::digest(&r)?, pins, true))
@@ -88,7 +138,7 @@ pub(super) fn record(
     source: Source,
     purpose: Purpose,
 ) -> Result<Value> {
-    let (revision, pins, complete) = source.resolve(store)?;
+    let (revision, pins, complete) = source.resolve(store, None)?;
     let (recipient, disclosure) = purpose.delivery(family);
     Ok(
         json!({"purpose":purpose,"source_revision":revision,"members_sha":wire::digest(&pins)?,"members":pins,
@@ -148,7 +198,7 @@ pub(super) fn selected(
     let pins: BTreeSet<String> = serde_json::from_value(result["members"].clone())?;
     let complete = result["complete"] == true
         && source
-            .resolve(store)
+            .resolve(store, result["source_revision"].as_str())
             .is_ok_and(|(revision, current, known)| {
                 known && result["source_revision"] == revision && pins == current
             });
