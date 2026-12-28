@@ -702,8 +702,14 @@ pub fn run() -> Result<()> {
         }
         let deadline =
             (accepted_at + Duration::from_millis(valid)).min(b.started + Duration::from_secs(300));
-        let lease =
-            control::Lease::activate_direct(&input, &owner, &confirmation, expires, deadline)?;
+        let lease = control::Lease::activate_direct(
+            &input,
+            &owner,
+            &confirmation,
+            expires,
+            deadline,
+            &mut journal,
+        )?;
         journal.append(
             "dispatch_intent",
             json!({"control":lease.progress(),"authority":activation["authority"],"execution":activation["execution"],

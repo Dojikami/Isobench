@@ -168,11 +168,22 @@ impl<'a> Lease<'a> {
         confirmation: &Value,
         expiry: i64,
         deadline: Instant,
+        journal: &mut Journal,
     ) -> Result<Self> {
         ensure!(Instant::now() < deadline, supervision::Deadline);
         let lease = Self::activate(input, owner, confirmation, expiry, Instant::now())?;
-        lease.fast()?;
-        lease.renew(None, deadline)?;
+        if let Err(err) = lease.fast().and_then(|()| lease.renew(None, deadline)) {
+            // A bound stop can be queued or answer the first challenge.
+            // The accepted prefix has no dispatch intent to carry this revision.
+            if let Some(note) = lease.restriction(Duration::ZERO) {
+                journal.append(
+                    "stop",
+                    json!({"cessation":"unconfirmed",
+                    "authority_revision":lease.revision,"restriction":note}),
+                )?;
+            }
+            return Err(err);
+        }
         Ok(lease)
     }
 

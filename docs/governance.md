@@ -206,6 +206,11 @@ separate local or transport observations for evidence of termination. Older
 journals and stops without a matching control message can lack this field.
 Journal acknowledgement and backup retain the original evidence.
 
+If a direct supervisor receives a verified stop during initial confirmation,
+the journal ends with `accepted` followed by `stop`. The stop carries the
+activation's `authority_revision` and the newer restriction. No dispatch intent
+was issued. Cessation remains unconfirmed.
+
 Revocation reassesses the whole assignment. `enforcement.fenced` identifies
 assignments that lost authority or could not record a changed permission path.
 `enforcement.incomplete` identifies incomplete reassessment records. For these,
