@@ -11,7 +11,7 @@ A missing input stays missing.
 | milestone-1 | Classification matrix, ordering, exact matches and linked reproduction |
 | milestone-2 | Frozen search and confirmation with separately sealed children |
 | milestone-3 | Reader contexts, conditional arbitration and role costs |
-| milestone-4 | Rotated controls, matched cases and ablation reports |
+| milestone-4 | Rotated controls, matched validation Tasks and ablation reports |
 | milestone-5 | Table/1 actions, hidden trials, paired outcomes and draft reports |
 | milestone-6 | Direct offline methods with `installation/1`, schema 6 and `record/2`. The historical `verified` stage records checker agreement. |
 | milestone-7 | Catalog, selected coordinates and frozen configuration under schema 7. Method records use `record/3`. |
@@ -67,9 +67,16 @@ Keep the original reader and executable for each history and recovery set.
 A shared schema number cannot establish that two controllers enforce the
 same search rules. Preserve old comparisons as recorded. Searches without
 `arm-ceilings/1` still allow restriction, release, abandonment and reversal.
-Start a new search for new trials. Use a home initialized with disclosure
-tracking for independent confirmation. Never infer a clean exposure
-history from missing records.
+Start a new search for new trials.
+
+New independent confirmation requires a home initialized with
+`material.view/6`. Earlier homes, including `material.view/5`, cannot
+establish complete coverage of Result disclosures and advancement
+decisions. Preserve individual receipts from those homes. For an unverifiable
+historical confirmation, `experiment search` adds
+`"historical_independence":"unknown"` beside the original record.
+The decision, baseline and command receipt retain
+their original meaning. Upgrading the schema cannot supply missing evidence.
 
 Before relying on a new executable, follow the
 [same-owner rehearsal](recovery.md#rehearse-and-repair) with a fresh full
@@ -80,9 +87,13 @@ records. The original authority must reconcile any pending external effect.
 Version 0.21.0 adds [optimization and baseline records](../src/optimization.sql).
 Earlier analysis baseline references retain their recorded validation status.
 The upgrade creates no searches, implicit disclosure records, authority grants
-or promoted revisions from these references. Historical ordinary experiments
-and standalone runs in this installation count as prior exposure for new
-protected trials. Restore the original reader for older interpretations.
+or promoted revisions from these references. Earlier controllers counted
+ordinary experiments and standalone runs across the installation as prior
+exposure. The [current check](optimization.md#check-prior-disclosure)
+follows previous Results available to influence the choice, wherever
+they originated. It also checks which Results determined advancement
+in the same search family. A prior Run or knowledge of the Task alone
+leaves independence intact.
 
 Version 0.20.1 adds [exchange timing and decision references](../src/exchange.sql).
 Schema 2000 rows retain their wall times and identifiers. New fields are

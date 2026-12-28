@@ -91,6 +91,9 @@ class Decisions(unittest.TestCase):
                 decision, val, conf = self.rejected(mode)
                 receipt = s.offer()
                 view = receipt["input"]
+                self.assertEqual(set(view["remaining"]), {"iterations", "proposal_units"})
+                self.assertEqual(receipt["remaining"]["validations"], 2)
+                self.assertEqual(receipt["remaining"]["trials"], 11)
                 self.assertEqual([f["phase"] for f in view["feedback"]],
                                  ["explore"] + ([] if mode == "none" else ["validate"]))
                 for private in [conf["trial"], conf["event"], decision["decision"]]:
@@ -116,8 +119,8 @@ class Decisions(unittest.TestCase):
         self.assertEqual(renewed["continuation"]["decision"], decision["decision"])
         self.assertEqual(renewed["continuation"]["trial"], trial["trial"])
         val = s.score(s.trial("validate", renewed["comparison"], "v-verdict"))
-        s.trial("confirm", renewed["comparison"], "c-verdict", error="material_not_independent")
-        conf = s.score(s.trial("confirm", renewed["comparison"], "fresh"))
+        s.trial("confirm", renewed["comparison"], "v-verdict", error="previously_exposed_material")
+        conf = s.score(s.trial("confirm", renewed["comparison"], "c-verdict"))
         self.assertTrue(s.decide(renewed["comparison"], val["trial"], conf["trial"])["promoted"])
         self.assertEqual(self.g.cli("experiment", "search", s.search)["remaining"]["validations"], 0)
 
@@ -221,7 +224,7 @@ class Decisions(unittest.TestCase):
         self.freeze(error="new_exploration_required")
         s.score(self.explore())
         next_comp = self.freeze()["comparison"]
-        s.trial("validate", next_comp, "abandoned", error="material_not_independent")
+        s.trial("validate", next_comp, "abandoned", error="reserved_material")
         self.assertEqual(self.g.cli("experiment", "search", s.search)["remaining"]["validations"], 3)
 
     def test_distinct_challengers_contend_for_one_confirmation(self):
@@ -261,7 +264,7 @@ class Decisions(unittest.TestCase):
         self.assertEqual(json.loads(replay), json.loads(results[winner][0]))
         denied = subprocess.run(jobs[1-winner], env=self.g.env, capture_output=True, timeout=45)
         self.assertNotEqual(denied.returncode, 0)
-        self.assertIn(b"material_not_independent", denied.stderr)
+        self.assertIn(b"reserved_material", denied.stderr)
         history = self.g.cli("experiment", "search", s.search)
         self.assertEqual(history["remaining"]["validations"], 1)
         self.assertEqual(sum(t["phase"] == "confirm" for t in history["trials"]), 1)

@@ -24,7 +24,7 @@ class Freshness(Fixture):
         old = self.measure_original()
         self.apply("source", registration=self.source("other"))
         self.apply("gap", source="other", first="1", last="1", reason="lost")
-        self.assertEqual(self.action("measurements")["collection"]["blocked"], "essential_loss")
+        self.assertEqual(self.action("measurements", "--detail")["collection"]["blocked"], "essential_loss")
         self.assertEqual(self.action("measurement", self.cut, "--replay"), old)
         self.query(error="stale or unavailable")
         self.assertFalse(self.compute(2)["output"]["covered"])

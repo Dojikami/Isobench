@@ -56,6 +56,9 @@ pub(super) struct Policy {
     pub reuse: u32,
     feedback: String,
     pub independent: bool,
+    // The family records who can influence its choices. This grants no access.
+    #[serde(default)]
+    pub selectors: Vec<String>,
     #[serde(default)]
     pub resources: BTreeMap<String, i64>,
 }
@@ -254,11 +257,13 @@ pub(super) fn offer(store: &Store, s: &Search, key: &str, strategy: Strategy) ->
             visible.push(view);
         }
     }
+    // Exact arm and validation balances can disclose that confirmation
+    // started, and hence that validation passed, even under feedback=none.
+    let allowance =
+        json!({"iterations":budget["iterations"],"proposal_units":budget["proposal_units"]});
     let input = json!({"schema":"proposal.input/1","id":key,"search":s.id,"strategy":strategy,
         "objectives":s.policy.objectives,"space":s.policy.space.keys().collect::<Vec<_>>(),
-        "baseline":s.baseline,"revision":s.head,"remaining":budget,"feedback":visible});
-    let members = material::public_inputs(&input)?;
-    material::guard_reserved(db, &members)?;
+        "baseline":s.baseline,"revision":s.head,"remaining":allowance,"feedback":visible});
     // The operator's private receipt links the visible head and scheduling
     // to the family history at this cut, including failed decisions on forks.
     let (head, previous): (String,Option<String>) = db.query_row(
@@ -272,9 +277,9 @@ pub(super) fn offer(store: &Store, s: &Search, key: &str, strategy: Strategy) ->
     // Treat the entire offer as visible at commit, including a lost reply.
     // The recipient gets opaque configuration names, never input or key bytes.
     Ok(
-        json!({"input":input,"recipient":strategy,"view_revision":pin(&input)?,
+        json!({"input":input,"recipient":strategy,"view_revision":pin(&input)?,"remaining":budget,
         "indirect":{"head_decision":head,"latest_comparison":previous,"through_revision":store.history.next_revision()-1},
-        "disclosure":"possibly_delivered","proposal_units":units,"funding":s.policy.funding}),
+        "time":governance::now()?,"disclosure":"possibly_delivered","proposal_units":units,"funding":s.policy.funding}),
     )
 }
 

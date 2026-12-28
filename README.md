@@ -25,9 +25,14 @@ a manifest. Inspect missing attempts before evaluation. Verify the full
 protected export before authorizing attended retirement of a disposable guest.
 
 **[Optimization and baselines](docs/optimization.md)** Compare candidates
-from a bounded search space. Change proposal strategies using a filtered
-data interface. Reserve paired validation work, require fresh confirmation,
-and preserve the evidence behind promotion, retention and reversal.
+from a bounded search space. Unrelated searches can use the same Tasks in
+one database. Check permission to run a Task, permission to read or import
+a Result and eligibility for independent confirmation separately. A Task
+can support independent confirmation only when its previous Results
+were unavailable to influence selection and did not determine whether
+any candidate in the same search family advanced to confirmation.
+A selector can know the Task itself.
+See the [100-question example](docs/optimization.md#example-with-100-questions).
 
 **[Analysis and comparison](docs/analysis.md)** Select an exact measurement
 from each experiment. Review the full planned population, match effective
@@ -243,6 +248,7 @@ trusted offline executable. See [historical versions](docs/history.md).
 | `ISOBENCH_M18` | 0.18.0 for historical inference ranges and dispatch accounting |
 | `ISOBENCH_M192`, `ISOBENCH_M20RC1`, `ISOBENCH_M201` | 0.19.3, 0.20.0, 0.20.1 for preserved authority, charges, exchanges and retirement gates |
 | `ISOBENCH_M21`, `ISOBENCH_C12` | `milestone-21-rc.1` and `milestone-21.1-c1-c2-rc.1` for search history before disclosure tracking and per-arm allocation respectively |
+| `ISOBENCH_PRE_EI01` | Controller from `ca882c7c989b87389b315666bc39d1589cf0c544dc2e091e80c606fabc920598` for a historical confirmation under `material.view/1` |
 
 Build `isobench-supervision` for the same Wasm target and install Node to include the portable harness checks.
 

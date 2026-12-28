@@ -132,7 +132,7 @@ class Measurement(unittest.TestCase):
         invalid = self.calculate(metric())
         self.assertEqual(invalid["output"]["status"],"invalid")
         self.assertIn("source_conflict",invalid["output"]["invalid"])
-        self.assertEqual(self.action("measurements")["sources"][0]["coverage"]["conflicts"],1)
+        self.assertEqual(self.action("measurements", "--detail")["sources"][0]["coverage"]["conflicts"],1)
         self.cli("integrity")
 
     def test_wrong_actor_revoked_grant_and_atomic_validation(self):
@@ -147,7 +147,7 @@ class Measurement(unittest.TestCase):
                         (dict(b,value=2.5),"expected a string"),(dict(b,value="02.50"),"noncanonical")]:
             self.batch(a,bad,error=err)
         self.batch(*([a]*129),error="batch limit exceeded")
-        self.assertEqual(self.action("measurements")["collection"]["used"],0)
+        self.assertEqual(self.action("measurements", "--detail")["collection"]["used"],0)
         self.assertFalse((self.home/"measurements").exists())
         self.g.revoke(self.grant)
         self.batch(a,error="grant_denied")
@@ -159,12 +159,12 @@ class Measurement(unittest.TestCase):
         ack=self.batch(opt)
         self.assertEqual((ack["through"],ack["loss"]),("1","storage_limit"))
         self.assertEqual(ack["gaps"][0]["priority"],"optional")
-        self.assertIsNone(self.action("measurements")["collection"]["blocked"])
+        self.assertIsNone(self.action("measurements", "--detail")["collection"]["blocked"])
         def core(n):
             return self.point(n,source="core",resource="grid")
         self.assertEqual(self.batch(core(1),source="core")["through"],"1")
         self.assertEqual(self.batch(core(2),core(3),core(4),source="core")["loss"],"storage_limit")
-        self.assertEqual(self.action("measurements")["collection"]["blocked"],"essential_loss")
+        self.assertEqual(self.action("measurements", "--detail")["collection"]["blocked"],"essential_loss")
         self.action("resume",error="essential_capture_unavailable")
         self.assertEqual(self.action("show")["operations"],[])
         self.assertEqual(self.batch(core(1),source="core")["records"][0]["status"], "duplicate")
@@ -176,7 +176,7 @@ class Measurement(unittest.TestCase):
         a = self.point(1, resource="board")
         self.batch(a)
         self.batch(a)
-        self.assertIsNone(self.action("measurements")["collection"]["blocked"])
+        self.assertIsNone(self.action("measurements", "--detail")["collection"]["blocked"])
         self.register("next", previous="probe", break_reason="clock_reset",
                       priority="optional", resource="board")
         self.action("resume", error="essential_capture_unavailable")
@@ -213,8 +213,14 @@ class Measurement(unittest.TestCase):
         self.assertEqual(self.compute(metric(missing="available"))["status"],"estimated")
         self.assertEqual(self.batch(self.point(2))["records"][0]["status"],"conflict")
         self.register("next",previous="probe",break_reason="restart")
-        self.assertTrue(self.action("measurements")["sources"][0]["coverage"]["broken"])
-        self.assertIsNone(self.action("measurements")["collection"]["blocked"])
+        inventory = self.action("measurements")
+        self.assertNotIn("previous", inventory["sources"][1])
+        self.assertNotIn("break_reason", inventory["sources"][1]["registration"])
+        detail = self.action("measurements", "--detail")
+        self.assertEqual(detail["sources"][1]["previous"], "probe")
+        self.assertTrue(detail["sources"][0]["coverage"]["broken"])
+        self.assertEqual(detail["sources"][1]["registration"]["break_reason"], "restart")
+        self.assertIsNone(detail["collection"]["blocked"])
         self.batch(self.point(3),error="source continuity lost")
         self.assertEqual(self.batch(self.point(1,source="next"),source="next")["through"],"1")
 

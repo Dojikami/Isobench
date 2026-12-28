@@ -366,7 +366,7 @@ class M14InferenceUpgrade(FromM14, InferenceUpgrade):
             self.cli("experiment", "cancel", self.e)
         self.upgrade()
         for exp, priority, old in cases:
-            new = self.cli("experiment", "measurements", exp)
+            new = self.cli("experiment", "measurements", exp, "--detail")
             self.assertEqual(new["sources"], old["sources"])
             self.assertEqual(new["collection"]["blocked"], "essential_loss" if priority=="essential" else None)
             self.assertEqual(self.cli("experiment", "show", exp)["operations"], [])
@@ -458,7 +458,7 @@ class CompletionUpgrade(Upgrade, ServiceFixture):
             prior = db.execute("SELECT * FROM history ORDER BY seq").fetchall()
         self.upgrade()
         self.assertEqual(self.cli(*read), cut)
-        self.assertEqual(self.cli("experiment", "measurements", self.e), summary)
+        self.assertEqual(self.cli("experiment", "measurements", self.e, "--detail"), summary)
         self.assertEqual(self.cli("show", self.run_id)["record_sha"], seal)
         self.assertEqual(self.cli("command", "get", receipt["command_id"]), receipt)
         result = cut["input"]["data"]["results"][0]["id"]

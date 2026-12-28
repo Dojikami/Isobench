@@ -25,6 +25,16 @@ use wire::commands::{
 fn fresh<T: TryFrom<String, Error = &'static str>>() -> T {
     T::try_from(id()).expect("random ID")
 }
+
+pub(crate) fn case_pins(
+    db: &Connection,
+    experiment: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let id = experiment.parse().map_err(anyhow::Error::msg)?;
+    let d = execution::frozen(db, &id)?;
+    crate::governance::case_pins(&d.plan.tasks)
+}
+
 #[derive(clap::Subcommand, serde::Serialize, serde::Deserialize)]
 pub enum Cli {
     /// Freeze all included coordinates and create pending work. No dispatch.
@@ -95,9 +105,13 @@ pub enum Cli {
         source: String,
         file: PathBuf,
     },
-    /// Query registered sources, missing ranges and measurement identities.
+    /// List registered sources, metrics and measurement identities.
     Measurements {
         experiment: ExperimentId,
+        /// Include observation coverage, storage use and collection failures.
+        #[arg(long)]
+        #[serde(default)]
+        detail: bool,
     },
     /// Read the pinned schedule for a direct load.
     Load {
@@ -235,23 +249,37 @@ impl Cli {
         actor: Option<&str>,
         session: &mut crate::storage::Session,
     ) -> Result<Value> {
-        let query_store = |session: &mut crate::storage::Session,
-                           target: &ExperimentId,
-                           only_open: bool|
-         -> Result<Value> {
-            let store = session.open(actor, || Store::inspect(home))?;
-            store.permit("read", target.as_str())?;
-            query::inspect(store, target, only_open)
+        // Only reads that can return Results need the represented writer.
+        let inventory = matches!(
+            self,
+            Self::List
+                | Self::Lineage { .. }
+                | Self::Load { .. }
+                | Self::Measurements { detail: false, .. }
+        );
+        let mut view = |name: &str, target: &str, read: &dyn Fn(&Store) -> Result<Value>| {
+            let s = session.open(actor, || match actor {
+                Some(a) if a != "local" && !inventory => Store::for_write(home, false),
+                _ => Store::inspect(home),
+            })?;
+            s.permit("read", target)?;
+            let value = read(s)?;
+            if inventory {
+                s.recheck_read("read", target)?;
+                Ok(value)
+            } else {
+                s.evidence_view(name, target, value)
+            }
         };
         let request = match self {
             Self::List => {
-                let store = session.open(actor, || Store::inspect(home))?;
-                store.permit("read", "*")?;
-                let v = query::list(&store.db)?;
-                for row in v["experiments"].as_array().context("invalid list")? {
-                    store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
-                }
-                return Ok(v);
+                return view("experiment.list", "*", &|store| {
+                    let v = query::list(&store.db)?;
+                    for row in v["experiments"].as_array().context("invalid list")? {
+                        store.permit("read", row["id"].as_str().context("invalid experiment")?)?;
+                    }
+                    Ok(v)
+                });
             }
             Self::Replicate {
                 source,
@@ -265,8 +293,9 @@ impl Cli {
                 evaluation_funding,
             },
             Self::Lineage { experiment } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                return replication::lineage(s, &experiment);
+                return view("experiment.lineage", experiment.as_str(), &|s| {
+                    replication::lineage(s, &experiment)
+                });
             }
             Self::Measure { experiment, file } => Action::Measure {
                 experiment,
@@ -297,16 +326,18 @@ impl Cli {
                 detail,
                 replay,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                return analysis::read(s, &experiment, &id, detail, replay, profile);
+                return view("experiment.analysis", experiment.as_str(), &|s| {
+                    analysis::read(s, &experiment, &id, detail, replay, profile)
+                });
             }
             Self::Impact {
                 experiment,
                 kind,
                 reference,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                return analysis::impact(s, &experiment, &kind, &reference);
+                return view("experiment.impact", experiment.as_str(), &|s| {
+                    analysis::impact(s, &experiment, &kind, &reference)
+                });
             }
             Self::Ingest {
                 experiment,
@@ -320,15 +351,15 @@ impl Cli {
                     change: json!({"schema":"batch/1","source":source,"data":data}),
                 }
             }
-            Self::Measurements { experiment } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::summary(s, &experiment);
+            Self::Measurements { experiment, detail } => {
+                return view("experiment.measurements", experiment.as_str(), &|s| {
+                    measurement::summary(s, &experiment, detail)
+                });
             }
             Self::Load { experiment } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::schedule(s, &experiment);
+                return view("experiment.load", experiment.as_str(), &|s| {
+                    measurement::schedule(s, &experiment)
+                });
             }
             Self::Range {
                 experiment,
@@ -338,32 +369,36 @@ impl Cli {
                 max_tokens,
                 concurrency,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::range(
-                    s,
-                    &experiment,
-                    &id,
-                    &configuration,
-                    context_tokens,
-                    max_tokens,
-                    concurrency,
-                );
+                return view("experiment.range", experiment.as_str(), &|s| {
+                    measurement::range(
+                        s,
+                        &experiment,
+                        &id,
+                        &configuration,
+                        context_tokens,
+                        max_tokens,
+                        concurrency,
+                    )
+                });
             }
             Self::Measurement {
                 experiment,
                 id,
                 replay,
             } => {
-                let s = session.open(actor, || Store::inspect(home))?;
-                s.permit("read", experiment.as_str())?;
-                return measurement::read(s, &experiment, &id, replay, profile);
+                return view("experiment.measurement", experiment.as_str(), &|s| {
+                    measurement::read(s, &experiment, &id, replay, profile)
+                });
             }
             Self::Show { experiment } => {
-                return query_store(session, &experiment, false);
+                return view("experiment.show", experiment.as_str(), &|s| {
+                    query::inspect(s, &experiment, false)
+                });
             }
             Self::Obligations { experiment } => {
-                return query_store(session, &experiment, true);
+                return view("experiment.obligations", experiment.as_str(), &|s| {
+                    query::inspect(s, &experiment, true)
+                });
             }
             Self::Start {
                 inputs,
@@ -389,10 +424,10 @@ impl Cli {
                 experiment,
                 evaluation,
             } => {
-                let store = session.open(actor, || Store::inspect(home))?;
-                store.permit("read", experiment.as_str())?;
-                store.permit("evaluate", experiment.as_str())?;
-                return assessment::read(store, &experiment, evaluation.as_str());
+                return view("experiment.evaluation-report", experiment.as_str(), &|s| {
+                    s.permit("evaluate", experiment.as_str())?;
+                    assessment::read(s, &experiment, evaluation.as_str())
+                });
             }
             Self::Reassess {
                 experiment,
@@ -789,9 +824,6 @@ fn accept(
     for (record, event) in cancellation {
         Store::stage(&tx, &store.history, &record, event, None)?;
     }
-    if let Some(p) = &prepared {
-        optimization::unreserved(&tx, &p.definition)?;
-    }
     if let Action::Retry { experiment, .. } | Action::Reassess { experiment, .. } = &cmd.request {
         optimization::ordinary(&tx, experiment.as_str())?;
     }
@@ -852,6 +884,27 @@ fn accept(
             target
         ],
     )?;
+    // Most receipts carry only references. These two decisions can also
+    // return a terminal diagnostic. Bind it once for the original actor,
+    // since replay requires that actor and returns the identical receipt.
+    if store.history.actor() != "local"
+        && matches!(
+            cmd.request,
+            Action::Reconcile { .. } | Action::CancelEvaluation { .. }
+        )
+        && let Some((revision, members)) =
+            store.result_view("experiment.receipt", target, &result["references"])?
+    {
+        crate::governance::decide(
+            &tx,
+            &store.history,
+            store.history.actor(),
+            action,
+            target,
+            crate::governance::material_context("experiment.receipt", &revision, &members),
+        )?
+        .require()?;
+    }
     let action = serde_json::to_value(&cmd.request)?;
     store.history.commit(
         tx,
@@ -1056,6 +1109,8 @@ pub fn public_error(e: anyhow::Error) -> Value {
         code.as_str(),
         "command_conflict"
             | "plan_changed"
+            | "previously_exposed_material"
+            | "independence_unknown"
             | "experiment_not_active"
             | "required_activity_open"
             | "retry_unavailable"
@@ -1206,6 +1261,73 @@ pub(crate) mod tests {
         };
         store.create(&r).unwrap();
         (temp, store, e, r)
+    }
+    #[test]
+    fn result_views_link_an_outcome_to_only_its_task_inputs() -> Result<()> {
+        use crate::governance::{pin, result_pins};
+        let case = json!({"prompt":{"x":"private text"}});
+        let (_dir, mut store, e, mut r) = with_tasks(vec![wire::Task {
+            id: "first".into(),
+            input: case.clone(),
+            needs: vec![],
+            outputs: vec!["answer".into()],
+        }]);
+        let scope = e.as_str();
+        let mut cancelled = r.clone();
+        cancelled.log.push(Event::Cancelled);
+        assert!(result_pins(&cancelled)?.is_empty());
+        for view in ["show", "report", "run"] {
+            let summary = query::summary(&store, &r.run)?;
+            assert!(store.result_view(view, scope, &summary)?.is_none());
+        }
+        let pending = query::inspect(&store, &e, false)?;
+        assert!(
+            store
+                .result_view("experiment.show", scope, &pending)?
+                .is_none()
+        );
+        crate::tests::start(&mut store, &mut r);
+        assert!(result_pins(&r)?.is_empty());
+        for (view, only_open) in [("experiment.show", false), ("experiment.obligations", true)] {
+            let running = query::inspect(&store, &e, only_open)?;
+            assert_eq!(
+                running["unresolved_operations"][0]["reconciliation"],
+                "pending"
+            );
+            assert!(store.result_view(view, scope, &running)?.is_none());
+        }
+        store.advance(
+            &mut r,
+            Event::Failure {
+                reason: crate::Failure::Deadline,
+            },
+        )?;
+
+        let summary = query::summary(&store, &r.run)?;
+        let (revision, members) = store.result_view("show", scope, &summary)?.unwrap();
+        assert_eq!(revision, digest(&r)?);
+        assert_eq!(members, std::collections::BTreeSet::from([pin(&case)?]));
+        assert!(store.result_view("show", &r.run, &summary).is_err());
+        for (view, only_open) in [("experiment.show", false), ("experiment.obligations", true)] {
+            let failed = query::inspect(&store, &e, only_open)?;
+            assert_eq!(store.result_view(view, scope, &failed)?.unwrap().1, members);
+        }
+        // Replaying references to a completed Run still returns no Result.
+        let receipt = json!({"experiment":e,"runs":[r.run]});
+        assert!(
+            store
+                .result_view("experiment.receipt", scope, &receipt)?
+                .is_none()
+        );
+        let diagnostic = json!({"experiment":e,"terminal":"timed_out"});
+        assert_eq!(
+            store
+                .result_view("experiment.receipt", scope, &diagnostic)?
+                .unwrap()
+                .1,
+            members
+        );
+        Ok(())
     }
     #[test]
     fn revocation_rechecks_an_issued_assignment_without_claiming_a_stop() {

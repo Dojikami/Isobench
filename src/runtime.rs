@@ -538,7 +538,19 @@ pub fn serve(root: &Path) -> Result<()> {
             incoming
         };
         if let Some(job) = job {
-            if !writable && !job.read_only() {
+            // A represented outcome can require a disclosure publication.
+            // Inventories carry only references and need no write.
+            let disclosure = matches!(job.request.cli.on_behalf_of.as_deref(), Some(a) if a != "local")
+                && matches!(
+                    job.request.cli.action,
+                    Command::Show { .. }
+                        | Command::Experiment {
+                            action: experiment::Cli::Show { .. }
+                                | experiment::Cli::Obligations { .. },
+                            ..
+                        }
+                );
+            if !writable && (!job.read_only() || disclosure) {
                 if deferred.is_none() {
                     deferred = Some(job);
                 } else {

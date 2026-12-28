@@ -28,7 +28,6 @@ pub(super) fn selection(
     let candidate=db.query_row("SELECT candidate FROM comparisons WHERE id=? AND search=? AND baseline=? AND decision IS NULL",
         params![selection,s.id,s.head],|r|r.get(0)).optional()?.context("comparison_unavailable")?;
     if phase == "confirm" {
-        material::tracked(db)?;
         ensure!(
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM search_trials t JOIN search_events e ON t.outcome=e.id
@@ -89,42 +88,30 @@ fn check_population(frozen: &Value, d: &Definition, phase: &str) -> Result<()> {
     Ok(())
 }
 
-// Membership follows the case content, independently of task names, source
-// aliases, copies, subsets and the search that reserved the first use.
-fn material(store: &Store, s: &Search, d: &Definition, phase: &str) -> Result<BTreeSet<String>> {
-    let db = &store.db;
+// Only the Tasks in the trial consume the allowance. References elsewhere
+// in the definition neither consume a use nor disclose a Result.
+fn material(
+    store: &Store,
+    s: &Search,
+    d: &Definition,
+    phase: &str,
+    selection: &str,
+) -> Result<BTreeSet<String>> {
     let set = governance::case_pins(&d.plan.tasks)?;
     ensure!(
         !set.is_empty() && set.len() == d.plan.tasks.len(),
         "duplicate_case"
     );
-    // An unrelated workload carried in a dependency closure must not be
-    // silently exposed as part of an otherwise disjoint trial.
-    ensure!(material::definition(d)? == set, "additional_trial_material");
-    if phase == "explore" {
-        unreserved(db, d)?;
-        return Ok(set);
+    if phase == "confirm" {
+        material::exposure(store, s, &set)?.require_clear()?;
     }
-    for m in &set {
-        let (count,limit,busy,exposed):(u32,Option<u32>,bool,bool)=db.query_row(
-            "SELECT count(*),min(m.ceiling),count(*) FILTER(WHERE t.outcome IS NULL)>0,
-             count(*) FILTER(WHERE t.phase<>'validate' OR EXISTS(
-               SELECT 1 FROM search_events WHERE id=t.outcome AND kind='search.abandon/1'))>0
-             FROM trial_members m JOIN search_trials t ON m.trial=t.id WHERE m.member=? AND t.released IS NULL",
-             [m],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-        ensure!(
-            !busy && !exposed && (phase != "confirm" || count == 0),
-            "material_not_independent"
-        );
-        ensure!(
-            count < limit.unwrap_or(s.policy.reuse).min(s.policy.reuse),
-            "material_limit"
-        );
-    }
-    let exposure = material::exposure(store, &set)?;
-    if phase == "confirm" || exposure == material::Exposure::Exposed {
-        exposure.require_clear()?;
-    }
+    crate::storage::disclosure::check_reservation(
+        &store.db,
+        &s.family,
+        &set,
+        (phase != "explore").then_some(selection),
+        s.policy.reuse,
+    )?;
     Ok(set)
 }
 
@@ -160,7 +147,7 @@ pub(super) fn reserve(
             "selection_changed"
         );
     }
-    let cases = material(store, st, first, &phase)?;
+    let cases = material(store, st, first, &phase, &chosen)?;
     let installation = wire::digest(&(&first.pins, &first.controller))?;
     ensure!(tx.execute("UPDATE search_families SET installation=?1 WHERE id=?2 AND (installation IS NULL OR installation=?1)",
         params![installation,st.family])?==1,"installation_changed");
@@ -203,7 +190,7 @@ pub(super) fn reserve(
             reference
         ],
     )?;
-    for member in cases {
+    for member in &cases {
         tx.execute(
             "INSERT INTO trial_members VALUES(?,?,?,?)",
             params![key, member, source, st.policy.reuse],
@@ -220,6 +207,11 @@ pub(super) fn reserve(
     result["installation"] = json!(installation);
     result["population"] = json!(population(first)?);
     result["cases"] = json!(first.plan.tasks.len());
+    if phase == "confirm" {
+        // Bind the successful check to the exact set rechecked at promotion.
+        result["confirmation_exposure"] = json!(material::Exposure::Clear);
+        result["members_sha"] = json!(wire::digest(&cases)?);
+    }
     Ok(result)
 }
 
@@ -293,7 +285,7 @@ fn arm(store: &Store, e: &str) -> Result<Value> {
     )
 }
 
-fn arms(db: &Connection, id: &str) -> Result<Vec<String>> {
+pub(super) fn arms(db: &Connection, id: &str) -> Result<Vec<String>> {
     let (a, b): (String, Option<String>) = db
         .query_row(
             "SELECT challenger,reference FROM search_trials WHERE id=? AND released IS NULL",
@@ -336,22 +328,25 @@ pub(super) fn score(store: &Store, s: &Search, id: &str, key: &str) -> Result<Va
     } else {
         None
     };
-    Ok(
-        json!({"trial":id,"scores":values,"accepted":accepted,"target_met":s.policy.target(&values[0]["metrics"])}),
-    )
+    let mut result = json!({"trial":id,"scores":values,"accepted":accepted,"target_met":s.policy.target(&values[0]["metrics"])});
+    // The ranker can use every scored exploration, even when the strategy
+    // never requests another offer. Paired scores stay private by default.
+    if accepted.is_none() {
+        result["recipient"] = json!("ranker");
+        result["time"] = json!(governance::now()?);
+        result["disclosure"] = json!("possibly_delivered");
+    }
+    Ok(result)
 }
 pub(super) fn verify(store: &Store, id: &str) -> Result<Value> {
     verify_group(store, &[id])?.pop().context("trial_missing")
 }
 
 pub(super) fn verify_group(store: &Store, ids: &[&str]) -> Result<Vec<Value>> {
-    let mut query = store
-        .db
-        .prepare_cached("SELECT outcome FROM search_trials WHERE id=? AND outcome IS NOT NULL")?;
     ids.iter()
         .zip(scores(store, ids)?)
         .map(|(id, values)| {
-            let outcome: String = query.query_row([id], |r| r.get(0))?;
+            let outcome = crate::storage::disclosure::trial_outcome(&store.db, id)?;
             let result = event(&store.db, &outcome)?["result"].clone();
             ensure!(result["scores"] == json!(values), "trial_evidence_changed");
             Ok(result)

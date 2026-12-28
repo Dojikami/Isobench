@@ -77,6 +77,33 @@ pub(crate) fn retain_import(h: &History, namespace: &str) -> Result<()> {
     )
 }
 
+// A selection link depends on this import alone. Whole-home recovery below
+// still checks every namespace, including those outside the search.
+pub(crate) fn retained_manifest(h: &History, namespace: &str) -> Result<String> {
+    ensure!(crate::valid_id(namespace), "invalid import namespace");
+    let dir = h.guard().join("forward");
+    preservation::directory(&dir, false)?;
+    let objects: Objects =
+        serde_json::from_slice(&read(&dir.join(format!("import-{namespace}")))?)?;
+    let item = objects
+        .files
+        .get(&format!("imports/{namespace}/export.json"))
+        .context("missing import manifest")?;
+    Ok(item.sha.clone())
+}
+
+fn retained_imports(guard: &Path) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for item in fs::read_dir(guard.join("forward"))? {
+        let name = item?.file_name();
+        if let Some(namespace) = name.to_str().and_then(|n| n.strip_prefix("import-")) {
+            ensure!(crate::valid_id(namespace), "invalid import namespace");
+            names.insert(namespace.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 // Select only final, referenced evidence. A running assignment and any
 // journal without a corresponding cursor still block activation in coverage.
 fn references(root: &Path, entry: crate::integrity::Entry) -> Result<Paths> {
@@ -308,22 +335,18 @@ pub(super) fn advance(
     }
     // Additional imports have independent receipts. Missing or substituted
     // namespaces fail the bidirectional receipt check during coverage.
-    for entry in fs::read_dir(guard.join("forward"))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if let Some(namespace) = name.to_str().and_then(|n| n.strip_prefix("import-")) {
-            ensure!(crate::valid_id(namespace), "invalid import namespace");
-            let objects: Objects = serde_json::from_slice(&read(&entry.path())?)?;
-            let dir = format!("imports/{namespace}/");
-            ensure!(
-                objects.files.keys().all(|k| k.starts_with(&dir))
-                    && objects.directories.iter().all(|k| k == "imports"
-                        || k == dir.trim_end_matches('/')
-                        || k.starts_with(&dir)),
-                "import inventory mismatch"
-            );
-            extend(root, guard, set, objects)?;
-        }
+    for namespace in retained_imports(guard)? {
+        let path = guard.join("forward").join(format!("import-{namespace}"));
+        let objects: Objects = serde_json::from_slice(&read(&path)?)?;
+        let dir = format!("imports/{namespace}/");
+        ensure!(
+            objects.files.keys().all(|k| k.starts_with(&dir))
+                && objects.directories.iter().all(|k| k == "imports"
+                    || k == dir.trim_end_matches('/')
+                    || k.starts_with(&dir)),
+            "import inventory mismatch"
+        );
+        extend(root, guard, set, objects)?;
     }
     if through == from {
         // An admitted import is an independent decision. Its receipt can

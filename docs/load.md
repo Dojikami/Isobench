@@ -157,7 +157,7 @@ not infer a healthy meter from a successful workload.
 
 The framed command path permits batches, gaps, closure and linked source
 transitions during active work. A refused or ambiguous delivery stops the
-collector. Inspect `experiment measurements` before redelivery. Duplicate
+collector. Inspect `experiment measurements EXP --detail` before redelivery. Duplicate
 payloads retain one reading. Contradictions remain indexed. Limits include
 eight selected sources, 4,096 readings per source and 4 MiB per measurement
 object. Large combinations of raw stream captures and index references

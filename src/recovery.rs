@@ -27,7 +27,7 @@ use wire::{
 mod forward;
 mod image;
 mod pack;
-pub(crate) use forward::retain_import;
+pub(crate) use forward::{retain_import, retained_manifest};
 #[cfg(test)]
 mod tests;
 const MANIFEST_LIMIT: u64 = 128 * 1024 * 1024;

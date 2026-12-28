@@ -31,6 +31,12 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
   report-based cut also requires evaluation permission. A denied cut
   blocks the whole selection before writing the package. Summaries omit the
   protected body and carry a new ID and the original revision digest.
+- Before writing the package, the controller records possible delivery to
+  the recipient. For an export with measurements, the disclosure identifies
+  the Run revision and maps each selected measurement ID to its artifact
+  digest. Different selections for the same Run have distinct disclosure
+  revisions. If writing stops, the record survives even without a release.
+  Treat a partial package as private and incomplete.
 - Supply `manifest_sha`, `release` and the expected identities through
   a trusted channel independent of the package. A new manifest and
   matching object hashes can be constructed by anyone. Offline inspection
@@ -49,6 +55,14 @@ isobench --home TARGET portable show NAMESPACE --receipt RECEIPT
   package against the local receipt. Original IDs never become local
   commands, grants, profiles, spending capacity or operational records.
   Failed copies are restricted, even if some files were published.
+
+Before an imported Result becomes available to influence selection,
+[record its source](optimization.md#record-earlier-results) with the receiving
+installation's `receipt`. An aggregate can link to the original Tasks
+even when the selector sees only the score. If the score cannot be
+traced to its Tasks and there is no known exposure, independence is
+unknown. A private import or a report kept separate from selection
+and advancement leaves independence intact.
 
 ### Complete an interrupted import
 
@@ -250,16 +264,22 @@ whether a guest, provider call or pending delivery has ceased.
 For [optimization](optimization.md), compare `positions.optimization` across
 the exact cut and a replay to the same head. Backup, rehearsal and repair
 check branch predecessors, command receipts, baseline revisions and heads,
-paired evidence links, arm funding and case membership. Inspect each
+paired evidence links, arm funding and Task membership. Inspect each
 family's remaining budget, commitments and unresolved amounts alongside
 the operation holds. `open_proposals` includes unanswered offers and accepted
 nominations without trials. Check the branch stop and current head before
 acting on either. Review open comparisons, both arms of each pending pair
 and the retained or released material. Disclosure counts and a digest bind
-the proposal views, catalog and preview disclosures, unclassified catalog
-access and import receipts without returning protected cases or feedback.
-Recovery preserves the original decisions. It cannot certify independence,
-settle external effects or grant fresh execution authority.
+the proposal views, recorded disclosures, unclassified catalog access and
+import receipts without returning protected Task inputs or feedback.
+
+Recovery checks the entire installation and preserves earlier decisions.
+Review the family's selectors and recorded Result sources before resuming
+work. The [confirmation checks](optimization.md#check-prior-disclosure)
+follow Result disclosures across branches, retries and resumed work,
+including Results available to selection before the search opened.
+Recovery alone cannot certify independence, settle external
+effects or grant fresh execution authority.
 
 For an incremental image keep a separate `integrity --snapshot BASE`,
 its independently recorded SHA-256 and the earlier verified set. Append

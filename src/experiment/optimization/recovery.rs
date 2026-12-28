@@ -23,7 +23,16 @@ impl Disclosures {
         let c = &decision["context"];
         match c["schema"].as_str() {
             Some("import/1") => self.imports += 1,
-            Some("material.view/1") => {
+            Some(
+                "material.view/1" | "material.view/2" | "material.view/3" | "material.view/4"
+                | "material.view/5" | "material.view/6",
+            ) => {
+                if matches!(
+                    c["schema"].as_str(),
+                    Some("material.view/4" | "material.view/5" | "material.view/6")
+                ) {
+                    material::view_members(decision)?;
+                }
                 ensure!(
                     decision["actor"].is_string()
                         && c["view"].is_string()
@@ -119,6 +128,8 @@ struct Positions {
 impl Positions {
     fn family(&mut self, db: &Connection, state: &Search, installation: &Value) -> Result<()> {
         let family = &state.family;
+        let advancement = crate::storage::disclosure::tracks_advancement(db)?;
+        let tracked = advancement || crate::storage::disclosure::previous_tracking(db)?;
         let mut latest = BTreeMap::new();
         let mut branches = Links::new();
         let mut proposals = Links::new();
@@ -215,8 +226,18 @@ impl Positions {
             match kind.as_str() {
                 "search.open/1" => advance = Some(json!(state.policy.baseline)),
                 "search.fork/1" => (),
+                "search.result/1" => {
+                    reuse::verify_link(request, result, family)?;
+                    if tracked {
+                        ensure!(result["members"].is_array(), "missing result membership");
+                        self.disclosures.records.insert(pin(&body)?);
+                    }
+                }
                 "search.offer/1" => {
                     let input = &result["input"];
+                    if tracked {
+                        ensure!(result["time"].is_i64(), "missing offer time");
+                    }
                     ensure!(
                         input["id"] == id
                             && input["search"] == search
@@ -288,7 +309,7 @@ impl Positions {
                     );
                     let reference = &baseline()?["candidate"];
                     self.material
-                        .push(material_position(db, state, &body, reference)?);
+                        .push(material_position(db, state, &body, reference, tracked)?);
                     trials.insert(id.clone(),json!({"id":id,"search":search,"phase":request["phase"],
                         "candidate":result["candidate"],"proposal":single.then_some(chosen),
                         "comparison":(!single).then_some(chosen),"challenger":result["experiment"],
@@ -308,6 +329,14 @@ impl Positions {
                         t["outcome"] = json!(id);
                         if kind == "search.score/1" {
                             check_score(db, t, result)?;
+                            // Preserve the original recovery digest on earlier homes.
+                            let phase = field(t, "phase")?;
+                            if tracked
+                                && material::excludes(phase, result)?
+                                && (advancement || phase == "explore")
+                            {
+                                self.disclosures.records.insert(pin(result)?);
+                            }
                         } else if let Some(key) = t["comparison"].as_str() {
                             pending(&mut comparisons, key, &search, "decision")?["decision"] =
                                 json!(id);
@@ -446,6 +475,7 @@ fn material_position(
     state: &Search,
     body: &Value,
     reference: &Value,
+    tracked: bool,
 ) -> Result<Value> {
     let result = &body["result"];
     let request = &body["request"];
@@ -466,6 +496,13 @@ fn material_position(
         .iter()
         .map(|m| field(m, "member").map(str::to_owned))
         .collect::<Result<BTreeSet<_>>>()?;
+    if request["phase"] == "confirm" && tracked {
+        ensure!(
+            result["confirmation_exposure"] == "clear"
+                && result["members_sha"] == wire::digest(&members)?,
+            "invalid confirmation reservation"
+        );
+    }
     let status: String = db.query_row(
         "SELECT CASE WHEN released IS NOT NULL THEN 'released'
         WHEN outcome IS NULL THEN 'reserved' ELSE 'retained' END FROM search_trials WHERE id=?",

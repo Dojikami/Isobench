@@ -38,10 +38,14 @@ service first. Keep that evidence separate from the live runs. Use a fresh
    settings on common exploratory material. Check the requested limit in
    every dispatched request. Join the service charges to the funded arm
    and compare their distinct totals with the family balances.
-3. Freeze the comparison before validation. Use disjoint confirmation
-   material when validation qualifies. Record a rejection if the evidence
-   fails the rule. Exercise promotion and reversal on a deterministic
-   fixture even when live results are inconclusive.
+3. Freeze the comparison before validation. For independent confirmation,
+   verify that no previous Result for the Tasks was available to influence
+   selection or determined whether a candidate in the same family
+   advanced to confirmation. Check for `Clear` at reservation and again
+   at promotion.
+   Verify the validation limits separately. Record a rejection if the
+   evidence fails the rule. Exercise promotion and reversal on a
+   deterministic fixture even when live results are inconclusive.
 4. Interrupt separate assignments. Record the cancellation or revoked
    grant, the last authorized call, and independent workload observations.
    Withhold a service reply after dispatch. Verify the unresolved charge

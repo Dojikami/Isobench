@@ -14,7 +14,9 @@ use std::{
 };
 use wire::digest;
 
+pub(crate) mod disclosure;
 pub(crate) mod locks;
+mod view;
 pub(crate) use locks::{Live, RecoveryLocks, home_path};
 
 const SCHEMA: i64 = 2100;
@@ -578,8 +580,8 @@ impl Store {
             let tx = db.transaction_with_behavior(Immediate)?;
             migrate(&tx)?;
             crate::governance::bootstrap(&tx, history.owner())?;
-            // A legacy home cannot attest to previews that predate disclosure tracking.
-            history.commit(tx, "initialize material.view/1")?;
+            // Never backfill the coverage marker on an existing installation.
+            history.commit(tx, disclosure::INITIALIZE)?;
         } else if mode == Write::Upgrade {
             fs::create_dir_all(history.witnesses())?;
             let tx = db.transaction_with_behavior(Immediate)?;
@@ -807,7 +809,6 @@ impl Store {
     ) -> Result<()> {
         ensure!(record.verify()? == Stage::Pending, "expected pending work");
         let sha = if self.run_scope(&record.run)? == record.run {
-            crate::experiment::optimization::unreserved(&self.db, &record.definition)?;
             evidence::save(&self.path(&record.run, 0), record)?
         } else {
             ensure!(

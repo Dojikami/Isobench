@@ -442,67 +442,72 @@ fn finish_import(
     Ok(result)
 }
 
-// Import receipts are deliberately outside the operational database. Match
-// both directions, including receipts issued after an older recovery cut.
+// Import receipts are outside SQLite. Recovery checks the whole inventory.
+// A selection decision checks only the authenticated receipt it references.
+fn imported(s: &Store, c: &Value) -> Result<(Value, Package)> {
+    let checkpoint = s.history.status();
+    let namespace = c["namespace"].as_str().context("namespace")?;
+    let (info, package, _) = check(
+        &s.root.join("imports").join(namespace),
+        c["manifest_sha"].as_str().context("manifest")?,
+        c["sender"].as_str().context("sender")?,
+        checkpoint["installation"]
+            .as_str()
+            .context("installation")?,
+        true,
+    )?;
+    Ok((info, package))
+}
+
 pub(crate) fn verify_imports(
     s: &Store,
     entries: impl Iterator<Item = Result<Value>>,
 ) -> Result<()> {
-    visit_imports(s, entries, |_, _| Ok(()))
-}
-
-// Reuse the recovery inventory and receipt checks. A summary or an opaque
-// import carries no trustworthy list of the originally executed cases.
-pub(crate) fn inspect_cases(
-    s: &Store,
-    entries: impl Iterator<Item = Result<Value>>,
-    mut inspect: impl FnMut(Option<&Record>) -> Result<()>,
-) -> Result<()> {
-    visit_imports(s, entries, |info, package| {
-        if info["readable"] == true && info["format"] == "record/3" {
-            inspect(Some(&wire::decode(&package.0["records/run.jsonl"])?))
-        } else {
-            inspect(None)
-        }
-    })
-}
-
-fn visit_imports(
-    s: &Store,
-    entries: impl Iterator<Item = Result<Value>>,
-    mut visit: impl FnMut(&Value, &Package) -> Result<()>,
-) -> Result<()> {
     let root = s.root.join("imports");
     let mut namespaces = BTreeSet::new();
-    let checkpoint = s.history.status();
-    let recipient = checkpoint["installation"]
-        .as_str()
-        .context("installation")?;
     for entry in entries {
         let entry = entry?;
         let d = &entry["decision"];
-        let c = &d["context"];
-        if c["schema"] == "import/1" && d["allowed"] == true {
-            import_context(&entry)?;
+        if d["context"]["schema"] == "import/1" && d["allowed"] == true {
+            let c = import_context(&entry)?;
             let name = c["namespace"].as_str().context("namespace")?;
             ensure!(
                 namespaces.insert(name.to_owned()),
                 "duplicate import receipt"
             );
-            let (info, package, _) = check(
-                &root.join(name),
-                c["manifest_sha"].as_str().context("manifest")?,
-                c["sender"].as_str().context("sender")?,
-                recipient,
-                true,
-            )?;
-            visit(&info, &package)?;
+            imported(s, c)?;
         }
     }
     if !namespaces.is_empty() || root.try_exists()? {
         exact(&root, &namespaces)?;
     }
     Ok(())
+}
+
+pub(crate) fn result_material(
+    s: &Store,
+    receipt: &str,
+) -> Result<(String, BTreeSet<String>, bool)> {
+    let entry = s.history.read_access(receipt)?;
+    let c = import_context(&entry)?;
+    let (info, package) = imported(s, c)?;
+    // Only the authenticated Run identifies Tasks. A summary or opaque
+    // package cannot establish its population by matching arbitrary values.
+    let pins = if info["format"] == "record/3" {
+        let r: Record = wire::decode(&package.0["records/run.jsonl"])?;
+        let members = governance::result_pins(&r)?;
+        ensure!(!members.is_empty(), "result_unavailable");
+        members
+    } else {
+        BTreeSet::new()
+    };
+    let manifest = c["manifest_sha"].as_str().context("manifest")?;
+    let namespace = c["namespace"].as_str().context("namespace")?;
+    let complete = info["readable"] == true
+        && info["format"] == "record/3"
+        && crate::recovery::retained_manifest(&s.history, namespace)
+            .is_ok_and(|retained| retained == manifest);
+    Ok((manifest.to_owned(), pins, complete))
 }
 impl Action {
     pub fn run(self, home: Option<&Path>, actor: Option<&str>) -> Result<Value> {
@@ -516,7 +521,7 @@ impl Action {
             ensure!(actor.is_none(), "local_operator_only");
             return Ok(check(&dir, &expect, &sender, &recipient, false)?.0);
         }
-        let db = Store::for_write(home.context("supply --home")?, false)?.acting(actor)?;
+        let mut db = Store::for_write(home.context("supply --home")?, false)?.acting(actor)?;
         let checkpoint = db.history.status();
         let local = checkpoint["installation"]
             .as_str()
@@ -566,16 +571,17 @@ impl Action {
                 let revision = hash(&line);
                 line.push(b'\n');
                 pkg.0.insert("records/run.jsonl".into(), line);
+                let mut measurements = BTreeMap::new();
                 if !ids.is_empty() {
                     let experiment =
                         ExperimentId::try_from(scope.clone()).map_err(anyhow::Error::msg)?;
                     let mut lines = Vec::new();
-                    let mut seen = BTreeSet::new();
                     for key in ids {
-                        ensure!(seen.insert(key.clone()), "duplicate measurement");
+                        ensure!(!measurements.contains_key(&key), "duplicate measurement");
                         let cut = pkg.add_cut(&db, &experiment, &key)?;
-                        lines.extend(canonical(&serde_json::to_value(cut)?)?);
+                        lines.extend(canonical(&serde_json::to_value(&cut)?)?);
                         lines.push(b'\n');
+                        measurements.insert(key, cut.artifact);
                     }
                     pkg.0.insert("records/measurements.jsonl".into(), lines);
                 }
@@ -600,10 +606,41 @@ impl Action {
                         && files.values().map(|f| f.length).sum::<usize>() <= 64 * 1024 * 1024,
                     "package limit"
                 );
+                // Bind the recipient and all selected evidence before writing
+                // any files. The release below still names the resulting cut.
+                // Even a stage-only export has a known population at its
+                // origin. Never add those fingerprints to the package.
+                let members = governance::result_pins(&r)?;
+                let mut context = if members.is_empty() {
+                    json!({"schema":"evidence.check/1"})
+                } else {
+                    governance::material_context("portable.export", &revision, &members)
+                };
+                if !measurements.is_empty() {
+                    // Bind every selected ID and verified artifact to the Run
+                    // even if writing stops before a release receipt exists.
+                    let selection = json!({"run_revision":revision,"measurements":measurements});
+                    context["revision"] = json!(governance::pin(&selection)?);
+                    context["selection"] = selection;
+                }
+                context["recipient"] = json!(recipient);
+                let tx = db
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                governance::decide(
+                    &tx,
+                    &db.history,
+                    db.history.actor(),
+                    "export",
+                    &scope,
+                    context,
+                )?
+                .require()?;
+                db.history.commit(tx, "material.disclose")?;
                 let manifest = Manifest {
                     schema: "export/1".into(),
                     encoding: "canonical-json/1".into(),
-                    checkpoint: checkpoint.clone(),
+                    checkpoint: db.history.status(),
                     recipient: recipient.clone(),
                     scope: scope.clone(),
                     selection: run,

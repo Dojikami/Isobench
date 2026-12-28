@@ -98,6 +98,16 @@ inherit the experiment scope. Listing requires broad read access and checks
 every returned target. A restricted row blocks the list. Use a scoped
 `show` query instead. Catalog grants cover the whole installation.
 
+An [optimization search](optimization.md#start-a-private-search) can
+share the installation with ordinary work. Represented actors can use
+their existing catalog and start grants. A start grant alone gives no
+access to the resulting experiment. Broad read grants still exclude
+protected trial arms. Listing a selector in the search policy records
+whose access to previous Results matters for confirmation and grants no
+authority. A selector's knowledge of a Task alone leaves independence
+intact. The controller also checks validation decisions in the search
+family, including those made without giving feedback to any selector.
+
 To separate the two execution roles, grant the researcher `resume` and
 `execute`, and the evaluator `resume` and `evaluate`. Grant `read` where
 inspection or receipt retrieval is required. For a single pending run, the

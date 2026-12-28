@@ -222,25 +222,18 @@ fn resolve(
     if !eligible(db, s.actor, s.action)? {
         return Ok(Some("role_denied"));
     }
-    // A trial executor receives work through the supervisor. Its exact grants
-    // never authorize inspection of trial answers, records or catalog entries.
+    // Protect the trial itself. A grant for ordinary work or the catalog
+    // confers no authority to read a trial arm or its answers.
     let mut trial_execution = false;
-    if s.actor != local {
-        if matches!(s.action, "catalog_read" | "catalog_write" | "start")
-            && db.query_row("SELECT EXISTS(SELECT 1 FROM searches)", [], |r| r.get(0))?
-        {
+    if s.actor != local && s.target != "*" && protected_trial(db, s.target)? {
+        trial_execution = matches!(s.action, "resume" | "execute")
+            && db.query_row(
+                "SELECT kind='agent' FROM actors WHERE id=?",
+                [s.actor],
+                |r| r.get(0),
+            )?;
+        if !trial_execution {
             return Ok(Some("protected_search"));
-        }
-        if s.target != "*" && protected_trial(db, s.target)? {
-            trial_execution = matches!(s.action, "resume" | "execute")
-                && db.query_row(
-                    "SELECT kind='agent' FROM actors WHERE id=?",
-                    [s.actor],
-                    |r| r.get(0),
-                )?;
-            if !trial_execution {
-                return Ok(Some("protected_search"));
-            }
         }
     }
     let mut stmt=db.prepare_cached("SELECT id FROM grants WHERE subject=? AND represented IS NULL AND action=? AND target IN ('*',?)
@@ -359,12 +352,12 @@ fn evaluate<'a>(
     })
 }
 pub fn authorize(db: &Connection, h: &History, action: &str, target: &str) -> Result<Decision> {
-    // Distinguish metadata/preflight checks from older represented reads
-    // that may have delivered unrecorded workload contents.
-    let context = if h.actor() != "local" && matches!(action, "catalog_read" | "catalog_write") {
-        json!({"schema":"catalog.check/1"})
-    } else {
-        Value::Null
+    // A preflight or inventory check by itself conveys no Result.
+    let context = match (h.actor(), action) {
+        ("local", _) => Value::Null,
+        (_, "catalog_read" | "catalog_write") => json!({"schema":"catalog.check/1"}),
+        (_, "read") => json!({"schema":"evidence.check/1"}),
+        _ => Value::Null,
     };
     decide(db, h, h.actor(), action, target, context)?.require()
 }
@@ -426,41 +419,30 @@ pub(crate) fn search_checks<'a>(
     Ok(())
 }
 
-pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
-    tasks
-        .iter()
-        .map(|t| Ok(wire::hash(&wire::commands::canonical(&t.input)?)))
-        .collect()
+pub(crate) fn pin(value: &Value) -> Result<String> {
+    Ok(wire::hash(&wire::commands::canonical(value)?))
 }
 
-// The checkpoint binds the access proof before a represented view can leave
-// the controller. The custodian's private preparation is not a public view.
-pub(crate) fn material_view(
-    db: &Connection,
-    h: &History,
-    view: &str,
-    revision: &str,
-    members: &BTreeSet<String>,
-) -> Result<()> {
-    let action = if view == "catalog.register" {
-        "catalog_write"
-    } else {
-        "catalog_read"
-    };
-    decide(
-        db,
-        h,
-        h.actor(),
-        action,
-        "*",
-        json!({
-            "schema":"material.view/1","view":view,"revision":revision,
-            "members":members,"disclosure":"possibly_delivered"
-        }),
-    )?
-    .require()?;
-    Ok(())
+pub(crate) fn case_pins(tasks: &[wire::Task]) -> Result<BTreeSet<String>> {
+    tasks.iter().map(|t| pin(&t.input)).collect()
 }
+
+// A queued or unstarted Run has no Result. A sealed submission or a
+// failure is already an outcome, even if further assessment is pending.
+pub(crate) fn result_pins(record: &crate::record::Record) -> Result<BTreeSet<String>> {
+    let stage = record.verify()?;
+    if record.submission().is_some() || stage == crate::record::Stage::Failed {
+        case_pins(&record.definition.plan.tasks)
+    } else {
+        Ok(BTreeSet::new())
+    }
+}
+
+pub(crate) fn material_context(view: &str, revision: &str, members: &BTreeSet<String>) -> Value {
+    json!({"schema":"material.view/6","view":view,"revision":revision,
+        "members":members,"disclosure":"possibly_delivered"})
+}
+
 pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
     h.access(
         &json!({"actor":h.actor(),"action":action,"allowed":false,"time":now()?,"reason":reason}),
@@ -468,6 +450,54 @@ pub fn denial(h: &History, action: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 impl Store {
+    // A represented grant can expire while a projection is being built.
+    // Recheck it at delivery even when no Result needs a disclosure record.
+    pub(crate) fn recheck_read(&self, action: &str, target: &str) -> Result<()> {
+        if self.history.actor() != "local" {
+            self.permit(action, target)?;
+        }
+        Ok(())
+    }
+
+    // Bind a represented Result to the checkpoint before returning it.
+    pub(crate) fn disclose(
+        &mut self,
+        view: &str,
+        target: &str,
+        revision: &str,
+        members: &BTreeSet<String>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        decide(
+            &tx,
+            &self.history,
+            self.history.actor(),
+            "read",
+            target,
+            material_context(view, revision, members),
+        )?
+        .require()?;
+        self.history.commit(tx, "material.disclose")
+    }
+
+    pub(crate) fn evidence_view(
+        &mut self,
+        view: &str,
+        target: &str,
+        value: Value,
+    ) -> Result<Value> {
+        if self.history.actor() != "local" {
+            if let Some((revision, members)) = self.result_view(view, target, &value)? {
+                self.disclose(view, target, &revision, &members)?;
+            } else {
+                self.permit("read", target)?;
+            }
+        }
+        Ok(value)
+    }
+
     pub fn acting(mut self, actor: Option<&str>) -> Result<Self> {
         if let Some(name) = actor {
             self.history.represent(name)?;

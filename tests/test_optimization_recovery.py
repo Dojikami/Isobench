@@ -17,7 +17,7 @@ class Resumption(unittest.TestCase):
     extra = 0
 
     def test_full_history_and_pending_work(self):
-        fixture = exposure.Exposure("test_catalog_inspection_before_open_excludes_confirmation")
+        fixture = exposure.Exposure("test_catalog_knowledge_and_late_preview_remain_clear")
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         s, g = fixture.s, fixture.g
@@ -27,7 +27,11 @@ class Resumption(unittest.TestCase):
         grant = g.grant("reader", "catalog_read")
         g.cli("catalog", "inspect", work, actor="reader")
         g.revoke(grant)
-        s.open(iterations=10+self.extra, trials=16+self.extra, resources=dict(admissions=3*(9+self.extra)))
+        run = fixture.ordinary("available")["run"]
+        g.grant("reader", "read", run)
+        g.cli("report", run, actor="reader")
+        s.open(iterations=10+self.extra, trials=16+self.extra, resources=dict(admissions=3*(9+self.extra)),
+               selectors=["reader"])
         root = s.search
 
         def explore():
@@ -109,12 +113,13 @@ class Resumption(unittest.TestCase):
                                   rto_seconds=installed["rto_seconds"], dispatch=installed["dispatch"])))
             self.reports = getattr(self, "reports", {}) | {label: reports}
         g.cli("experiment", "resume", pair["reference"]["experiment"], error="policy_denied")
-        g.cli("catalog", "inspect", work, actor="reader", error="protected_search")
+        g.cli("catalog", "inspect", work, actor="reader", error="grant_denied")
         for arm in (pair, pair["reference"]):
             g.cli("experiment", "cancel", arm["experiment"])
         s.apply("release", trial=pair["trial"], reason="Non-start after restoration")
-        s.trial("validate", current, "known", error="previously_exposed_material")
         self.assertEqual(histories()[0]["resources"]["admissions"]["available"], 6)
+        restored = s.trial("validate", current, "known")
+        self.assertEqual(restored["cases"], 2)
 
 class HistoricalSearch(unittest.TestCase):
     def verify_history(self, name):

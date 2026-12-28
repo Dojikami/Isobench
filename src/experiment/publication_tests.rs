@@ -435,7 +435,7 @@ fn interrupted_observation_publication() -> anyhow::Result<()> {
             assert!(Store::open(root, true).is_err());
             finish(root)?;
         }
-        let view = || cli(root, &["experiment", "measurements", e]);
+        let view = || cli(root, &["experiment", "measurements", e, "--detail"]);
         let before = view()?;
         assert_eq!(
             before["collection"]["used"],
