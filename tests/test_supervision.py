@@ -273,6 +273,9 @@ subprocess.Popen([sys.executable,"-I","-B","-c",
         self.cli("integrity")
 
 
+WORKER_LEVELS = ("worker", "child", "grandchild")
+
+
 class WorkerIdentity:
     """Observe a fixture process through its original operating-system identity."""
 
@@ -292,21 +295,30 @@ class WorkerIdentity:
             return _winapi.WaitForSingleObject(self.handle, 0) == _winapi.WAIT_OBJECT_0
         return bool(self.poll.poll(0))
 
-    def close(self):
+    def terminate(self):
+        if self.exited():
+            return
         if os.name == "nt":
             import _winapi
             try:
+                _winapi.TerminateProcess(self.handle, 1)
+            except OSError:
                 if not self.exited():
-                    _winapi.TerminateProcess(self.handle, 1)
-            finally:
-                _winapi.CloseHandle(self.handle)
+                    raise
         else:
             try:
-                if not self.exited():
-                    signal.pidfd_send_signal(self.handle, signal.SIGKILL)
+                signal.pidfd_send_signal(self.handle, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            finally:
+
+    def close(self):
+        try:
+            self.terminate()
+        finally:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CloseHandle(self.handle)
+            else:
                 os.close(self.handle)
 
 
@@ -335,6 +347,28 @@ time.sleep(10)
         args = self.binding["tool"]["args"]
         args[-1:] = [str(script), str(self.root), "0"]
         self.binding["tool"]["dependencies"].append(str(script))
+        if expiring:
+            # Use the real activation protocol. Hold the synthetic tree for
+            # the supervisor so the adapter's conservative relative timer
+            # cannot stop it just before the wall-clock grant expiry.
+            adapter = self.root / "held_tool.py"
+            adapter.write_text("""
+import runpy
+import subprocess
+import sys
+
+tool = runpy.run_path(sys.argv[1])
+
+def hold(command, body, _root, _deadline):
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as worker:
+        worker.communicate(body, timeout=8)
+    raise RuntimeError("synthetic worker completed before supervisor teardown")
+
+tool["handle"].__globals__["execute"] = hold
+tool["run"](*sys.argv[2:])
+""")
+            args.insert(2, str(adapter))
+            self.binding["tool"]["dependencies"].append(str(adapter))
         # The fixture call timeout must not win the race with grant expiry.
         self.binding["tool"]["timeout_ms"] = 8000
         self.start()
@@ -383,7 +417,7 @@ time.sleep(10)
             time.sleep(.005)
         times = [round(value, 1) if value is not None else None for value in elapsed]
         print(f"MEASURE {case} worker/child/grandchild {times} ms limit={limit * 1000:.0f} ms")
-        for name, value in zip(("worker", "child", "grandchild"), elapsed):
+        for name, value in zip(WORKER_LEVELS, elapsed):
             self.assertIsNotNone(value, name)
             self.assertLessEqual(value, limit * 1000, name)
 
@@ -395,12 +429,51 @@ time.sleep(10)
         self.assertEqual(cancel.wait(5), 0, cancel.stderr.read())
         self.assertEqual(client.wait(5), 0, client.stderr.read())
 
-    def test_grant_expiry_stops_worker_tree(self):
-        client, expiry, processes = self.start_tree(expiring=True)
+    def observe_grant_expiry(self, expiry, processes):
         start = time.monotonic() + (expiry - time.time())
         self.assertGreater(start, time.monotonic())
+        while True:
+            sampled = time.monotonic()
+            for name, process in zip(WORKER_LEVELS, processes):
+                self.assertFalse(process.exited(), f"{name} exited before expiry liveness was confirmed")
+            if sampled >= start:
+                break
+            time.sleep(min(.005, max(0, start - time.monotonic())))
         self.observe_termination("grant expiry", start, 2.2, processes)
+
+    def test_grant_expiry_stops_worker_tree(self):
+        client, expiry, processes = self.start_tree(expiring=True)
+        self.observe_grant_expiry(expiry, processes)
         self.assertEqual(client.wait(5), 0, client.stderr.read())
+
+        self.assertEqual(self.cli("show", self.run_id)["failure"]["reason"], "deadline")
+        state = self.show()
+        parent = state["operations"][0]["id"]
+        dispatch, = [row["data"] for row in frames(self.home / "supervisor" / (parent + ".log"))
+                     if row["event"] == "dispatch_intent"]
+        self.assertEqual(dispatch["authority"]["expires"], expiry)
+        self.assertEqual(dispatch["control"]["expires"], expiry)
+        call, = state["agent_calls"]
+        self.assertEqual(call["action"], "tool")
+        activation = json.loads((self.journal / call["operation"] / "dispatch_intent").read_bytes())
+        self.assertEqual(activation["expires"], expiry)
+        self.assertEqual(self.server.paths, [])
+
+    def test_grant_expiry_rejects_premature_tree_exits(self):
+        _, expiry, processes = self.start_tree(expiring=True)
+        # Failures are checked in tree order. Stop deepest-first so each
+        # member is independently named even as prior exits accumulate.
+        for name, process in reversed(list(zip(WORKER_LEVELS, processes))):
+            with self.subTest(member=name):
+                process.terminate()
+                deadline = time.monotonic() + min(1, expiry - time.time())
+                while not process.exited():
+                    self.assertLess(time.monotonic(), deadline, name)
+                    time.sleep(.005)
+                self.assertLess(time.time(), expiry, name)
+                with self.assertRaisesRegex(AssertionError,
+                                            rf"\b{name} exited before expiry liveness was confirmed"):
+                    self.observe_grant_expiry(expiry, processes)
 
     def test_unsupported_transport_is_rejected_before_launch(self):
         self.start()
