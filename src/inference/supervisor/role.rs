@@ -101,6 +101,10 @@ pub(crate) async fn execute(
         poll_supervisor(writer, &mut session, op, deadline, Some(&mut link)).await
     }
     .await;
+    // Keep the pipe open for bounded role cleanup and terminal journal sync.
+    if response.is_err() {
+        observe_stop(&mut link, &mut session).await;
+    }
     let s = &mut **writer.borrow_mut();
     s.check_session()?;
     if !running(s, r, op)? {

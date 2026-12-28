@@ -295,10 +295,7 @@ pub(super) fn decide(
     target: &str,
     context: Value,
 ) -> Result<Decision> {
-    let mut check = evaluate(db, h, actor, action, target, context, None)?;
-    if check.denied.is_none() && restriction::pending(db, &check.scope)? {
-        check.denied = Some("restriction_pending");
-    }
+    let check = evaluate(db, h, actor, action, target, context, None)?;
     check.record(h)?.context("access_audit_unavailable")
 }
 
@@ -348,7 +345,12 @@ fn evaluate<'a>(
         at: now()?,
     };
     let mut p = PathEvidence::default();
-    let denied = resolve(db, h, &s, &mut p, preferred)?;
+    let mut denied = resolve(db, h, &s, &mut p, preferred)?;
+    // Fresh authority, including represented cancellation, must respect
+    // pending revocations. Reassessment verifies the indexed path separately.
+    if preferred.is_none() && denied.is_none() && restriction::pending(db, &s)? {
+        denied = Some("restriction_pending");
+    }
     Ok(Check {
         scope: s,
         context,

@@ -198,6 +198,11 @@ if any required access write failed, or `recorded` otherwise. The controller
 retains the receipt in its existing transaction history. A fence closes
 admission. Only separate termination evidence can establish cessation.
 
+Of the policy rules, only a new `deny` can take effect with a pending
+access record. Applying `live_revocation`, `retention_limit`, `managed_key`
+or `allow` still requires a successful access write. Existing policies
+continue to apply during the outage.
+
 When the supervisor receives the restriction on its active control channel,
 the direct stop record or sealed allocation teardown includes a `restriction`
 with the same `command_id`, `initiator`, `scope` and `revision` as the receipt.
@@ -233,8 +238,12 @@ echo '{"schema":"restriction.reconcile/1","command":"ORIGINAL_COMMAND_ID"}' > "$
 The controller checks the retained effect and records reconciliation separately.
 Replaying the original command returns its historical outcome subject to current
 read permissions. Restart and replacement grants leave pending restrictions in
-force. Reconciliation never reopens cancelled work, renews a fenced assignment
-or releases an uncertain reservation. New work requires current authority.
+force. A pending revocation blocks fresh use of the affected permissions,
+including non-execution actions and wildcard delegations that cover a suspended
+target. Independent scopes and the custodian's recovery permissions remain
+subject to their usual checks. Reconciliation never reopens cancelled work,
+renews a fenced assignment or releases an uncertain reservation. New work
+requires current authority.
 Missing prior evidence, broken ownership and incomplete history publication
 remain subject to the existing integrity and recovery checks.
 

@@ -97,14 +97,12 @@ impl<'a> Restriction<'a> {
 // delegations, including representations. Check this on fresh admission,
 // even if a replacement grant would now satisfy the ordinary resolver.
 pub(super) fn pending(db: &Connection, s: &Scope<'_>) -> Result<bool> {
-    if s.actor == "local"
-        || !matches!(
-            s.action,
-            "resume" | "execute" | "evaluate" | "inference" | "tool" | "retry"
-        )
-    {
+    // Bootstrap grants cannot be revoked. The custodian must still be
+    // able to inspect, contain and reconcile under its own permissions.
+    if s.actor == "local" {
         return Ok(false);
     }
+    // A requested wildcard delegation also covers every narrower target.
     Ok(db
         .prepare_cached(
             "WITH RECURSIVE pending AS (
@@ -118,7 +116,8 @@ pub(super) fn pending(db: &Connection, s: &Scope<'_>) -> Result<bool> {
         )
         SELECT EXISTS(
             SELECT 1 FROM grants JOIN suspended USING(id) WHERE coalesce(represented,subject)=?1
-                AND action IN ('*',?2) AND target IN ('*',?3))",
+                AND (?2='*' OR action IN ('*',?2))
+                AND (?3='*' OR target IN ('*',?3)))",
         )?
         .query_row(params![s.actor, s.action, s.target], |r| r.get(0))?)
 }
@@ -217,26 +216,152 @@ pub(super) fn reconcile(db: &Connection, h: &History, command: &str) -> Result<(
 mod tests {
     use super::*;
 
+    fn apply_as(store: &mut Store, actor: Option<&str>, change: Value) -> Result<Value> {
+        let root = store.root.clone();
+        let file = root.join("change.json");
+        std::fs::write(&file, serde_json::to_vec(&change)?)?;
+        Cli::Apply {
+            file,
+            command_id: None,
+        }
+        .run(
+            &root,
+            actor,
+            &mut crate::storage::Session {
+                resident: Some(store),
+                local: None,
+            },
+        )
+    }
+
+    fn apply(store: &mut Store, change: Value) -> Result<Value> {
+        apply_as(store, None, change)
+    }
+
+    fn revoke_pending(store: &mut Store, grant: &Value) -> Result<Value> {
+        let access = store.history.guard().join("access");
+        let saved = store.root.join("saved");
+        std::fs::rename(&access, &saved)?;
+        let receipt = apply(
+            store,
+            json!({"schema":"grant.revoke/1","grant":grant["grant"],
+            "revision":grant["revision"]}),
+        )?;
+        std::fs::rename(saved, access)?;
+        assert_eq!(receipt["restriction"]["recording"], "pending");
+        Ok(json!({"schema":"restriction.reconcile/1","command":receipt["command_id"]}))
+    }
+
+    #[test]
+    fn pending_read_blocks_overlapping_delegation_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path(), true)?;
+        let expires = now()? + 3600;
+        for actor in ["lead", "member"] {
+            apply(
+                &mut store,
+                json!({"schema":"actor.create/1","actor":actor,
+                "kind":"human","roles":["researcher"]}),
+            )?;
+            apply(
+                &mut store,
+                json!({"schema":"representation.issue/1","actor":actor,
+                "action":"*","target":"*","expires":expires}),
+            )?;
+        }
+        let (affected, other) = (id(), id());
+        let grant = |target: &str| {
+            json!({"schema":"grant.issue/1","subject":"lead",
+            "action":"read","target":target,"delegable":true,"expires":expires})
+        };
+        let original = apply(&mut store, grant(&affected))?;
+        apply(
+            &mut store,
+            json!({"schema":"grant.issue/1","subject":"lead",
+            "action":"cancel","target":affected,"expires":expires}),
+        )?;
+        let reconcile = revoke_pending(&mut store, &original)?;
+        let replacement = apply(&mut store, grant("*"))?;
+        let delegate = |target: &str| {
+            json!({"schema":"grant.issue/1","subject":"member",
+            "action":"read","target":target,"parent":replacement["grant"],"expires":expires})
+        };
+        drop(store);
+        let mut store = Store::open(dir.path(), true)?.acting(Some("lead"))?;
+        assert_eq!(
+            store.permit("read", &affected).err().unwrap().to_string(),
+            "restriction_pending"
+        );
+        store.permit("read", &other)?;
+        Restriction::cancel(&store.db, &store.history, &affected)?;
+        for scope in [&affected[..], "*"] {
+            assert_eq!(
+                apply_as(&mut store, Some("lead"), delegate(scope))
+                    .unwrap_err()
+                    .to_string(),
+                "restriction_pending"
+            );
+        }
+        apply_as(&mut store, Some("lead"), delegate(&other))?;
+        store.history.represent("member")?;
+        store.permit("read", &other)?;
+        assert!(store.permit("read", &affected).is_err());
+        apply(&mut store, reconcile)?;
+        apply_as(&mut store, Some("lead"), delegate("*"))?;
+        store.history.represent("member")?;
+        store.permit("read", &affected)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pending_representation_blocks_fresh_actions_but_not_custodian_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path(), true)?;
+        let expires = now()? + 3600;
+        apply(
+            &mut store,
+            json!({"schema":"actor.create/1","actor":"worker",
+            "kind":"human","roles":["researcher"]}),
+        )?;
+        let representation = json!({"schema":"representation.issue/1","actor":"worker",
+            "action":"*","target":"*","expires":expires});
+        let original = apply(&mut store, representation.clone())?;
+        for action in ["start", "cancel"] {
+            apply(
+                &mut store,
+                json!({"schema":"grant.issue/1","subject":"worker",
+                "action":action,"target":"*","expires":expires}),
+            )?;
+        }
+        let reconcile = revoke_pending(&mut store, &original)?;
+        apply(&mut store, representation)?;
+        let experiment = id();
+        store.history.represent("worker")?;
+        assert_eq!(
+            store.permit("start", "*").err().unwrap().to_string(),
+            "restriction_pending"
+        );
+        assert_eq!(
+            Restriction::cancel(&store.db, &store.history, &experiment)
+                .err()
+                .unwrap()
+                .to_string(),
+            "restriction_pending"
+        );
+        store.history.represent("local")?;
+        store.permit("integrity", "*")?;
+        Restriction::cancel(&store.db, &store.history, &experiment)?;
+        apply(&mut store, reconcile)?;
+        store.history.represent("worker")?;
+        store.permit("start", "*")?;
+        Restriction::cancel(&store.db, &store.history, &experiment)?;
+        Ok(())
+    }
+
     #[test]
     fn a_pending_deny_survives_reopen_and_cannot_be_relaxed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path(), true)?;
-        let file = dir.path().join("change.json");
-        let apply = |store: &mut Store, change: Value| {
-            std::fs::write(&file, serde_json::to_vec(&change)?)?;
-            Cli::Apply {
-                file: file.clone(),
-                command_id: None,
-            }
-            .run(
-                dir.path(),
-                None,
-                &mut crate::storage::Session {
-                    resident: Some(store),
-                    local: None,
-                },
-            )
-        };
         let policy = |rule: &str| json!({"schema":"policy.set/1","actor":"local","action":"execute","target":"*","rule":rule});
         let access = store.history.guard().join("access");
         let saved = dir.path().join("saved");

@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,6 +217,64 @@ class Methods(unittest.TestCase):
             result = self.start(fixture([task("x", {"a": [0]})], fault=fault), keys(x=[[0]]))
             self.assertEqual(result["stage"], state, fault)
             self.assertNotEqual(result["recorded_semantics"], "agreed")
+
+    def test_cancel_active_wasm_role_preserves_stop_journal(self):
+        from test_runtime import Resident
+        from test_supervision import frames, restriction_note
+
+        plan = fixture([task("x", {"a": [0]})], fault="spin")
+        refs = self.cli("experiment", "start", save(self.root / "plan", plan),
+                        "--key", save(self.root / "key", keys(x=[[0]])))["references"]
+        experiment = refs["experiment"]
+        controller = subprocess.Popen([BIN, "--home", self.home, "serve"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(Resident.retire, controller)
+        self.assertTrue(json.loads(controller.stdout.readline())["ready"])
+        client = subprocess.Popen([BIN, *self.args, "--connect", "experiment", "resume",
+                                   experiment, "--steps", "1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(Resident.retire, client)
+        # Interrupt the spinning executor only after the supervisor accepts activation.
+        deadline = time.monotonic() + 6
+        while True:
+            log = next((self.home / "supervisor").glob("*.log"), None)
+            if log and b'"event":"dispatch_intent"' in log.read_bytes():
+                break
+            self.assertIsNone(client.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.005)
+        supervisor = None
+        if sys.platform == "linux" and hasattr(os, "pidfd_open"):
+            import signal
+            pid = next(frames(log))["data"]["owner"]["supervisor"]
+            supervisor = os.pidfd_open(pid)
+            self.addCleanup(os.close, supervisor)
+            self.assertTrue(Path(f"/proc/{pid}/cwd").samefile(self.home))
+            self.assertIn(f"PPid:\t{controller.pid}", Path(f"/proc/{pid}/status").read_text().splitlines())
+        try:
+            if supervisor is not None:
+                signal.pidfd_send_signal(supervisor, signal.SIGSTOP)
+            receipt = self.cli("--connect", "experiment", "cancel", experiment)
+            if supervisor is not None:
+                # Outlast the 160 ms drop grace while staying inside the contact lease.
+                time.sleep(.45)
+                self.assertIsNone(client.poll())
+        finally:
+            if supervisor is not None:
+                signal.pidfd_send_signal(supervisor, signal.SIGCONT)
+        self.assertEqual(client.wait(5), 0, client.stderr.read())
+        self.cli("--connect", "shutdown")
+        self.assertEqual(controller.wait(5), 0, controller.stderr.read())
+        rows = list(frames(log))
+        self.assertEqual([row["event"] for row in rows], ["received", "accepted", "dispatch_intent", "stop"])
+        self.assertEqual(rows[-1]["sequence"], 4)
+        self.assertEqual(rows[-1]["data"], dict(cessation="unconfirmed", restriction=restriction_note(receipt)))
+        self.assertEqual(self.cli("integrity", "--acknowledge-journals")["count"], 1)
+        backup = self.root / "coverage"
+        self.assertEqual(self.cli("integrity", "--journal-backup", backup)["count"], 1)
+        self.assertEqual((backup / "supervisor" / log.name).read_bytes(), log.read_bytes())
+        view = self.cli("experiment", "show", experiment)
+        self.assertEqual(view["runs"][0]["state"], "cancelled")
+        self.assertEqual(view["operations"][0]["reconciliation"], "unresolved")
 
     def test_checker_and_reader_unavailable(self):
         copy = self.root / "selected.wasm"

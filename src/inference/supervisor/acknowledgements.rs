@@ -480,14 +480,23 @@ fn stop_during_direct_confirmation() -> Result<()> {
             json!({"owner":owner,"allocation":{"parent":op}}),
         )?;
         log.append("accepted", json!({}))?;
-        log.reply(json!({}))?;
-        let input = if mode == "queued" {
-            let (tx, rx) = mpsc::channel();
-            tx.send(stop(&confirmation["owner"]))?;
-            rx
-        } else {
-            control(Arc::new(AtomicBool::new(false)))
-        };
+        log.reply(confirmation.clone())?;
+        let (closed, eof) = mpsc::sync_channel(1);
+        let input = control(move || {
+            let _ = closed.send(());
+        });
+        if mode != "challenge" {
+            // Hold the consumer until the production reader has processed
+            // both frames. A full queue must never turn a stop into bare EOF.
+            eof.recv_timeout(Duration::from_secs(5))?;
+            let first = input.try_recv()?;
+            if mode == "renewal" {
+                assert_eq!(first["schema"], "supervision.renew/1");
+                assert_eq!(input.try_recv()?, stop(&confirmation["owner"]));
+                return Ok(());
+            }
+            assert_eq!(first, confirmation);
+        }
         let activation = control::Lease::activate_direct(
             &input,
             &owner,
@@ -500,7 +509,7 @@ fn stop_during_direct_confirmation() -> Result<()> {
         return Ok(());
     }
 
-    for mode in ["queued", "challenge"] {
+    for mode in ["queued", "renewal", "challenge"] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::create_dir(root.join("supervisor"))?;
@@ -525,10 +534,23 @@ fn stop_during_direct_confirmation() -> Result<()> {
             assert_eq!(status["round"], 1);
             assert_eq!(status["revision"], 9);
             writeln!(child.stdin.as_mut().unwrap(), "{}", stop(&status["owner"]))?;
+        } else {
+            let confirmation = &accepted["value"];
+            let owner = &confirmation["owner"];
+            let first = if mode == "renewal" {
+                json!({"schema":"supervision.renew/1","owner":owner,
+                    "revision":9,"round":1,"challenge":crate::id()})
+            } else {
+                confirmation.clone()
+            };
+            writeln!(child.stdin.take().unwrap(), "{first}\n{}", stop(owner))?;
         }
         let mut tail = String::new();
         output.read_to_string(&mut tail)?;
         assert!(child.wait()?.success(), "{tail}");
+        if mode == "renewal" {
+            continue;
+        }
 
         // Reopen only after the supervisor exits. The accepted cursor stays at two.
         let guard = root.join("allocations");
