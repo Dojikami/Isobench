@@ -198,6 +198,14 @@ if any required access write failed, or `recorded` otherwise. The controller
 retains the receipt in its existing transaction history. A fence closes
 admission. Only separate termination evidence can establish cessation.
 
+When the supervisor receives the restriction on its active control channel,
+the direct stop record or sealed allocation teardown includes a `restriction`
+with the same `command_id`, `initiator`, `scope` and `revision` as the receipt.
+The supervisor records its own observed effect, `admission_closed`. Check the
+separate local or transport observations for evidence of termination. Older
+journals and stops without a matching control message can lack this field.
+Journal acknowledgement and backup retain the original evidence.
+
 Revocation reassesses the whole assignment. `enforcement.fenced` identifies
 assignments that lost authority or could not record a changed permission path.
 `enforcement.incomplete` identifies incomplete reassessment records. For these,

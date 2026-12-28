@@ -154,6 +154,7 @@ pub(super) struct Lease<'a> {
     since: Cell<Instant>,
     round: Cell<u32>,
     fenced: Cell<bool>,
+    restriction: Cell<Option<Value>>,
     end: Instant,
     watchdog: mpsc::Sender<Option<Instant>>,
 }
@@ -207,6 +208,7 @@ impl<'a> Lease<'a> {
             since: Cell::new(requested),
             round: Cell::new(0),
             fenced: Cell::new(false),
+            restriction: Cell::new(None),
             end,
             watchdog: watchdog(requested, end),
         })
@@ -226,7 +228,14 @@ impl<'a> Lease<'a> {
             !self.remaining().is_zero() && governance::now()? < self.expiry,
             supervision::Deadline
         );
-        contact(self.input)?;
+        match self.input.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Ok(message) => {
+                self.observe(&message);
+                anyhow::bail!("controller lost or stop");
+            }
+            Err(_) => anyhow::bail!("controller lost or stop"),
+        }
         self.fenced.set(false);
         Ok(())
     }
@@ -283,6 +292,7 @@ impl<'a> Lease<'a> {
             self.remaining()
                 .min(deadline.saturating_duration_since(Instant::now())),
         )?;
+        self.observe(&reply);
         let result = if request.get("team").is_some() {
             let result = reply
                 .as_object_mut()
@@ -315,6 +325,36 @@ impl<'a> Lease<'a> {
         self.fast()?;
         Ok(result)
     }
+    // Even a malformed or stale message still fails closed. Only a bound
+    // stop can be attributed to a restriction in the terminal evidence.
+    fn observe(&self, frame: &Value) {
+        if frame.as_object().is_some_and(|o| o.len() == 4)
+            && frame["schema"] == "supervision.stop/1"
+            && frame["owner"] == self.owner
+            && frame["revision"] == self.revision
+            && let Some(mut note @ Value::Object(_)) = frame.get("restriction").cloned()
+            && note.get("effect").is_none()
+        {
+            note["effect"] = json!("admission_closed");
+            if journal::valid_restriction(&note, self.revision) {
+                self.restriction.set(Some(note));
+            }
+        }
+    }
+
+    pub(super) fn restriction(&self, wait: Duration) -> Option<Value> {
+        if let Some(note) = self.restriction.take() {
+            return Some(note);
+        }
+        // The admission fence can win the race with the control pipe.
+        // Only collect attribution after local cleanup, never renew or
+        // extend the watchdog while waiting for it.
+        if let Ok(frame) = self.input.recv_timeout(wait.min(self.remaining())) {
+            self.observe(&frame);
+        }
+        self.restriction.take()
+    }
+
     pub fn progress(&self) -> Value {
         json!({"owner":self.owner,"revision":self.revision,"renewals":self.round.get(),"expires":self.expiry})
     }
@@ -387,14 +427,22 @@ impl Link {
         self.round += 1;
         Ok(value)
     }
-    pub fn stop(&mut self, session: &mut Session) {
+    pub fn restrict(&mut self, session: &mut Session, db: &Connection, op: &str) {
+        let note = governance::stop_evidence(db, op, self.revision)
+            .ok()
+            .flatten();
+        self.stop(session, note);
+    }
+    pub fn stop(&mut self, session: &mut Session, restriction: Option<Value>) {
         if std::mem::replace(&mut self.stopped, true) {
             return;
         }
-        let _ = session.send(
-            &json!({"schema":"supervision.stop/1","owner":self.owner,"revision":self.revision}),
-            Instant::now() + Duration::from_millis(40),
-        );
+        let mut frame =
+            json!({"schema":"supervision.stop/1","owner":self.owner,"revision":self.revision});
+        if let Some(note) = restriction {
+            frame["restriction"] = note;
+        }
+        let _ = session.send(&frame, Instant::now() + Duration::from_millis(40));
     }
 }
 
@@ -444,6 +492,7 @@ mod tests {
             since: Cell::new(start),
             round: Cell::new(0),
             fenced: Cell::new(false),
+            restriction: Cell::new(None),
             end,
             watchdog: watchdog(start, end),
         };
@@ -493,6 +542,7 @@ mod tests {
                 since: Cell::new(start),
                 round: Cell::new(0),
                 fenced: Cell::new(false),
+                restriction: Cell::new(None),
                 end,
                 watchdog: watchdog(start, end),
             };
@@ -644,9 +694,39 @@ mod tests {
         let grant = Lease::activate(&rx, &owner, &confirm, scope.expires, Instant::now())?;
         grant.fast()?;
         // A duplicate activation on a live channel cannot authorize a second start.
-        tx.send(confirm)?;
+        tx.send(confirm.clone())?;
         assert!(grant.fast().is_err());
         assert!(grant.fast().is_err());
+        let stop = json!({"schema":"supervision.stop/1","owner":digest(&owner)?,"revision":9,
+            "restriction":{"command_id":crate::id(),"initiator":"local","revision":10,
+                "scope":{"experiment":crate::id()}}});
+        for (path, value) in [
+            ("/owner", json!(hash(b"other"))),
+            ("/revision", json!(8)),
+            ("/restriction/revision", json!(9)),
+            ("/restriction/initiator", json!("")),
+            ("/restriction/scope", json!({})),
+        ] {
+            let mut invalid = stop.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let lease = Lease::activate(&rx, &owner, &confirm, scope.expires, Instant::now())?;
+            tx.send(invalid)?;
+            assert!(lease.fast().is_err());
+            assert!(lease.restriction(Duration::ZERO).is_none());
+        }
+        let mut forged = stop.clone();
+        forged["restriction"]["effect"] = json!("admission_closed");
+        let lease = Lease::activate(&rx, &owner, &confirm, scope.expires, Instant::now())?;
+        tx.send(forged.clone())?;
+        assert!(lease.fast().is_err());
+        assert!(lease.restriction(Duration::ZERO).is_none());
+        let lease = Lease::activate(&rx, &owner, &confirm, scope.expires, Instant::now())?;
+        tx.send(stop)?;
+        assert!(lease.fast().is_err());
+        assert_eq!(
+            lease.restriction(Duration::ZERO).unwrap(),
+            forged["restriction"]
+        );
         Ok(())
     }
 }

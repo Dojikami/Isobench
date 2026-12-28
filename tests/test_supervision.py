@@ -25,7 +25,44 @@ def measure(name, start):
     return ms
 
 
+def restriction_note(receipt):
+    restriction = receipt["restriction"]
+    return dict(effect="admission_closed", **{
+        key: restriction[key] for key in ("command_id", "initiator", "scope", "revision")
+    })
+
+
 class Contact(Resident, ServiceFixture):
+    @unittest.skipUnless(os.name == "nt", "Windows directory-only ACL fault")
+    def test_direct_stop_evidence_during_access_outage(self):
+        self.start()
+        self.server.release.clear()
+        client = self.background(*self.resume)
+        self.assertTrue(self.server.post.wait(6))
+        op = self.show()["operations"][0]["id"]
+        log = self.home / "supervisor" / (op + ".log")
+        with self.access_outage():
+            receipt = self.policy("deny")
+            # The outstanding resume still needs a successful access write.
+            _, error = client.communicate(timeout=4)
+            self.assertNotEqual(client.returncode, 0)
+            self.assertIn(b"access_audit_unavailable", error)
+            terminal = list(frames(log))[-1]
+            self.assertEqual(receipt["restriction"]["recording"], "pending")
+            self.assertEqual(receipt["restriction"]["scope"], dict(
+                actor="local", action="inference", target="local-chat", rule="deny"))
+            self.assertEqual(terminal["event"], "stop")
+            self.assertEqual(terminal["data"]["restriction"], restriction_note(receipt))
+            self.assertEqual(terminal["data"]["cessation"], "unconfirmed")
+        self.stop()
+        self.cmd = self.offline
+        self.change(dict(schema="restriction.reconcile/1", command=receipt["restriction"]["command_id"]))
+        self.assertEqual(self.cli("integrity", "--acknowledge-journals")["count"], 1)
+        backup = self.root / "coverage"
+        self.assertEqual(self.cli("integrity", "--journal-backup", backup)["count"], 1)
+        self.assertEqual(list(frames(backup / "supervisor" / log.name))[-1], terminal)
+        self.assertEqual(self.show()["inference_budget"]["committed"], 1)
+
     def delayed_activation(self):
         self.profile.write_text(json.dumps(self.binding))
         self.start()
@@ -151,6 +188,12 @@ time.sleep(12)
         view = self.show()
         op = view["supervisor_allocation"]["latest_call"]
         stopped = self.journal / op / "stopped"
+        parent = view["operations"][0]["id"]
+        witness = self.root / "checkpoints" / "allocations" / (parent + ".log")
+
+        def teardown(path):
+            return json.loads(path.read_bytes().split(b"!", 1)[1][64:])
+
         grant, = [g for g in self.cli("governance", "list")["grants"]
                   if g["subject"] == "coder" and g["action"] == "tool"]
         with self.access_outage():
@@ -173,6 +216,9 @@ time.sleep(12)
             self.assertLess(measure("revoke_access_fault" if revoke else "cancel_access_fault", start), 1500)
             self.assertTrue(json.loads(stopped.read_bytes())["disconnected"])
             self.assertEqual(client.wait(4), 0, client.stderr.read())
+            note = teardown(witness)
+            self.assertEqual(note["restriction"], restriction_note(receipt))
+            self.assertTrue(note["transport_ceased"])
         evidence = receipt["restriction"]
         self.assertEqual(evidence["recording"], "pending")
         self.assertFalse(evidence["stop_verified"])
@@ -191,6 +237,7 @@ time.sleep(12)
             if reconciled:
                 self.change(dict(schema="restriction.reconcile/1", command=evidence["command_id"]))
             state = self.show()
+            self.assertEqual(teardown(witness), note)
             self.assertEqual(state["runs"][0]["state"], "failed" if revoke else "cancelled")
             self.assertEqual(state["tool_budget"]["committed"], 1)
             self.assertEqual(state["agent_calls"][0]["tool_slot"], "held")
@@ -198,6 +245,12 @@ time.sleep(12)
                 self.cli(*self.run_agent, error="experiment_not_active")
             self.assertFalse(self.server.requests)
             self.cli("integrity")
+        self.stop()
+        self.cmd = self.offline
+        self.assertEqual(self.cli("integrity", "--acknowledge-journals")["count"], 1)
+        backup = self.root / "coverage"
+        self.assertEqual(self.cli("integrity", "--journal-backup", backup)["count"], 1)
+        self.assertEqual(teardown(backup / "allocations" / witness.name), note)
 
     @unittest.skipUnless(os.name == "nt", "Windows directory-only ACL fault")
     def test_cancel_during_access_outage(self):

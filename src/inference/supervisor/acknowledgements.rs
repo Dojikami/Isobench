@@ -73,6 +73,7 @@ impl Prefix {
         let mut rest = bytes.as_slice();
         let mut head = hash(self.operation.as_bytes());
         let mut result = None;
+        let mut activated = None;
         for seq in 1..=4 {
             if rest.is_empty() && seq > 2 {
                 break;
@@ -95,12 +96,20 @@ impl Prefix {
                         2 =>
                             head == self.head
                                 && (event == "accepted" || (event == "refused" && tail.is_empty())),
-                        3 => event == "dispatch_intent",
+                        3 => {
+                            activated = v["data"]["control"]["revision"].as_i64();
+                            event == "dispatch_intent"
+                        }
                         4 => match event {
-                            "stop" =>
-                                v["data"] == json!({"cessation":"unconfirmed"})
-                                    || [true, false].into_iter().any(|ceased| v["data"]
-                                        == json!({"cessation":"unconfirmed","local_ceased":ceased})),
+                            "stop" => {
+                                let mut data = v["data"].clone();
+                                let note =
+                                    data.as_object_mut().and_then(|o| o.remove("restriction"));
+                                note.is_none_or(|r| activated.is_some_and(|a| journal::valid_restriction(&r,a)))
+                                    && (data == json!({"cessation":"unconfirmed"})
+                                        || [true, false].into_iter().any(|ceased| data
+                                            == json!({"cessation":"unconfirmed","local_ceased":ceased})))
+                            }
                             "observed" => v["data"]["digest"]
                                 .as_str()
                                 .is_some_and(crate::catalog::sha),

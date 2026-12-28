@@ -65,7 +65,7 @@ class Terminal(Resident):
             self.controller.kill()
             self.controller.wait(5)
         elif not expiry:
-            self.cli("experiment", "cancel", self.e)
+            cancellation = self.cli("experiment", "cancel", self.e)
         out, err = pending.communicate(timeout=6)
         if not lost:
             self.assertEqual(pending.returncode, 0, err)
@@ -77,7 +77,10 @@ class Terminal(Resident):
             records = list(frames(self.home, op))
             last = records[-1]
             if direct and last["event"] == "stop":
-                self.assertEqual(last["data"], dict(cessation="unconfirmed", local_ceased=True))
+                data = last["data"].copy()
+                if cause == "cancel":
+                    self.assertEqual(data.pop("restriction")["command_id"], cancellation["command_id"])
+                self.assertEqual(data, dict(cessation="unconfirmed", local_ceased=True))
                 break
             # On expiry the supervisor can record a terminal observation
             # first, or the writer can fence the prefix before that append.
@@ -87,6 +90,8 @@ class Terminal(Resident):
                 break
             if not direct and not lost and len(witness.read_bytes().partition(b"!")[2]) > 64:
                 note = json.loads(witness.read_bytes().partition(b"!")[2][64:])
+                if cause == "cancel":
+                    self.assertEqual(note["restriction"]["command_id"], cancellation["command_id"])
                 self.assertIsNone(note["stop_sent"])
                 local = note
                 for key in ("owner", "revision"):
@@ -304,13 +309,16 @@ class NegativeConfirmation(Resident, AgentFixture):
                        {k: note[k] for k in fields}]
             return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest().encode()
 
+        fields += ("restriction",)
         self.assertEqual(suffix[:64], seal())
 
         def encoded():
             payload = json.dumps(note, sort_keys=True, separators=(",", ":")).encode()
             return pins + b"!" + seal() + payload
 
-        fields += ("stop_failures",)
+        # Exercise historical teardown records without restriction attribution.
+        del note["restriction"]
+        fields = fields[:-1] + ("stop_failures",)
         note["stop_failures"] = {"chat": {"request_failed": False, "observation": "unavailable"}}
         note["transport_ceased"] = True
         witness.write_bytes(encoded())

@@ -532,7 +532,7 @@ pub(super) use allocation::Authority;
 // Keep ownership through the terminal observation window. No renewals,
 // service effects or late results are permitted during this wait.
 pub(super) async fn observe_stop(link: &mut Link, session: &mut Session) {
-    link.stop(session);
+    link.stop(session, None);
     let until = Instant::now() + OBSERVE;
     while Instant::now() < until && session.poll().is_ok() {
         crate::runtime::turn().await;
@@ -732,10 +732,11 @@ pub fn run() -> Result<()> {
         allocation::fence(&lease, &cleaning);
         let Ok(value) = result else {
             let ceased = channels.close(None).is_empty();
-            journal.append(
-                "stop",
-                json!({"cessation":"unconfirmed","local_ceased":ceased}),
-            )?;
+            let mut data = json!({"cessation":"unconfirmed","local_ceased":ceased});
+            if let Some(note) = lease.restriction(Duration::ZERO) {
+                data["restriction"] = note;
+            }
+            journal.append("stop", data)?;
             break;
         };
         let reuse = reuse && adapter.idle();

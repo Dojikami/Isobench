@@ -3,6 +3,54 @@
 //! reconciliation has its own receipt and cannot edit or replay the original.
 use super::*;
 
+// Only the controller can attribute a stop. Use the committed command,
+// never the actor currently polling the supervisor or a later policy.
+// Search only post-activation history. Cancellation decisions have the
+// form "<schema> <32-character command ID> <fingerprint>", so both
+// receipt lookups can use their primary keys.
+pub(crate) fn stop_evidence(
+    db: &Connection,
+    operation: &str,
+    activated: i64,
+) -> Result<Option<Value>> {
+    let raw: Option<String> = db.query_row(
+        "WITH subject AS (
+            SELECT o.assignment,a.experiment,v.id AS evaluation
+            FROM operations o JOIN activities a ON a.id=o.activity
+            LEFT JOIN evaluations v ON v.activity=a.id WHERE o.id=?1
+        ), commands AS (
+            SELECT seq,json_extract(CAST(entry AS TEXT),'$.caller') AS caller,
+                json_extract(CAST(entry AS TEXT),'$.decision') AS decision
+            FROM history WHERE seq>?2
+        ), effects AS (
+            SELECT json_extract(CAST(c.response AS TEXT),'$.restriction') AS detail
+            FROM authority_changes c, subject s
+            WHERE c.revision>?2 AND EXISTS (
+                SELECT 1 FROM json_each(CAST(c.response AS TEXT),'$.restriction.enforcement.fenced')
+                WHERE value=s.assignment)
+            UNION ALL
+            SELECT json_extract(CAST(r.response AS TEXT),'$.restriction')
+            FROM commands h CROSS JOIN receipts r CROSS JOIN subject s
+            WHERE (h.decision GLOB 'experiment.cancel/1 *' OR h.decision GLOB 'evaluation.cancel/1 *')
+              AND r.caller=h.caller AND r.command=substr(h.decision,instr(h.decision,' ')+1,32)
+              AND json_extract(CAST(r.response AS TEXT),'$.restriction.revision')=h.seq
+              AND json_extract(CAST(r.response AS TEXT),'$.restriction.scope.experiment')=s.experiment
+              AND (json_extract(CAST(r.response AS TEXT),'$.restriction.scope.evaluation') IS NULL
+                OR json_extract(CAST(r.response AS TEXT),'$.restriction.scope.evaluation')=s.evaluation)
+        )
+        SELECT detail FROM effects WHERE json_extract(detail,'$.revision')>?2
+        ORDER BY json_extract(detail,'$.revision') LIMIT 1",
+        params![operation,activated], |r| r.get(0)).optional()?;
+    raw.map(|raw| {
+        let r: Value = wire::decode(raw.as_bytes())?;
+        Ok(
+            json!({"command_id":r["command_id"],"initiator":r["initiator"],
+            "scope":r["scope"],"revision":r["revision"]}),
+        )
+    })
+    .transpose()
+}
+
 pub(crate) struct Restriction<'a>(Check<'a>);
 
 impl<'a> Restriction<'a> {

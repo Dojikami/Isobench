@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use assignment::{fence, index, issue};
 pub use management::Cli;
 pub(crate) use restriction::Restriction;
+pub(crate) use restriction::stop_evidence;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
